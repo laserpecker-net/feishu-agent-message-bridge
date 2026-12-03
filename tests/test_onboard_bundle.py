@@ -135,7 +135,7 @@ class PublicRepoDocTests(unittest.TestCase):
     def test_agent_install_doc_lists_the_five_checks_and_secret_rules(self):
         text = (ROOT / 'AGENT-INSTALL.md').read_text(encoding='utf-8')
         for needle in ('tailnet status', 'healthz', 'knowledge list', 'doctor --assert',
-                       'bot-acceptance', '不要 commit', '不要用 sudo'):
+                       'bot-acceptance', '不 commit 凭据', '不用 sudo'):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
 
@@ -145,3 +145,29 @@ class PublicRepoDocTests(unittest.TestCase):
                        'test_repo_hygiene'):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
+
+
+class AgentInstallInputsTests(unittest.TestCase):
+    """AGENT-INSTALL 必须把"装机要哪些输入"写全（含两种身份模式的差别）。"""
+
+    def setUp(self):
+        self.text = (ROOT / 'AGENT-INSTALL.md').read_text(encoding='utf-8')
+
+    def test_it_lists_both_identity_modes_and_their_extra_inputs(self):
+        for needle in ('--identity-mode', 'as_bot', '--bot-app-id', '--bot-app-secret-file',
+                       '--owner-open-id', '--bot-open-id', 'lark-cli auth login'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.text)
+
+    def test_it_lists_the_shared_inputs(self):
+        for needle in ('TARGET_OPEN_ID', '--tailnet-authkey-file', '--tailnet-ks-host',
+                       '--tailnet-label', '--tailnet-tag', '--enroll-token-file',
+                       '--with-dsh-consumer', '--signature'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.text)
+
+    def test_it_names_the_feishu_app_prerequisites(self):
+        for needle in ('im.message.receive_v1', 'im:message', 'im:message:send_as_bot',
+                       'im:chat:readonly'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.text)

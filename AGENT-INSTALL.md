@@ -4,16 +4,57 @@
 > 人只要把「仓库地址 + 三个文件」交给自己的 agent，agent 按本文装完并自检。
 > **密钥永远不在仓库里**：本仓库公开，但凭据只由管理员单独发。
 
-## 0. agent 开工前先确认这三样（缺一样就停下来问人，不要猜）
+## 0. 输入清单：装一台机到底要什么
 
-| 需要 | 从哪来 | 注意 |
+### 0.1 机器前置（agent 自己检查，缺哪个先补哪个）
+
+```bash
+python3 --version        # ≥ 3.9
+git --version
+curl -s -o /dev/null -w '%{http_code}\n' https://open.feishu.cn   # 能出网（飞书 API）
+sudo -v                  # 有 sudo（安装器内部要用 root 装依赖/起服务）；**不要 sudo 跑安装器**
+lark-cli --version       # 已安装；--identity-mode user 时还必须已 `lark-cli auth login`（本人账号）
+```
+
+- macOS：需要先装 **Tailscale.app**（安装器不会自动装）；`--with-dsh-consumer` 需要本机 dsh 已登录。
+- Windows：需要 **WSL2 + systemd**（用 `dist/wsl2/install-windows.ps1`，它处理这些）；
+  在 WSL 里跑安装器。
+- 到 KS 的 tailnet 必须通（`tailscale status` 里 `up`，且 ACL 允许 8477）。
+
+### 0.2 身份：二选一（`--identity-mode`）
+
+| 模式 | 含义 | 必须给的额外输入 |
 |---|---|---|
-| `authkey`（Tailscale 预授权 key） | 管理员单独发（`~/*.authkey`，0600） | 一次性；不要 commit、不要打印 |
-| `enroll.token`（KS 登记令牌） | 管理员单独发（单次、15 分钟有效） | 一次性；用完即删 |
-| 身份参数 | 管理员给的 `onboard.json` 或口述 | `--identity-mode bot` 还需要 app_id / bot open id / app secret 文件 / owner open id |
+| `user`（默认） | 用**本人飞书账号**收发（`lark-cli` 登录态） | 无应用参数；只需本机已登录本人 |
+| `bot` | 用**自建应用/机器人**收发（长连接，独立于本人登录） | `--bot-app-id`、`--bot-app-secret-file`（0600）、`--owner-open-id`（≥1 个，谁能批卡/发命令）；建议再给 `--bot-open-id`（@ 判定更准） |
 
-> 有的机器是 `--identity-mode user`（用本人飞书账号），那就不需要 app secret，
-> 但仍需要 `--tailnet-*` 三个参数和 `--enroll`。
+### 0.3 两种模式都要的输入
+
+| 输入 | 怎么给 | 谁提供 | 备注 |
+|---|---|---|---|
+| 本人 open_id | **环境变量** `TARGET_OPEN_ID=ou_...`（首装必填，之后从 `config.json` 沿用） | 本人 | 取值：`lark-cli auth status --json` 的 `identities.user.openId` |
+| Tailscale 预授权 key | `--tailnet-authkey-file <0600 文件>` | 管理员（带 tag 发） | 一次性 |
+| KS 地址 | `--tailnet-ks-host <ks-magicdns>` | 管理员 | |
+| 本机 label | `--tailnet-label <label>` | 管理员 | 与 KS 白名单一致 |
+| 设备 tag | `--tailnet-tag tag:feishu-kb-client` | 管理员 | 同事机（非管理员）必须带 |
+| 登记令牌 | `--enroll-token-file <0600 文件>` | 管理员（KS 主机签发，绑定本人 open_id） | 单次、15 分钟 |
+| 消费者 | `--with-dsh-consumer` | 本人决定 | **不加 = 收得到、没人回**（桥只收发） |
+| 署名 | `--signature "..."` | 可选 | 不填用内置模板（渲染成账号姓名） |
+
+### 0.4 飞书侧前置（不满足会装完不回话）
+
+- **as_bot**：飞书开放平台建/复用一个自建应用 →
+  ① 开**长连接**事件订阅 `im.message.receive_v1`；
+  ② 权限：`im:message`、`im:message:send_as_bot`、`im:chat:readonly`（缺哪个 `doctor` 的 `bot_scopes` 会点名）；
+  ③ 把机器人**加进要服务的群**；
+  ④ 拿到 `app_id` / `app_secret` / `bot_open_id`。
+- **as_user**：无需建应用；只需 `lark-cli auth login` 登录本人（scope 按 lark-cli 提示授权）。
+
+### 0.5 管理员一次性准备（不在本机做）
+
+1. 发带 tag 的 key：`tools/tailnet-new-host.py --label <label> --token-file <0600 token> --out <0600 文件> --apply`
+2. 到 KS 主机签登记令牌：`ks-enroll-admin.py issue --label <label> --name <姓名> --open-id <本人 open_id> --ttl 900`
+3. 同事装完**回来刷新 ACL 枚举**：`tools/tailnet-acl.py … --enumerate-devices --apply`
 
 ## 1. 装（macOS / WSL2 / Linux，一条命令）
 
@@ -22,10 +63,10 @@ git clone https://github.com/laserpecker-net/feishu-agent-message-bridge.git
 cd feishu-agent-message-bridge
 
 # 凭据先落到 0600（如果人给的是 zip 里的文件，先 chmod 600）
-chmod 600 ~/authkey ~/enroll.token 2>/dev/null || true
+chmod 600 ~/authkey ~/enroll.token ~/app-secret 2>/dev/null || true
 
 sudo -v      # 只预授权；**不要用 sudo 跑安装器**
-python3 install.py \
+TARGET_OPEN_ID=ou_本人 python3 install.py \
   --tailnet-join \
   --tailnet-authkey-file ~/authkey \
   --tailnet-ks-host <ks-magicdns> \
@@ -39,7 +80,8 @@ python3 install.py \
   --owner-open-id <owner_open_id>
 ```
 
-`--identity-mode user` 时去掉 `--bot-*` 那四行，其余不变。
+`--identity-mode user` 时：把 `--identity-mode bot` 换成 `--identity-mode user`，并去掉
+`--bot-app-id / --bot-open-id / --bot-app-secret-file / --owner-open-id` 四行，其余不变。
 
 安装器会做：装/检查 Tailscale → 带 tag 入网 → 写 `knowledge` 段 → **自上报**（KS 侧自动加
 两处白名单）→ 安装并启动服务与消费者。失败时它不会留下半套配置。
