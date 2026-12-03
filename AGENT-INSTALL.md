@@ -56,35 +56,42 @@ lark-cli --version       # 已安装；--identity-mode user 时还必须已 `lar
 2. 到 KS 主机签登记令牌：`ks-enroll-admin.py issue --label <label> --name <姓名> --open-id <本人 open_id> --ttl 900`
 3. 同事装完**回来刷新 ACL 枚举**：`tools/tailnet-acl.py … --enumerate-devices --apply`
 
-## 1. 装（macOS / WSL2 / Linux，一条命令）
+## 1. 装：**一个 onboard 文件 + 一条命令**
+
+管理员会把 `onboard.json`（连同 `authkey` / `enroll.token` / `bot-app-secret` 三个 0600 文件）
+放在同一个目录发给你。参数全写在 JSON 里，不用记开关：
 
 ```bash
 git clone https://github.com/laserpecker-net/feishu-agent-message-bridge.git
 cd feishu-agent-message-bridge
-
-# 凭据先落到 0600（如果人给的是 zip 里的文件，先 chmod 600）
-chmod 600 ~/authkey ~/enroll.token ~/app-secret 2>/dev/null || true
-
+chmod 600 <那个目录>/authkey <那个目录>/enroll.token <那个目录>/bot-app-secret
 sudo -v      # 只预授权；**不要用 sudo 跑安装器**
-TARGET_OPEN_ID=ou_本人 python3 install.py \
-  --tailnet-join \
-  --tailnet-authkey-file ~/authkey \
-  --tailnet-ks-host <ks-magicdns> \
-  --tailnet-label <label> \
-  --tailnet-tag tag:feishu-kb-client \
-  --enroll --enroll-token-file ~/enroll.token \
-  --identity-mode bot \
-  --bot-app-id <app_id> \
-  --bot-open-id <bot_open_id> \
-  --bot-app-secret-file ~/app-secret \
-  --owner-open-id <owner_open_id>
+TARGET_OPEN_ID=ou_本人 python3 install.py --onboard-file <那个目录>/onboard.json
 ```
 
-`--identity-mode user` 时：把 `--identity-mode bot` 换成 `--identity-mode user`，并去掉
-`--bot-app-id / --bot-open-id / --bot-app-secret-file / --owner-open-id` 四行，其余不变。
+- `onboard.json` 里的相对路径按**该文件所在目录**解析，所以整包挪到哪都能用；
+- `as_user` 模式可以不给 `TARGET_OPEN_ID`：安装器会从 `lark-cli auth status --json`
+  推导本人 open_id（bot 模式不会推导，必须在 JSON 里给 `target_open_id`）；
+- 身份模式也不用自己判断：JSON 里有 `identity.app_id` 就是 `bot`，否则 `user`；
+- 安装器会做：装/检查 Tailscale → 带 tag 入网 → 写 `knowledge` 段 → **自上报**（KS 侧自动加
+  两处白名单）→ 装并启动服务与消费者。失败时不会留下半套配置。
 
-安装器会做：装/检查 Tailscale → 带 tag 入网 → 写 `knowledge` 段 → **自上报**（KS 侧自动加
-两处白名单）→ 安装并启动服务与消费者。失败时它不会留下半套配置。
+<details>
+<summary>没有 onboard 文件时（等价的老办法，逐项给开关）</summary>
+
+```bash
+TARGET_OPEN_ID=ou_本人 python3 install.py \
+  --tailnet-join --tailnet-authkey-file ~/authkey \
+  --tailnet-ks-host <ks-magicdns> --tailnet-label <label> \
+  --tailnet-tag tag:feishu-kb-client \
+  --enroll --enroll-token-file ~/enroll.token \
+  --identity-mode bot --bot-app-id <app_id> --bot-open-id <bot_open_id> \
+  --bot-app-secret-file ~/app-secret --owner-open-id <owner_open_id> \
+  --with-dsh-consumer
+```
+
+`--identity-mode user` 时把 `--identity-mode bot` 换成 `user` 并去掉四个 `--bot-*`/`--owner-open-id`。
+</details>
 
 ## 2. 自检（五条，全过才算装好）
 

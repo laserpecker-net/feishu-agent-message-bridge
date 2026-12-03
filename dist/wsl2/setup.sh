@@ -36,6 +36,7 @@ TAILNET_KS_HOST=""
 TAILNET_LABEL=""
 TAILNET_HOSTNAME=""
 TAILNET_TAG=""
+ONBOARD_FILE=""
 ENROLL=0
 ENROLL_TOKEN_FILE=""
 ENROLL_URL=""
@@ -59,6 +60,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || die "参数 --tailnet-tag 需要一个 tag（形如 tag:feishu-kb-client）"
       TAILNET_TAG="$2"; shift ;;
     --tailnet-tag=*) TAILNET_TAG="${1#--tailnet-tag=}" ;;
+    --onboard-file)
+      [ "$#" -ge 2 ] || die "参数 --onboard-file 需要一个文件"
+      ONBOARD_FILE="$2"; shift ;;
+    --onboard-file=*) ONBOARD_FILE="${1#--onboard-file=}" ;;
     --enroll) ENROLL=1 ;;
     --enroll-token-file)
       [ "$#" -ge 2 ] || die "参数 --enroll-token-file 需要一个文件路径"
@@ -97,6 +102,7 @@ if [ -n "$TAILNET_KS_HOST" ]; then INSTALL_ARGS+=(--tailnet-ks-host "$TAILNET_KS
 if [ -n "$TAILNET_LABEL" ]; then INSTALL_ARGS+=(--tailnet-label "$TAILNET_LABEL"); fi
 if [ -n "$TAILNET_HOSTNAME" ]; then INSTALL_ARGS+=(--tailnet-hostname "$TAILNET_HOSTNAME"); fi
 if [ -n "$TAILNET_TAG" ]; then INSTALL_ARGS+=(--tailnet-tag "$TAILNET_TAG"); fi
+if [ -n "$ONBOARD_FILE" ]; then INSTALL_ARGS+=(--onboard-file "$ONBOARD_FILE"); fi
 if [ "$ENROLL" = "1" ]; then INSTALL_ARGS+=(--enroll); fi
 if [ -n "$ENROLL_TOKEN_FILE" ]; then
   [ -f "$ENROLL_TOKEN_FILE" ] || die "登记令牌文件不存在：${ENROLL_TOKEN_FILE}"

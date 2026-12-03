@@ -48,10 +48,6 @@ LOG="$HOME/feishu-onboard-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG") 2>&1
 echo "日志：$LOG"
 
-if [ "${ONBOARD_DRY_RUN:-0}" = "1" ]; then
-  echo "[dry-run] 参数检查模式，不会真的安装"
-fi
-
 chmod 600 authkey enroll.token bot-app-secret 2>/dev/null || true
 
 PY="${ONBOARD_PYTHON:-python3}"
@@ -63,47 +59,15 @@ if ! command -v "$PY" >/dev/null 2>&1; then
   exit 1
 fi
 
-ARGS_JSON=$("$PY" - <<'PYEOF'
-import json, pathlib
-cfg = json.loads(pathlib.Path("onboard.json").read_text())
-print(json.dumps(cfg, ensure_ascii=False))
-PYEOF
-)
-
-# 用 python 解析参数并拼命令（避免在这里再写一遍 JSON 解析）
-CMD=$("$PY" - <<'PYEOF'
-import json, pathlib
-cfg = json.loads(pathlib.Path("onboard.json").read_text())
-args = ["--tailnet-join", "--tailnet-authkey-file", "authkey",
-        "--tailnet-ks-host", cfg["ks_host"], "--tailnet-label", cfg["label"],
-        "--enroll", "--enroll-token-file", "enroll.token",
-        "--enroll-url", cfg.get("enroll_url") or "http://%s:8478" % cfg["ks_host"]]
-if cfg.get("tailnet_tag"):
-    args += ["--tailnet-tag", cfg["tailnet_tag"]]
-if cfg.get("identity_mode"):
-    args += ["--identity-mode", cfg["identity_mode"]]
-for key, flag in (("owner_open_id", "--owner-open-id"), ("bot_app_id", "--bot-app-id"),
-                  ("bot_open_id", "--bot-open-id")):
-    if cfg.get(key):
-        args += [flag, cfg[key]]
-if pathlib.Path("bot-app-secret").exists():
-    args += ["--bot-app-secret-file", "bot-app-secret"]
-if cfg.get("signature"):
-    args += ["--signature", cfg["signature"]]
-print(" ".join(args))
-PYEOF
-)
-
-echo "将执行：python3 install.py $CMD"
 if [ "${ONBOARD_DRY_RUN:-0}" = "1" ]; then
-  echo "[dry-run] 到此为止，没有安装"
+  echo "[dry-run] 参数检查模式，不会真的安装"
+  "$PY" -c 'import json,sys; json.load(open("onboard.json")); print("onboard.json 合法")'
+  echo "[dry-run] 将执行：python3 install.py --onboard-file onboard.json"
   exit 0
 fi
 
-# 预授权 sudo（会弹系统密码框），然后**用本人身份**跑安装器
 sudo -v || { echo "没拿到管理员授权，安装中止。"; read -r -p "按回车关闭…" _; exit 1; }
-set -- $CMD
-"$PY" install.py "$@"
+"$PY" install.py --onboard-file onboard.json
 rc=$?
 if [ $rc -ne 0 ]; then
   echo "安装失败（退出码 $rc），把上面的日志发给我。"
@@ -196,7 +160,7 @@ def build_bundle(*, label, name, ks_host, authkey_file, enroll_token_file, out_d
                  identity_mode=None, bot_app_id=None, bot_open_id=None, owner_open_id=None,
                  bot_app_secret_file=None, tailnet_tag='tag:feishu-kb-client',
                  enroll_url=None, signature=None, linux_user=None,
-                 distro='Ubuntu-24.04'):
+                 distro='Ubuntu-24.04', with_dsh_consumer=True):
     out_dir = Path(out_dir).expanduser()
     # 包里含 authkey / enroll token / 应用 secret：产物**绝不许**落在仓库里（哪怕 .gitignore 兜着，
     # 也难保证对方不漏 `git add -f`）。这里直接拒绝，把"密钥不进 git"变成代码约束。
@@ -216,11 +180,25 @@ def build_bundle(*, label, name, ks_host, authkey_file, enroll_token_file, out_d
     if bot_app_secret_file:
         write_secret(bundle_dir / 'bot-app-secret', bot_app_secret_file)
     config = {'label': label, 'name': name, 'ks_host': ks_host,
+              'authkey_file': 'authkey', 'enroll_token_file': 'enroll.token',
               'enroll_url': enroll_url or ('http://%s:8478' % ks_host),
               'tailnet_tag': tailnet_tag, 'identity_mode': identity_mode,
-              'bot_app_id': bot_app_id, 'bot_open_id': bot_open_id,
-              'owner_open_id': owner_open_id, 'signature': signature,
+              'target_open_id': owner_open_id, 'signature': signature,
+              'with_dsh_consumer': with_dsh_consumer,
               'linux_user': linux_user, 'distro': distro}
+    identity = {}
+    if identity_mode:
+        identity['mode'] = identity_mode
+    if bot_app_id:
+        identity['app_id'] = bot_app_id
+    if bot_open_id:
+        identity['bot_open_id'] = bot_open_id
+    if owner_open_id:
+        identity['owner_open_ids'] = [owner_open_id]
+    if bot_app_secret_file:
+        identity['app_secret_file'] = 'bot-app-secret'
+    if identity:
+        config['identity'] = identity
     (bundle_dir / 'onboard.json').write_text(json.dumps(config, ensure_ascii=False, indent=2),
                                              encoding='utf-8')
     entry = bundle_dir / '开始安装.command'
@@ -264,6 +242,8 @@ def main(argv=None):
     parser.add_argument('--tailnet-tag', default='tag:feishu-kb-client')
     parser.add_argument('--enroll-url', default=None)
     parser.add_argument('--signature', default=None)
+    parser.add_argument('--without-dsh-consumer', action='store_true',
+                        help='不装消费者（默认装：不装=收得到、没人回）')
     parser.add_argument('--linux-user', default=None)
     parser.add_argument('--distro', default='Ubuntu-24.04')
     args = parser.parse_args(argv)
@@ -282,7 +262,8 @@ def main(argv=None):
         bot_app_secret_file=Path(args.bot_app_secret_file).expanduser()
         if args.bot_app_secret_file else None,
         tailnet_tag=args.tailnet_tag, enroll_url=args.enroll_url,
-        signature=args.signature, linux_user=args.linux_user, distro=args.distro)
+        signature=args.signature, linux_user=args.linux_user, distro=args.distro,
+        with_dsh_consumer=not args.without_dsh_consumer)
     result['note'] = ('把这个 zip 给对方：mac 双击「开始安装.command」，Windows 双击「开始安装.cmd」。'
                       '对方装完记得回来刷新一次 ACL 设备枚举。')
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -130,6 +130,7 @@ param(
     [string]$TailnetKsHost = '',
     [string]$TailnetLabel = '',
     [string]$TailnetTag = '',
+    [string]$OnboardFile = '',
     [string]$EnrollTokenFile = ''
 )
 
@@ -613,6 +614,7 @@ function Get-TailnetSetupArgs {
     if ($TailnetKsHost) { $parts += ('--tailnet-ks-host ' + (ConvertTo-BashQuoted $TailnetKsHost)) }
     if ($TailnetLabel) { $parts += ('--tailnet-label ' + (ConvertTo-BashQuoted $TailnetLabel)) }
     if ($TailnetTag) { $parts += ('--tailnet-tag ' + (ConvertTo-BashQuoted $TailnetTag)) }
+    if ($OnboardFile) { $parts += ('--onboard-file ' + (ConvertTo-BashQuoted $OnboardFile)) }
     if ($EnrollTokenFile) {
         $wslToken = ConvertTo-WslPath $EnrollTokenFile
         $parts += ('--enroll --enroll-token-file ' + (ConvertTo-BashQuoted $wslToken))

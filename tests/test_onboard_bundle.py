@@ -43,6 +43,17 @@ class OnboardBundleTests(unittest.TestCase):
         params.update(overrides)
         return self.builder.build_bundle(**params)
 
+    def test_config_carries_everything_install_needs(self):
+        result = self.build()
+        config = result['config']
+        for key in ('label', 'ks_host', 'authkey_file', 'enroll_token_file',
+                    'tailnet_tag', 'target_open_id', 'with_dsh_consumer'):
+            with self.subTest(key=key):
+                self.assertIn(key, config)
+        self.assertEqual(config['identity']['app_id'], 'cli_demo')
+        self.assertEqual(config['identity']['app_secret_file'], 'bot-app-secret')
+        self.assertEqual(config['authkey_file'], 'authkey')
+
     def test_bundle_has_both_entries_and_the_config(self):
         result = self.build()
         archive = Path(result['archive'])
@@ -77,11 +88,11 @@ class OnboardBundleTests(unittest.TestCase):
         self.assertIn('param([switch]$DryRun)', self.builder.WIN_PS1)
         self.assertIn('[dry-run]', self.builder.WIN_PS1)
 
-    def test_mac_entry_passes_tailnet_and_enroll_flags(self):
-        for flag in ('--tailnet-join', '--tailnet-authkey-file', '--tailnet-ks-host',
-                     '--enroll', '--enroll-token-file', '--tailnet-tag'):
-            with self.subTest(flag=flag):
-                self.assertIn(flag, self.builder.MAC_ENTRY)
+    def test_mac_entry_uses_the_onboard_file(self):
+        # 一个文件说清所有参数：双击入口只跑 `install.py --onboard-file onboard.json`
+        self.assertIn('--onboard-file onboard.json', self.builder.MAC_ENTRY)
+        self.assertIn('chmod 600', self.builder.MAC_ENTRY)
+        self.assertNotIn('--tailnet-authkey-file', self.builder.MAC_ENTRY)
 
 
 class BundleSecretHygieneTests(unittest.TestCase):
@@ -131,6 +142,11 @@ class BundleSecretHygieneTests(unittest.TestCase):
 
 class PublicRepoDocTests(unittest.TestCase):
     """公开仓库的口径要在文档里说清楚（AGENT-INSTALL + docs/public-repo）。"""
+
+    def test_agent_install_doc_makes_the_onboard_file_the_primary_path(self):
+        text = (ROOT / 'AGENT-INSTALL.md').read_text(encoding='utf-8')
+        self.assertIn('--onboard-file', text)
+        self.assertIn('onboard.json', text)
 
     def test_agent_install_doc_lists_the_five_checks_and_secret_rules(self):
         text = (ROOT / 'AGENT-INSTALL.md').read_text(encoding='utf-8')

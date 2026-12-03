@@ -300,7 +300,7 @@ def _launcher_script(home):
     return LAUNCHER_TEMPLATE % (host.launcher_shebang(sys.executable), str(home))
 
 
-def resolve_target_open_id(config=None, env=None):
+def resolve_target_open_id(config=None, env=None, derived=None):
     """解析「这台机器的主人是哪个飞书账号」，绝不回落到仓库作者的历史默认值。
 
     优先级：本次安装的环境变量 → 既有 config.json（升级时沿用）→ 报错。
@@ -309,7 +309,7 @@ def resolve_target_open_id(config=None, env=None):
     """
     env = os.environ if env is None else env
     existing = (config or {}).get('target_open_id')
-    target = env.get('TARGET_OPEN_ID') or existing
+    target = env.get('TARGET_OPEN_ID') or existing or (derived or '')
     if not target or not str(target).strip():
         raise RuntimeError(TARGET_OPEN_ID_HELP)
     target = str(target).strip()
@@ -317,6 +317,46 @@ def resolve_target_open_id(config=None, env=None):
         raise RuntimeError('TARGET_OPEN_ID 应以 ou_ 开头（飞书 open_id），收到：%s\n%s'
                            % (target, TARGET_OPEN_ID_HELP))
     return target
+
+
+def target_open_id_from_lark_cli(lark_binary=None, runner=None):
+    """as_user 首装：从本机 lark-cli 登录态推导**本人** open_id；拿不到就返回 None（绝不猜）。
+
+    为什么允许推导：`--identity-mode user` 的前提本来就是"本机 lark-cli 已登录本人"，
+    这个 open_id 是登录态的既有事实，让安装者手抄一遍只会多一处抄错的机会。
+    bot 模式**不允许**推导：机器人应用下本人的 open_id 与个人应用下不同，必须显式给。
+    """
+    binary = Path(lark_binary) if lark_binary else Path(
+        os.environ.get('LARK_BINARY') or host.default_lark_binary())
+    command = [str(binary), 'auth', 'status', '--json']
+    try:
+        done = (runner(command) if runner is not None
+                else subprocess.run(command, capture_output=True, text=True, timeout=20))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(done, 'returncode', 1) != 0:
+        return None
+    try:
+        payload = json.loads(getattr(done, 'stdout', '') or '{}')
+    except ValueError:
+        return None
+    candidates = []
+    if isinstance(payload, dict):
+        identities = payload.get('identities')
+        if isinstance(identities, dict):
+            user = identities.get('user')
+            if isinstance(user, dict):
+                candidates.append(user.get('openId') or user.get('open_id'))
+        for key in ('user', 'identity'):
+            block = payload.get(key)
+            if isinstance(block, dict):
+                candidates.append(block.get('openId') or block.get('open_id'))
+        candidates.append(payload.get('openId'))
+    for value in candidates:
+        text = str(value or '').strip()
+        if text.startswith('ou_'):
+            return text
+    return None
 
 
 SIGNATURE_MAX = 60
@@ -1364,7 +1404,7 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
             enroll_name=None,
             tailnet_join=False, tailnet_authkey_file=None,
             tailnet_ks_host=None, tailnet_label=None, tailnet_hostname=None,
-            tailnet_tags=None):
+            tailnet_tags=None, target_open_id=None):
     """构建并提交一次安装；返回 installation.json receipt。
 
     顺序（P2-21）：前置检查 → 构建+校验 release → 原子写 launcher → 原子切换 current（提交点）
@@ -1411,7 +1451,20 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
         # 配置内容同样先算好（纯计算，不碰 current）：切完 current 之后只剩原子写。
         pending_config = _merge_config_defaults(_read_config(config_path))
         pending_config['release_id'] = release_id
-        pending_config['target_open_id'] = resolve_target_open_id(pending_config)
+        # 首装取"本人 open_id"的三条来源：显式 --target-open-id / TARGET_OPEN_ID > 既有 config；
+        # 都不在且身份是 user（=本机 lark-cli 已登录本人）时，从登录态推导——bot 模式绝不推导。
+        mode_for_target = (identity_mode
+                           or ((pending_config.get('identity') or {}).get('mode'))
+                           or ('bot' if bot_app_id else 'user'))
+        derived_target = None
+        if (mode_for_target == 'user' and not target_open_id
+                and not os.environ.get('TARGET_OPEN_ID')
+                and not pending_config.get('target_open_id')):
+            derived_target = target_open_id_from_lark_cli(lark_binary)
+            if derived_target:
+                print('note: 从 lark-cli 登录态取到本人 open_id（as_user 首装）', file=sys.stderr)
+        pending_config['target_open_id'] = resolve_target_open_id(
+            pending_config, derived=(target_open_id or derived_target))
         # 身份块：**一台机器一种身份**。形状与合规性都在写任何文件之前定下来（契约：preflight 先于写盘）。
         identity_block = identity_config(
             pending_config, mode=identity_mode, owner_open_ids=owner_open_ids,
@@ -1715,6 +1768,132 @@ def verify_installation(home=None, wait_seconds=60, restart=True):
     return code
 
 
+ONBOARD_HELP = ('onboard 文件格式见 AGENT-INSTALL.md §0：\n'
+                '  { "label": "<KS 里那台机的 label>", "ks_host": "<ks-magicdns>",\n'
+                '    "authkey_file": "authkey", "enroll_token_file": "enroll.token",\n'
+                '    "identity": { "mode": "bot", "app_id": "cli_...", "bot_open_id": "ou_...",\n'
+                '                  "app_secret_file": "bot-app-secret", "owner_open_ids": ["ou_..."] },\n'
+                '    "target_open_id": "ou_...", "with_dsh_consumer": true }\n'
+                '相对路径按 onboard 文件所在目录解析；密钥文件必须是 0600。')
+
+
+def _onboard_path(value, base):
+    """onboard 里的相对路径 → 绝对路径（按文件所在目录解析，bundle 解压到哪都能用）。"""
+    if not value:
+        return None
+    path = Path(str(value)).expanduser()
+    if not path.is_absolute():
+        path = base / path
+    return str(path)
+
+
+def load_onboard_file(path):
+    """读 onboard JSON；只做形状校验 + 相对路径解析，不读密钥内容。"""
+    path = Path(path).expanduser()
+    if not path.is_file():
+        raise RuntimeError('找不到 onboard 文件：%s\n%s' % (path, ONBOARD_HELP))
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except ValueError as error:
+        raise RuntimeError('onboard 文件不是合法 JSON（%s）：%s\n%s' % (path, error, ONBOARD_HELP))
+    if not isinstance(data, dict):
+        raise RuntimeError('onboard 文件顶层必须是对象：%s\n%s' % (path, ONBOARD_HELP))
+    base = path.parent
+    onboard = dict(data)
+    for key in ('authkey_file', 'enroll_token_file'):
+        onboard[key] = _onboard_path(onboard.get(key), base)
+    identity = onboard.get('identity')
+    if isinstance(identity, dict):
+        identity = dict(identity)
+        identity['app_secret_file'] = _onboard_path(identity.get('app_secret_file'), base)
+        onboard['identity'] = identity
+    for label, key in (('Tailscale key', 'authkey_file'),
+                       ('登记令牌', 'enroll_token_file'),
+                       ('应用密钥', None)):
+        candidate = onboard.get(key) if key else ((onboard.get('identity') or {}).get('app_secret_file'))
+        if candidate:
+            _require_secret_file(candidate, label)
+    return onboard
+
+
+def _require_secret_file(path, label):
+    """密钥文件必须是 0600：宽权限直接拒绝（含"解压后权限丢了"的典型坑）。"""
+    candidate = Path(str(path)).expanduser()
+    if not candidate.is_file():
+        raise RuntimeError('%s 文件不存在：%s' % (label, candidate))
+    mode = candidate.stat().st_mode & 0o777
+    if mode & 0o077:
+        raise RuntimeError('%s 文件权限 %o 太宽：先 chmod 600 %s' % (label, mode, candidate))
+
+
+def apply_onboard(args, onboard):
+    """把 onboard 文件里的值填进 argparse 结果；**显式给的开关优先**（不覆盖）。
+
+    返回命名空间副本（便于测试）；缺关键字段时报错并给格式提示。
+    """
+    import copy
+    merged = copy.copy(args)
+    identity = onboard.get('identity') or {}
+    if not isinstance(identity, dict):
+        raise RuntimeError('onboard 的 identity 必须是对象：\n%s' % ONBOARD_HELP)
+    joined = {}
+    if not merged.tailnet_label and onboard.get('label'):
+        merged.tailnet_label = str(onboard['label'])
+    if not merged.tailnet_ks_host and onboard.get('ks_host'):
+        merged.tailnet_ks_host = str(onboard['ks_host'])
+    if not merged.tailnet_hostname and onboard.get('tailnet_hostname'):
+        merged.tailnet_hostname = str(onboard['tailnet_hostname'])
+    if not merged.tailnet_authkey_file and onboard.get('authkey_file'):
+        merged.tailnet_authkey_file = onboard['authkey_file']
+    tags = list(merged.tailnet_tag or [])
+    for tag in (onboard.get('tailnet_tag') if isinstance(onboard.get('tailnet_tag'), list)
+                else ([onboard['tailnet_tag']] if onboard.get('tailnet_tag') else [])):
+        if tag and tag not in tags:
+            tags.append(str(tag))
+    if tags:
+        merged.tailnet_tag = tags
+    if not merged.enroll_token_file and onboard.get('enroll_token_file'):
+        merged.enroll_token_file = onboard['enroll_token_file']
+        merged.enroll = True
+    if merged.enroll_token_file:
+        merged.enroll = True
+    for key, attr in (('enroll_url', 'enroll_url'), ('enroll_name', 'enroll_name'),
+                      ('signature', 'signature'), ('target_open_id', 'target_open_id'),
+                      ('dsh_kind', 'dsh_kind'), ('dsh_workspace', 'dsh_workspace')):
+        if not getattr(merged, attr, None) and onboard.get(key):
+            setattr(merged, attr, onboard[key])
+    if onboard.get('with_dsh_consumer') and not getattr(merged, 'with_dsh_consumer', False):
+        merged.with_dsh_consumer = True
+    if not getattr(merged, 'identity_mode', None) and identity.get('mode'):
+        merged.identity_mode = str(identity['mode'])
+    if not merged.bot_app_id and identity.get('app_id'):
+        merged.bot_app_id = str(identity['app_id'])
+    if not merged.bot_open_id and identity.get('bot_open_id'):
+        merged.bot_open_id = str(identity['bot_open_id'])
+    if not merged.bot_app_secret_file and identity.get('app_secret_file'):
+        merged.bot_app_secret_file = identity['app_secret_file']
+    owners = list(merged.owner_open_id or [])
+    for owner in (identity.get('owner_open_ids') or []):
+        if owner and owner not in owners:
+            owners.append(str(owner))
+    if owners:
+        merged.owner_open_id = owners
+    # 身份模式没写也能推：有 app_id 就是 bot，否则 user。
+    if not merged.identity_mode:
+        merged.identity_mode = 'bot' if merged.bot_app_id else 'user'
+    # tailnet 三件齐了才打开 join（只写了一半就直说，别静默跳过入网）
+    if merged.tailnet_authkey_file and merged.tailnet_ks_host and merged.tailnet_label:
+        merged.tailnet_join = True
+    elif any((merged.tailnet_authkey_file, merged.tailnet_ks_host, merged.tailnet_label)) and not merged.tailnet_join:
+        raise RuntimeError('onboard 里 tailnet 只给了一半（authkey/ks_host/label 要都有）：\n%s'
+                           % ONBOARD_HELP)
+    if not merged.tailnet_label:
+        raise RuntimeError('onboard 缺少 label（这台机在 KS 白名单里的名字）：\n%s' % ONBOARD_HELP)
+    # bot 模式缺 app_id / owner / secret 的判定**不在这里**：那是身份契约，
+    # 由 `identity_validate()` 在 preflight 阶段统一给出（错误文案也是那一处维护）。
+    return merged
+
+
 def main():
     host.require_supported()
     os.umask(0o077)
@@ -1771,9 +1950,20 @@ def main():
                         help='bot 模式下机器人自己的 open_id（强烈建议；缺省时 @ 判定放宽）')
     parser.add_argument('--bot-app-secret-file', default=None, metavar='FILE',
                         help='bot 模式的应用密钥文件（0600）；或先 lark-cli config keychain-downgrade')
+    parser.add_argument('--onboard-file', default=None, metavar='FILE',
+                        help='一次给全安装参数（JSON；里面写的相对路径按该文件所在目录解析）。'
+                             '格式见 AGENT-INSTALL.md §0；与逐项开关同时给时，逐项开关优先')
+    parser.add_argument('--target-open-id', default=None, metavar='ou_...',
+                        help='这台机的主人是哪个飞书账号（首装必填；as_user 缺省时从 lark-cli 登录态推导）')
     parser.add_argument('--verify', action='store_true',
                         help='装完再跑一次 doctor --assert（激活已由安装器完成；有 fail 时退出码 1）')
     args = parser.parse_args()
+    if args.onboard_file:
+        onboard = load_onboard_file(args.onboard_file)
+        args = apply_onboard(args, onboard)
+        print(('note: 参数来自 onboard 文件 %s（label=%s，identity=%s）'
+               % (args.onboard_file, args.tailnet_label, args.identity_mode or '(沿用/默认)')),
+              file=sys.stderr)
     receipt = install(with_agentkit=args.with_agentkit, agentkit_agent=args.agentkit_agent,
                       agentkit_consumer=args.agentkit_consumer,
                       agentkit_workspace=args.agentkit_workspace,
@@ -1795,7 +1985,8 @@ def main():
                       tailnet_ks_host=args.tailnet_ks_host,
                       tailnet_label=args.tailnet_label,
                       tailnet_hostname=args.tailnet_hostname,
-                      tailnet_tags=args.tailnet_tag)
+                      tailnet_tags=args.tailnet_tag,
+                      target_open_id=args.target_open_id)
     print(json.dumps(receipt, ensure_ascii=False, indent=2))
     activation = receipt.get('activation') or {}
     bridge_ok = bool((activation.get('bridge') or {}).get('ok'))
