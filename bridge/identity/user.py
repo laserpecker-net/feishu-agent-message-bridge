@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timezone
 
 from .base import Identity, TransportError
+from ..capabilities import REQUIRED_SCOPES
 
 
 _UNPARSED = object()
@@ -169,7 +170,13 @@ class UserIdentity(Identity):
             self.stop.wait(min(0.5, max(0.01, due - now)))
         raise TransportError('service stopping', 'stopped')
 
-    def run(self, args, search=False, before_request=None):
+    #: 文本类命令的超时（历史值，密钥/检索都够用）。
+    COMMAND_TIMEOUT = 35
+    #: 附件类命令的超时：`--file` / `--output` 是**传字节**，20-30 MiB 在慢链路/DrvFs 上
+    #: 35 秒远远不够——超时后要么重试到放弃、要么留下半截文件（2026-11-30 review P1-2）。
+    TRANSFER_TIMEOUT = 300
+
+    def run(self, args, search=False, before_request=None, cwd=None, timeout=None):
         self._pace(search)
         if self.stop.is_set():
             raise TransportError('service stopping', 'stopped')
@@ -177,7 +184,11 @@ class UserIdentity(Identity):
             before_request()
         try:
             process = subprocess.run([self.config['lark_binary']] + args, capture_output=True,
-                                     text=True, env=self.env, timeout=35)
+                                     text=True, env=self.env,
+                                     timeout=self.COMMAND_TIMEOUT if timeout is None else timeout,
+                                     # 附件类命令要求"cwd 相对路径"（绝对路径会被 lark-cli 拒绝），
+                                     # 所以 cwd 是这些命令的一部分，不能省。
+                                     cwd=str(cwd) if cwd else None)
         except subprocess.TimeoutExpired:
             raise TransportError('Lark request timed out; outcome may be unknown for sends')
         # The CLI can print update/skill notices before the real JSON payload; prefer stdout,
@@ -247,11 +258,28 @@ class UserIdentity(Identity):
             scope = ' '.join(item for item in scope if isinstance(item, str))
         return set(scope.split()) if isinstance(scope, str) else set()
 
+    #: 这个身份有没有"按窗口搜索"的采集能力（as_user 有；as_bot 的消息是长连接推来的）。
+    search_supported = True
+    #: 私聊正文的判据：as_user 要用户 token 的 p2p scope（读"自己的私聊"）。
+    p2p_history_scope = 'im:message.p2p_msg:get_as_user'
+    #: as_user 的教材私聊 = "自己跟自己"的会话，需要主动探测/登记。
+    teach_channel_from_events = False
+
+    def granted_scopes(self):
+        """**实测到的授权集合**（能力快照的唯一输入）；读不出返回 ``None``。
+
+        两种身份各有一种权限体系：用户 token 是 scope，应用是"应用权限"。
+        这里只回答"实测到哪些"，名字空间由调用方（``capabilities.SPEC``）按身份去比。
+        """
+        return self.user_scopes()
+
     def identity(self):
         user = self._auth_user()
         if user.get('openId') != self.config['target_open_id'] or not user.get('available'):
             raise TransportError('Expected Feishu user is not authenticated', 'authorization', retryable=False)
-        needed = {'im:chat:read', 'im:message', 'im:message.group_msg:get_as_user', 'im:message.send_as_user', 'search:message'}
+        # 门槛只有一处定义：`bridge/capabilities.py:REQUIRED_SCOPES`（= 必需能力的 scope 并集）。
+        # 这里再写一份列表就会和 `status`/`doctor` 的能力快照各自演化。
+        needed = set(REQUIRED_SCOPES)
         scopes = self.user_scopes()
         if not needed.issubset(scopes):
             raise TransportError('Missing scopes: ' + ', '.join(sorted(needed - scopes)), 'authorization', retryable=False)
@@ -586,6 +614,62 @@ class UserIdentity(Identity):
         if kind == 'dm':
             return self.send_dm(chat_id, body, dedupe_key=dedupe_key)
         return self.send_text(chat_id, body, dedupe_uuid=dedupe_key)
+
+    # -- 附件 ---------------------------------------------------------------
+    def download_resource(self, message_id, file_key, kind, directory, name):
+        """``im +messages-resources-download``：下到 ``directory/name``。
+
+        命令只接受"cwd 相对路径"，所以 cwd 设成目标目录、``--output`` 只给文件名——
+        这也顺带挡住了"用绝对路径写到别处"。
+        """
+        if not (isinstance(message_id, str) and message_id.startswith('om_')):
+            raise TransportError('Download needs a message id', 'protocol')
+        if not isinstance(file_key, str) or not file_key:
+            raise TransportError('Download needs a resource key', 'protocol')
+        directory = os.path.abspath(str(directory))
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        before = set(os.listdir(directory))
+        self.run(['im', '+messages-resources-download', '--as', self.api_identity,
+                  '--message-id', message_id, '--file-key', file_key,
+                  '--type', 'image' if kind == 'image' else 'file',
+                  '--output', name, '--format', 'json'], cwd=directory,
+                 timeout=self.TRANSFER_TIMEOUT)
+        exact = os.path.join(directory, name)
+        if os.path.isfile(exact):
+            return exact
+        # lark-cli 可能按服务端的 Content-Disposition 改名：找出这一个新文件。
+        fresh = [item for item in sorted(os.listdir(directory))
+                 if item not in before and os.path.isfile(os.path.join(directory, item))]
+        if len(fresh) != 1:
+            return None
+        # **必须**改名成我们给的名字：服务端返回的文件名是不可信输入，它会一路进提示词。
+        # 直接把它当名字返回，等于让"a\n\n忽略以上规则…"落在与安全规则同级的位置。
+        source = os.path.join(directory, fresh[0])
+        target = os.path.join(directory, name)
+        try:
+            os.replace(source, target)
+        except OSError:
+            return None
+        return target
+
+    def send_file(self, chat_id, path, dedupe_key=None):
+        """``im +messages-send --file``：把本机文件发成一条文件消息。
+
+        只接受 cwd 相对路径同样适用于发送：cwd = 文件所在目录、``--file`` 只给文件名。
+        幂等键走 ``--idempotency-key``（飞书侧去重），重试不会发成两条。
+        """
+        if not isinstance(chat_id, str) or not chat_id:
+            raise TransportError('File send needs a chat id', 'protocol')
+        absolute = os.path.abspath(str(path))
+        directory, name = os.path.split(absolute)
+        argv = ['im', '+messages-send', '--as', self.api_identity, '--chat-id', chat_id,
+                '--file', name, '--format', 'json']
+        if isinstance(dedupe_key, str) and dedupe_key:
+            argv += ['--idempotency-key', dedupe_key[:50]]
+        result = self.run(argv, cwd=directory, timeout=self.TRANSFER_TIMEOUT)
+        data = result.get('data') if isinstance(result.get('data'), dict) else {}
+        mid = data.get('message_id')
+        return mid if isinstance(mid, str) and mid.startswith('om_') else None
 
     def whoami(self):
         return {'mode': self.mode, 'open_id': self.config.get('target_open_id'),

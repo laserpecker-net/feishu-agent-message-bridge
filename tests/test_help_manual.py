@@ -91,7 +91,9 @@ class TriggerTests(unittest.TestCase):
         self.assertTrue(self.wants(message('@_user_1 help！')))
 
     def test_vague_words_do_not_open_the_manual(self):
-        for word in ('帮助', '怎么用', '说明书'):
+        # 注意：2026-12-02 起「帮助」「说明书」是 help 的**真命令**（别名），不再算模糊说法。
+        # 这里验证"看得出在喊它、但不是精确命令"的说法不会被当成命令。
+        for word in ('怎么用', '帮助一下', '说明一下'):
             with self.subTest(word=word):
                 self.assertFalse(self.wants(message(word)))
 

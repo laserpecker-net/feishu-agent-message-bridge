@@ -20,8 +20,20 @@ consumer-state/
 agent-runs/
 codex-runs/
 
+# 共享教材（KS）本机产物：状态、待重放计量、备份 dump、历史占位库
+# 真值是"这台机器跑过什么"，不属于源码；`*.dump` 是 pg_dump 全量备份（含共享教材正文与 owner_open_id）。
+# 三处一起改的规矩：这里 + docs/local-only.md + tests/test_repo_hygiene.py 的 LOCAL_ONLY_MUST_BE_IGNORED。
+*.dump
+knowledge-state.json
+knowledge-pending.jsonl
+ks.sqlite3
+
 # 本地一次性笔记/评审产物：不进仓库，避免下一次维护把它们当成现行文档
 acceptance/
+# 例外：docs/acceptance/ 放的是**脱敏后的**验收结论（机器判据、只有数字与命令），要进 git；
+# 根 acceptance/ 仍是本机原始证据（含地址/账号/输出），继续忽略。两者别混。
+!docs/acceptance/
+!docs/acceptance/**
 coordination/
 reviews/
 CHECKPOINT.md
@@ -33,6 +45,8 @@ CURSOR-SUBSCRIBER*.md
 
 # Local ops state (attention watcher)
 var/
+# 知识挖掘候选（KS-MINING.md §5）：本机聊天提炼出的候选教材正文 + 证据 id，只在本地
+var/candidates/
 
 # Local evidence snapshots (contain the operator's own open_id / stray artifacts)
 research/
@@ -48,3 +62,13 @@ docs/windows-hosts.csv
 
 # 离线 SSH 一键包里的微软 MSI（6.9 MB 二进制，不进 git；复原见 tools/windows/ssh-bootstrap/NOTES.md）
 tools/windows/ssh-bootstrap/*.msi
+
+# ── 密钥与"一键安装包"（2026-12-03）────────────────────────────────────────────
+# Tailscale 预授权 key / API token、KS 登记令牌、应用 secret、以及打出来的同事包：
+# 一律只放仓库外（默认 ~/Documents/dsh-ops/），万一被放进仓库目录也绝不进 git。
+*.authkey
+*.enroll.token
+*apikey*.env
+miner.env
+feishu-onboard-*.zip
+onboard.json

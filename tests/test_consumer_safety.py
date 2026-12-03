@@ -546,3 +546,28 @@ class EscalationContractTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class QuotedRedirectTests(unittest.TestCase):
+    """引号里的 `>` 不是 shell 重定向（2026-11-30 真机误杀）。"""
+
+    def test_a_greater_than_inside_quotes_is_not_a_truncating_redirect(self):
+        # 回话端读附件时模型写了 `struct.unpack('>I', data)`：那个 `>` 在引号里，
+        # shell 不当重定向，但旧规则按字面匹配，把整轮杀掉（连杀两轮后才失败）。
+        import consumer_safety as safety
+        command = 'python3 -c "import struct; print(struct.unpack(\'>I\', b\'\\\\0\\\\0\\\\0\\\\1\'))"'
+        self.assertFalse(safety.blocked_command(command))
+        for allowed in ('awk \'{ if ($1 > 2) print }\' file.txt', 'grep "a>b" log.txt',
+                        'python3 -c "print(1 > 2)"'):
+            self.assertFalse(safety.blocked_command(allowed), allowed)
+
+    def test_a_real_redirect_is_still_blocked(self):
+        import consumer_safety as safety
+        for blocked in ('echo hi > /tmp/x.log', 'python3 -c "x" > out.txt', 'cat a 2> err.txt'):
+            self.assertTrue(safety.blocked_command(blocked), blocked)
+
+    def test_destructive_verbs_are_still_caught_inside_quotes(self):
+        """只让"引号里的 `>`"这条事实豁免；动词在引号里照样拦。"""
+        import consumer_safety as safety
+        for blocked in ('bash -c "rm -rf /tmp/x"', "sh -c 'dd if=a of=b'", 'sudo rm -rf /'):
+            self.assertTrue(safety.blocked_command(blocked), blocked)

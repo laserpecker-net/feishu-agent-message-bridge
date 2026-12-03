@@ -34,15 +34,17 @@
 | 3 | 说明书 `help` | 发全文（可切条） | 同 | 收到说明书 + 零系统词 |
 | 4 | 任务卡 | 五段人话 + 代码写死动作行 | 同 | 卡片逐段断言 |
 | 5 | 三档批准 + `owner_direct` | 引用/唯一待批/命令/主人直派 | 同 | 四种 `approval_kind` 各一条用例 |
-| 6 | `work` 事件 + 干活端 | `dsh-worker` + 独立目录 + 产物清单 | **同一形态**（本切片核心） | 各自跑一件自检活：产物目录里有文件 + 群里回执带路径（**无 hash**） |
+| 6 | `work` 事件 + 干活端 | `dsh-worker` + 独立目录 + 产物清单（2026-11-30 起带 `sha256`） | **同一形态**（本切片核心） | 各自跑一件自检活：产物目录里有文件 + 群里回执带路径 + `handoff.json` 里有 `sha256` |
 | 7 | 结果回写 | 群里带引用 + 私聊交接单 | 同 | `say.parent_id` 指向原消息 |
 | 8 | 失败语义 | 九种 `kind` → 状态+人话 | 同（九种都覆盖，含 Windows 两种新的） | 每种各一条用例 + 交接单齐全 |
-| 9 | 慢响应回执 | 15 秒应一声 / 180 秒报进度 | 同 | 秒答不发；慢答两条 |
+| 9 | 慢响应回执 | 15 秒应一声 / 60 秒起报 + 静默续报（**最多 7 条**，2026-11-30 起） | 同 | 秒答不发；慢答有回执、有进度、条数不超上限 |
 | 10 | 待人工项与关单 | `attention list/close` | 同 | 关单后 `attention_clear=ok` |
-| 11 | 出站唯一出口 | outbox v11 | 同 | `test_single_exit` 全绿 |
+| 11 | 出站唯一出口 | outbox **v12**（`kind` 含 `file`） | 同 | `test_single_exit` 全绿（`send_file` 在白名单里） |
 | 12 | 安装/升级/回滚 | `install.py` + launchd | **同一份 `install.py` + systemd** | `--verify` rc=0；`running_release` 正确 |
 | 13 | 体检 | `doctor --assert` | 同 | rc=0，九项全 ok |
 | 14 | 浏览器（ego） | 有 | **平台无此能力** | 两端一致的"诚实回话"机制（见 §4） |
+| 15 | 入站附件（收图/收文件） | 下到 `<bridge home>/inbound/<消息 id>/` | 同（桥在 WSL 里跑 lark-cli） | `pytest tests/test_inbound.py tests/test_attachment_cli_contract.py -q` + 真机发图/发 CSV |
+| 16 | 产物回传（发文件） | outbox `kind='file'` → 飞书文件消息 | 同，但 `worker.work_root` 必须在 `/mnt/<盘符>/…` | `pytest tests/test_artifact_upload.py -q` + 真机收文件 |
 
 ## 2. 只允许这六处实现不同（其余必须同一份代码）
 

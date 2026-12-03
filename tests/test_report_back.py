@@ -4,7 +4,7 @@
 
 1. **顺序**：入队 → 落账 → ack。先 ack 再发，崩溃就把结论永久留在账本里；
 2. **幂等**：同一次结论重放不刷屏；重派之后是新结论，不能被上一次的键吞掉；
-3. **接得上**：失败/被拦住不是终点——交接单要能发出去，`执行` 要能重新派活。
+3. **接得上**：失败/被拦住不是终点——交接单要能发出去，`重试` 要能重新派活。
 """
 
 import json
@@ -76,7 +76,7 @@ class ReportTextTests(unittest.TestCase):
 
     def test_blocked_asks_for_execute_not_a_new_word(self):
         body = report.group_blocked(kind='lock_conflict', dm_sent=True)
-        self.assertIn('回我「执行」', body)
+        self.assertIn('回我「重试」', body)
         self.assertNotIn('继续', body)  # 不新造命令词
 
     def test_summary_is_trimmed_to_the_limit(self):
@@ -205,7 +205,7 @@ class WorkerCase(unittest.TestCase):
         task = self.store.get_task(self.store.connection.execute(
             "SELECT id FROM tasks").fetchone()['id'])
         self.assertEqual(task['state'], 'blocked')
-        self.assertIn('回我「执行」', task['open_question'])
+        self.assertIn('回我「重试」', task['open_question'])
 
     def test_blocked_group_message_tells_him_what_to_reply(self):
         self.make_task()
@@ -216,7 +216,7 @@ class WorkerCase(unittest.TestCase):
         self.worker.tick()
         row = self.store.connection.execute(
             "SELECT * FROM outbox WHERE uuid LIKE 'work-result:%:group'").fetchone()
-        self.assertIn('回我「执行」', row['body'])
+        self.assertIn('回我「重试」', row['body'])
 
     # -- 顺序与恢复 ---------------------------------------------------------
     def test_outbox_is_written_before_the_event_is_acked(self):
@@ -298,7 +298,7 @@ class WorkerCase(unittest.TestCase):
 
 
 class ExecuteCommandTests(unittest.TestCase):
-    """`执行` 在没有待批卡时，去重派卡住的活——不新造命令词。"""
+    """没有待批卡时，`重试` 去重派卡住的活（旧词 `执行` 仍可用，但广告只教 `重试`）。"""
 
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -319,7 +319,7 @@ class ExecuteCommandTests(unittest.TestCase):
         self.store.approve_task(task['id'], approval_mid='om_cmd', approval_kind='command',
                                 hints_text='做', now=self.now)
         self.store.record_work_result(task['id'], state='blocked', now=self.now,
-                                      note='卡住了', open_question='关掉会话之后回我「执行」')
+                                      note='卡住了', open_question='关掉会话之后回我「重试」')
         self.task_id = task['id']
 
     def tearDown(self):

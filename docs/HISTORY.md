@@ -3786,7 +3786,7 @@ Windows 开发机当天的真机验收暴露两件事，都属于**交付层**�
 ## 2026-11-21：as_bot 真机三个坑（open_id 按应用隔离 / 长连接会被别的客户端抢 / 命令通道是私聊）
 
 **一、飞书 open_id 是"按应用隔离"的。** 同一个人在不同应用下有不同 open_id：
-本人在 `cli_aaa504…` 下是 `ou_c746…`，在 `cli_aa883a4d…` 下是 `ou_076c…`。
+本人在 `<user-app-id>…` 下是 `<user-open-id>…`，在 `<bot-app-id>…` 下是 `<owner-open-id>…`。
 于是 as_bot 的"主人判定"必须用**当前应用下的 open_id**，用别的应用的 id 会永远判不出主人，
 表现为"命令不生效、只有普通对话"。开发机首测的 `help` 不返回说明书就是这个原因。
 
@@ -3842,3 +3842,361 @@ as_bot 下机器人不可能自己给自己发消息，所以命令只认 p2p �
 
 教训与之前"装了不启动"同类：**判据必须落在"东西真的在工作"上**（token 能读、`/health` 200、
 身份真的 ready），而不是"文件写出来了"。
+
+## 2026-11-27：共享教材（KS）的四个决定——为什么做、为什么 PG、为什么 open_id + 白名单、为什么 v1 不缓存
+
+> 背景：教材一直只有"一个人踩过的坑"，换台机器、换个人就归零。这一轮把它做成**团队共享副本**。
+> 权威文档在本地协调目录 `coordination/feishu-kb-20261125/`（不进 git）：`KS-SPEC.md`（后端契约）、
+> `KS-PROTOCOL.md`（两端交互）、`KS-CORE-DESIGN.md`（算法与缓存取舍）、`KS-RUNBOOK.md`（部署）、
+> `PLAN-SHARED-TEACHINGS-v2.md`（方案/裁定/风险）、`SEARCH-ENGINE-EVAL.md`（检索引擎实测）。
+> 进 git 的只有结论摘要：[CONTRACTS.md](../CONTRACTS.md) 的「共享教材（KS）」一节。
+> 本节记的是**为什么这么定**，接口长什么样以 SPEC/PROTOCOL 为准。
+
+### 一、为什么做共享教材：要的是复利，不是"多一个库"
+
+**决定**：把教材从"每人一台机的 jsonl"扩成"本地真身 + 团队共享副本"，**分享是显式动作**（`teach share` 先打印原文再确认）。
+
+**依据（主人裁定①，2026-11-25，见 `PLAN-SHARED-TEACHINGS-v2.md` §0）**：
+- 教材的价值只在**复用**上：同一句话第二次、第三次被**另一个人**注入，才算资产；单机教材永远只有一个人的经验。
+- 所以必须**离机入库**——共享副本要活在一台两台机器都够得着的地方，本机 jsonl 做不到。
+- 代价是**接受一条新边界**，且是明写的、不是顺手加个云：共享条目正文 + 归属人 `open_id` 会离开本机、
+  落进云主机 PG；**谁能登那台机器谁就能读**。约束与口径见 [CONTRACTS.md](../CONTRACTS.md)「共享教材（KS）」
+  的数据边界，以及 PLAN §11/§12 的风险登记（R15/R20/R21）。
+- v1 只证明"**闭环真转过一次**"：闸门是 ≥10 条、≥1 条被另一人注入、报告里出现 2 个 `origin`；
+  不承诺"有用"——最多证明"被注入过"（PLAN §12 R6）。
+
+**当时踩的坑/约束**：
+- 旧 CONTRACTS 写着"教材不额外外发、纯本地不联网"。共享之后这句话**不再成立**，必须**显式取代**而不是悄悄留着：
+  现在由 CONTRACTS「共享教材（KS）」一节取代它，但"本地真身仍是 `home/teachings.jsonl`、不进 git"这两条**保留**。
+- **本地真身不能动**：`home/teachings.jsonl` 是唯一真身，`home/memory.sqlite3` 只是可删可重建的派生索引（不含正文），
+  KS 是**副本**。反过来做（真身搬上云）就是断网一天没人有教材。
+
+### 二、为什么是 PostgreSQL，不是 SQLite 也不是 Elasticsearch
+
+**决定**：v1 底座 = **PostgreSQL 16**（本机服务、unix socket、`pgx/v5`）；**打分仍在 Go 里**，
+不用 `tsvector`/BM25/ES 的 analyzer。
+
+**依据（`SEARCH-ENGINE-EVAL.md`，同机、同语料、同查询实测）**：
+
+| 引擎 | 2,000 条 p50 | 100,000 条 p50 | 常驻内存 |
+|---|---|---|---|
+| SQLite 自建倒排 | **2.36 ms** | 18.17 ms | ≈0（进程内） |
+| PG 16 + `pg_trgm`（整句 similarity） | 9.99 ms | 17.90 ms | **53 MB** |
+| ES 8.13 + cjk/BM25 | 3.24 ms | **2.60 ms** | **1.43 GB** |
+
+- **效率会随规模翻转**：我们 v1 的量级（两人、≤2000 条）SQLite 最快；10 万条时 ES 反超。
+  但 ES 的常驻内存 **1.43 GB ≈ 云主机 3.5 GB 的 40%**，还没算 KS 与 bridge；PG 只要 53 MB。
+- **ES 的收益在功能不在速度**：错字容错/同义词/高亮/分面聚合都要显式配（fuzziness、同义词、拼音插件），
+  默认配置下三种引擎对"换一个字"都只有 2/12 命中。为"检索更快"上 ES 是错配。
+- **不做两次迁移**（主人 2026-11-27 拍板）：先用 SQLite 再搬 PG，等于把 schema、迁移脚本、pgx、
+  备份、并发去重（`ON CONFLICT`）各写两遍；既然 PG 是最终方向，就一步到位。
+- **确定性不受影响**：打分公式（idf/coverage/recency/lenPen）在 Go 里，引擎只当存储；
+  换引擎不动 `KS-SPEC.md` 的契约，也不动 `norm_impl_hash` 跨语言合同。
+
+**未来触发条件（写进文档，不靠感觉）**：条目 >5 万 或检索 p99 >100 ms → 先在 PG 侧优化
+（`pg_trgm` 子串路径 0.12 ms，编号/名称精确找极快）；需要**人用的搜索**（容错/高亮/分面）或 >100 万条 →
+ES 只做**旁路**，**绝不进 claim 热路径**（claim 只允许两次调用、总预算 ≤700 ms，不允许第二个网络跳）。
+
+**踩过的坑**：
+- FTS5 默认分词器把一整串汉字当成一个 token：收"本月收入合计"、查"收入"匹配不上；装 trigram 又要看 SQLite 版本
+  （Windows 侧当时未验证）。所以从第一天起就是**自建倒排 + 汉字二元组**，不依赖引擎分词。
+- 云主机 3.5 GB 且无 swap：ES 直接否掉；PG 只开 unix socket + peer 认证，5432 不对外。
+
+### 三、为什么身份是 open_id + 白名单（没有 token、没有共享口令）
+
+**决定**：请求头 `X-KS-Open-Id` + `X-KS-Label`；服务端要求 `(open_id, label)` **同时命中白名单某一行**
+（按机器授权，不是按人）；加人 = 白名单加一行 + reload（1–2 秒，不改代码、不停机）。
+
+**依据（主人 2026-11-26 裁定③，见 `GOVERNANCE-QUESTIONS-v1.md` §3.0/§5）**：
+- 主人的原话是"token 先不用那么复杂"：**2 人试点**再叠一套 token/哈希/注册，运维成本大于它挡住的损失。
+- 真实边界不在应用层，而在**传输层**：云主机只开 22、KS 的 8477 只绑回环、只能经 SSH 隧道到达。
+  **认证实际由 SSH 通道承担**——这是裁定里写明的一句话，不是我们的辩解。
+- 撤销语义从"吊销 token"变成"从白名单移除"，1–2 秒生效；同一人两台机 = 两行（同 `open_id`、不同 `label`）。
+
+**代价（必须对外说清，不是疏忽）**：
+- `open_id` 是**自报**的、不做密码学校验 ⇒ 能连上 8477 的进程可以冒用身份 ⇒ **审计与复利数字是"互信级"**；
+- **读权限尚未管控**：白名单内人人可读 `company`，**不得表述为"已按权限隔离"**（试点口径写在 CONTRACTS 里）；
+- 云主机 root / 云厂商控制台 / 快照 = 能读全部共享教材与归属人（见 [CONTRACTS.md](../CONTRACTS.md) 数据边界）。
+
+**v2 升级路径（同一件事不做两遍）**：读授权上线时**一并**换真凭证——`Actor` 结构不变，只改"怎么得到 Actor"
+（从"读请求头"改成"验证凭证"）。触发条件：人数 >3、需要对外访问、或出现"某条不该给某人看"的实际诉求。
+
+### 四、为什么 v1 不做缓存
+
+**决定**：v1 **零结果缓存**（进程内也没有），只做"零成本的两件事"（连接参数、页缓存这类一行配置）。
+
+**依据（`KS-CORE-DESIGN.md` §4）**：
+- **claim 是短命 CLI 进程**：一次 claim 一个进程，干完就退；进程内 LRU 根本没有"第二次命中"的机会，
+  做缓存之前得先有常驻进程。
+- **落盘缓存会把撤回永久化**：撤回承诺的是"即时生效"，磁盘缓存/整表快照会让撤回过的条目复活
+  （跨两次提交的 dump 就会回魂；缓存条目还必须带 `rev`、且在同一读事务里取 rev + 数据，规则一笔写错就出事）。
+- **命中率不划算**：query 是随手一条用户消息，设想命中率 <5%；收益抵不上"撤回语义"的风险。
+- 所以 v1 的降级代价是**明确接受**的：KS 不可达时没有共享条目（可用性下降），
+  换来"撤回即时 + 不会有缓存一致性 bug"。**不做缓存 ≠ 没有代价**，只是代价划算。
+
+**触发条件（达到任一再上缓存，已写进 SPEC）**：T1 检索 p99 >50 ms 持续一周；T2 active >2 万；
+T3 Σdf >1e5；T4 KS 变成常驻进程（claim 不再短命）；T5 检索 >50 QPS。
+届时按 `KS-CORE-DESIGN.md` §4 的最小设计做（带 `rev`、TTL 300 s、不含 `open_id`、**永不落盘**）。
+
+### 附：这一轮落进仓库的东西（判据可复跑）
+
+| 东西 | 位置 | 判据 |
+|---|---|---|
+| 契约摘要（别人不能改错的那几条） | [CONTRACTS.md](../CONTRACTS.md)「共享教材（KS）」 | 与 SPEC/PROTOCOL 交叉 grep 无矛盾 |
+| 跨语言一致性语料 + Python 侧测试 | [tests/corpus/token_conformance.jsonl](../tests/corpus/token_conformance.jsonl)、[README](../tests/corpus/README.md)、[tests/test_token_conformance.py](../tests/test_token_conformance.py) | `pytest tests/test_token_conformance.py -q`、`tools/gen_token_corpus.py --check` |
+| 契约测试替身（假 KS） | [tests/ks_double.py](../tests/ks_double.py) | `pytest tests/ks_double.py -q`（14 个可参数化故障场景） |
+| 全量门禁 | [tools/check-ks.sh](../tools/check-ks.sh) | `bash tools/check-ks.sh`（**PENDING/SKIP ≠ 绿**，退出码 3） |
+| 卫生门禁扩展（KS 本地产物与内部标识） | [tests/test_repo_hygiene.py](../tests/test_repo_hygiene.py)、[docs/local-only.md](local-only.md) | `pytest tests/test_repo_hygiene.py -q` |
+
+## 2026-11-27：安装器把 KS 隧道单元删了（升级"成功"、链路全断）
+
+**现象**：`python3 install.py` + `feishu-bridge restart` 一切正常（release_id 换了、doctor 全绿），
+但 `curl 127.0.0.1:8477/healthz` 立刻 `Connection refused`；`launchctl print gui/$(id -u)/io.feishu-agent.knowledge-tunnel`
+报 not found。`feishu-bridge knowledge status` 仍显示 `ok`（它只看本机计数，不联网），所以"看起来没问题"。
+
+**判据**：install 输出（receipt）里 `legacy_services_removed` 含
+`~/Library/LaunchAgents/io.feishu-agent.knowledge-tunnel.plist`；`ls ~/Library/LaunchAgents | grep feishu`
+少了 knowledge-tunnel；8477 无监听。
+
+**根因**：`install.py::_remove_legacy_services` 的清理判据是"**不在 `CURRENT_LABELS`**、且 label/文件名带
+`feishu` 或 argv 指向本安装 ⇒ 当成旧版本删掉"。KS 隧道单元由人手工按 `INSTALL-MACOS.md` §12.5 创建，
+当时没登记进 `CURRENT_LABELS` ⇒ 每次升级都被当成 legacy 删掉。同一机制 2026-11-19 已经删过一次
+S3a 的干活端单元（那次是测试当场抓到）；这次没有单元级测试覆盖"新增单元必须登记"。
+
+**修法**（`task-47`，已落地）：
+1. `install.py` 定义 `KNOWLEDGE_TUNNEL_LABEL = 'io.feishu-agent.knowledge-tunnel'` 并加入 `CURRENT_LABELS`；
+2. `tests/test_install.py::LegacyServiceRegistrationTests` 钉住两条：登记过的隧道单元升级不删；
+   真 legacy 名（带 feishu）仍然删（防止改宽成"谁都不删"）；
+3. `INSTALL-MACOS.md` §12.1 补"升级后先 `curl -fsS 127.0.0.1:8477/healthz` 确认隧道，消失按 §12.5 重建"。
+
+**规则（写在这儿，下次别再踩）**：**任何 `io.feishu-agent.*` 单元（不管谁建的）都必须登记进
+`CURRENT_LABELS`**，否则升级即删；新增单元时同时补一条 `_remove_legacy_services` 的测试。
+
+**验证**：`pytest tests/test_install.py::LegacyServiceRegistrationTests -q`（3 passed）+
+`grep -n KNOWLEDGE_TUNNEL_LABEL install.py` 命中且在 `CURRENT_LABELS`；真机下次升级时确认隧道单元还在。
+
+## 2026-11-30：把 dsh-im 比我们强的那几层搬进来（能力快照 / 静默心跳 / 绑定闸门 / 产物摘要）
+
+**背景**：研读了 `xmanrui/dsh-im` v5.11.0（研读笔记在 `research/facts-dsh-im.md`，本机文件不进 git）。
+结论是它只在**机器人身份**下成立（全仓无 `user_access_token`），替换不了我们；但"一次对话怎么跑得好"
+这一层它比我们成熟。选四条已经能落地、且我们确实缺的搬进来，**其余照抄会伤到我们自己的边界**（见末尾）。
+
+| 搬进来的 | 我们之前的坑 | 落点 |
+|---|---|---|
+| 能力快照（四态 + 原因 + 不许乐观） | "缺哪个 scope"散在三处；"上传文件没实现"哪里都没说 | `bridge/capabilities.py`、`status.json.capabilities`、`doctor` 的 `capabilities` |
+| 静默心跳续报 | 回话预算 240 秒，180 秒才报一次进度 = 整段路程一声 | `consumer_runtime.SlowNotice`（60 秒起报，最多 **4** 条——**已被第三波改成 7 条**，见本节末的注） |
+| 绑定闸门（投递那一刻再判归属） | 活被作废后干活端仍往群里报"跑完了"，而 CAS 静默失败，两边账对不上 | `Worker._binding_gap` / `_report` / `_conclude` |
+| 产物内容身份（摘要 + 不跟符号链接） | 清单只有路径与大小；符号链接可以把 `space` 外的文件报成产物 | `workbench._artifacts`、`handoff.json`、群消息"另有 N 个符号链接没算产物" |
+
+**判据（可复跑）**：
+`python3 -m pytest tests/test_capabilities.py tests/test_ack_progress.py tests/test_worker.py tests/test_workbench.py -q`；
+`feishu-bridge doctor --assert` 的 JSON 里 `checks[capabilities].status` 必须是 `ok`（缺必需授权时 `fail`，
+只是"判断不了"时 `warn`）；`status.json` 里 `capabilities.schema_version == 1`。
+
+**这次刻意没抄的三条**（写在这儿，别下次又"顺手对齐"）：
+1. **"设置读不到就当关闭"**：dsh-im 在投递开关读不到时按关闭处理。我们的规矩是反的（`AGENTS.md` §1：
+   拿不到配置宁可启动失败），所以能力快照的探测失败记 `degraded` 并让 `doctor` 报 **warn**，
+   **不**悄悄按最保守的方式跑；
+2. **先设计完整语义层**：dsh-im 118 个版本后 `createSemanticMessage()` 仍只有测试在用（它的 ADR 也承认
+   是"增量包裹"）。我们只加薄薄一层纯函数模块，不加"统一语义模型"；
+3. **每个机器人几十个开关**：那是它要服务陌生人和多租户的代价。我们是单人自用，新行为尽量**不给开关**
+   （心跳常数就是常数，`SLOW_MAX_NOTICES` 写在代码里并被测试钉住；**"就是 4"已被第三波推翻**：
+   预算自适应到 420 秒之后，上限改成 7 条并由不等式钉住"末句距预算末尾 ≤ 一个心跳"，见下一节）。
+
+**规则（新增，属于以后每次都得守的那类）**：**能力判断只允许有一张表**。
+新加一个"能不能做 X"的判断时，改 `bridge/capabilities.py:CAPABILITIES`，不要在调用点写
+`if scope not in ...`；真的没实现，就写 `implemented=False`——写进表里等于**公开声明"别指望它"**，
+比等人试到失败强。判据：`tests/test_capabilities.py::SingleSourceTests`（启动门禁与能力表必须是同一份）。
+
+## 2026-11-30（第二波）：静默看门狗 / 能力表写清"平台债" / 身份契约循环跑
+
+第一波搬了能力快照、静默心跳、绑定闸门、产物摘要。接着把剩下能搬的搬完，并把**搬不动的原因**
+写进代码而不是留在脑子里。
+
+| 搬进来的 | 之前的坑 | 落点 |
+|---|---|---|
+| 静默看门狗（`workbench.idle_seconds`，默认 600s，`0`=关） | 只有总时长 deadline：卡死在第 2 分钟的进程会把 1800 秒预算全烧掉，交出来的话还只能说"超时了" | `bridge/workbench.py`；新结局 `stalled`（进 `BLOCKED_KINDS`，群里问"回我执行"） |
+| 能力表补 `platform` + `fallback` 两列 | 「平台能做我们没做」和「平台就不行」混成一团，两种债都没人还 | `bridge/capabilities.py`；新增声明 `inbound_attachment` / `message_edit` |
+| 身份契约测试（同一契约循环跑 `as_user`/`as_bot`） | 两个身份各写各的测试，语义漂了没人知道 | `tests/test_identity_contract.py` |
+| 台账 `docs/plan-carry-dsh-im.md` | 研读结论散在对话里，下次又得重读一遍 | 本文件；每项写状态 + 判据 + 不搬的理由 |
+
+**两条以前写错的"事实"，这次更正了**（都在 `AGENTKIT.md`）：
+
+1. "三个真实 CLI 都没有续跑参数" —— **错在按参数名找能力**。`dsh 0.2.2-rc.4` 的 headless 有
+   `--session-id <id>`（"adopt the persisted Session"），判据：`dsh headless --help | grep -- --session-id`。
+   所以我们交接单里那条 `dsh headless --session-id <id> --json -` **今天真的能跑**，不是摆设。
+   `codex` 仍是 `--ephemeral`（不可续）、`cursor` 未确认。
+2. "个人账号能发文字和图片" —— 发**文件**也行（`lark-cli im +messages-send --file`，user 身份），
+   限制是 cwd 相对路径；但**改已发出的消息不行**（`+messages-edit` 明确 bot only）。
+   所以"原地刷新进度"对个人账号是永久做不到的（不是没做），替代就是心跳续发 + 条数上限。
+
+**这次刻意没做的三项**（都写进台账 §2 了，别当遗忘）：
+产物真回传（要动 outbox schema v11→v12 + 迁移 + 回滚说明）、入站附件（采集侧还没把附件元数据
+放进事件 payload）、回话预算自适应（要先改四个 adapter 的 `generate()` 契约）。
+**半吊子做不如不做**：这三项各动一条主干，拆开做只会留下"两套语义并存"。
+
+**规则（新增）**：能力表里**每一项**都必须有 `platform`（平台行不行 + 证据）和 `fallback`
+（做不到时用户得到什么）。没有 fallback 的能力不许进表——那说明还没想清楚，写进去只会变成
+"看着像支持的坑"。判据：`tests/test_capabilities.py::NoOptimismTests::test_every_capability_states_what_the_platform_can_do_and_what_we_do_instead`。
+
+## 2026-11-30（第三波）：回话预算跟着真实窗口走
+
+**症状（长期存在，没被当成 bug）**：回话端一次生成固定 240 秒（`AGENT_TIMEOUT_SECONDS`）。
+默认外部回复窗口是 600 秒，也就是说**窗口宽裕时我们主动扔掉了 360 秒**——"查了三份文档、
+正准备下结论"的模型在 240 秒被砍，群里只得到一句失败。反过来，消息在队列里等久了，
+固定 240 秒又会撑到窗口外，交不出回复。
+
+**改法**（借 dsh-im"预算不是常数、是剩余窗口的函数"）：
+
+| 项 | 之前 | 现在 |
+|---|---|---|
+| 回话预算 | 常数 240s | `answer_budget(remaining)` = clamp(remaining − 3×20s, **120**, **420**) |
+| 门槛 | `remaining <= 240 + 60` 才判来不及 | `remaining <= 120 + 60` |
+| 静默看门狗（回话端） | 无 | `ANSWER_IDLE_SECONDS = 180`，3 分钟没进展就早收工 |
+| 看门狗默认值 | 只有干活端 600s | 按角色：`replier` 180 / `worker` 600，显式配置优先 |
+| 心跳条数上限 | 4 条（覆盖到 180 秒） | 7 条（覆盖到 360 秒，末句距预算末尾 ≤ 一个心跳） |
+| adapter 契约 | `generate(payload, event, stop)` | 可选 `timeout` / `idle_timeout`，**用签名探测**决定传不传 |
+
+**为什么用签名探测而不是 try/except TypeError**：适配器内部抛的 `TypeError` 会被误当成
+"它不支持新参数"而静默降级——那种 bug 极难查。`consumer-example.py` 是给别人抄的模板，
+三道参数的旧适配器必须继续能用（`tests/test_consumer_escalation.py::test_an_old_three_argument_adapter_still_works`）。
+
+**一个必须同时改的三处**：预算这个数出现在提示词（"你有多少秒"）、`generate_headless(timeout=…)`、
+心跳条数上限。**只改一处就等于让模型按 240 秒规划、系统实际只给 120 秒**——那比不改还糟。
+判据：`tests/test_consumer_escalation.py::AdaptiveBudgetTests` + `tests/test_ack_progress.py::test_heartbeat_cadence_covers_the_whole_budget`。
+
+**没做**：超时后的"延迟补发最终答案"。障碍不在预算而在状态机（超时会把事件标 dead，
+此时答案到达没有合法落点）。**等真机上再出现"预算放宽了还不够"的实例再做**，不先造机制。
+
+## 2026-11-30（第四波）：入站附件 + 产物真回传（schema v12）
+
+dsh-im 最被需要的两项（它的 #16 与图片输入），到这一天之前我们**都没有**：
+别人发张截图 @ 我，模型看到的是 `[image 消息：当前未读取附件内容，请说明问题]`；
+干活端跑完只在群里报一句路径，文件躺在我的机器上——同事根本拿不到。
+
+| 能力 | 之前 | 现在 | 关键边界 |
+|---|---|---|---|
+| 入站附件 | 只有占位文字 | `<home>/inbound/<消息 id>/` 下真文件，提示词里给绝对路径 | 文件名由我们重写（`../../.ssh/id_rsa` 这类名字是路径穿越）；单文件 30MB / 单条 60MB；7 天清理；下载失败在提示词里明说 |
+| 产物回传 | 群里一句路径 | outbox `kind='file'` → 飞书文件消息（最多 3 个/件，≤20MB） | **发送前重新校验**大小与 sha256（库里存的是路径，文件可能在中间被换）；符号链接/工作根外一律拒发；不重试 |
+
+**为什么这次必须动 schema**：`outbox.kind` 上有 `CHECK` 约束，加 `'file'` 只能重建表 →
+`user_version 11 → 12`。**这一步不可逆**：旧 release 读到 v12 会拒绝启动（下界门禁），
+所以升级顺序必须是「停服 → 迁移（自动备份）→ 装新 release → 起 → doctor」，
+回滚要把备份库一起换回去，不是只切 release。运维步骤写进 `INSTALL-MACOS.md` §2。
+
+**Windows 上的两个坑（这次一起处理了）**：
+1. `worker.work_root` 在 cmd-interop 下**必须**配在 `/mnt/<盘符>/…`（否则 cmd.exe 拒绝 UNC 当 cwd），
+   于是产物根本不在 `<home>/work` 下。发送前校验如果只认 `<home>/work`，Windows 上会**一个文件都发不出去**
+   ——现在允许根是 `<home>/work` **加上** 配置里的 `worker.work_root`（`_artifact_roots()`）。
+   判据：`tests/test_artifact_upload.py::test_a_configured_work_root_outside_home_is_allowed`。
+2. `lark-cli` 的 `--file` / `--output` 只收 **cwd 相对路径**（绝对路径直接被拒）。所以发文件与下附件
+   都是「cwd = 目标目录 + 只给文件名」，这同时挡住了"用绝对路径写到别处"。判据：
+   `bridge/identity/user.py` 的 `send_file` / `download_resource` + inbound 的路径断言。
+
+**规则（新增）**：**凡是从库里读出来的路径，发送前必须重新校验**（在允许根下、普通文件、非链接、
+大小与摘要对得上）。库里存路径、发送在另一个时刻/另一个进程，中间什么都可能变；
+"登记时是产物、发送时还是产物"不是天然成立的。判据：`Service._artifact_problem` 的四条用例。
+
+## 2026-12-01：延迟交付（超时 ≠ 不会答）
+
+真机（Windows 开发机）清账时发现 214 条待人工项里有一大类是"回复其实发出去了/只是回读不一致"，
+顺着查出一个更根本的问题：**回话端把"时间不够"和"答不了"当成同一件事**——预算用完就 `AgentFailed`
++ 一条"没能答上"，而实际上再给一个窗口它多半能答上。dsh-im 里对应的是「延迟交付」那条路。
+
+三处改动（没有新增第二条回复通道）：
+
+1. `consumer_safety.AgentTimeout`：超时/停滞有自己的类型，不再靠匹配字符串；
+2. `remaining_seconds` 在"消息窗口已过期但这是重试（新租约）"时用租约剩余时间当新窗口；
+3. 运行时超时 → `fail --error AgentTimeout --retry-delay 2`（可重试），最多 `MAX_TIMEOUT_RETRIES=2` 次，
+   第一次只发"还在想"，用尽才判死并说一次"没能答上"。答案仍走 `reply`（回读校验/幂等/顺序不变）。
+
+同时补了 `_late_notice` 的 notify 去重（同一条事件每次重试各一条，不会刷屏）。
+判据：`tests/test_late_delivery.py`（7 条）。
+
+## 2026-12-01：KS 从 SSH 隧道迁到 tailnet 直连，暴露"回环预算"这个隐藏假设
+
+**现象**：mac 的 `knowledge.host` 从 `127.0.0.1`（SSH 隧道）改成 KS 的 tailnet 地址后，
+`curl http://<ks>:8477/healthz` 是 200、`knowledge status` 也说"远端可用"，但
+`shared_teach.list_teachings()` 一直 `degraded / timeout`。
+
+**根因**：`bridge/shared_teach.py` 的超时是给**本机隧道**定的（connect 100–300ms、retrieve 500ms
+总额、usage 200ms）。tailnet 直连一次往返实测 0.8–1.7s，于是**每一次请求都必然超时**；而
+`knowledge status` 只读本机计数、`healthz` 走的是 curl，两者都不使用那套预算，所以看起来"正常"。
+
+**修法**：`timeouts_for(host, timeouts)` —— 回环保持原值；非回环（tailnet/内网/域名）至少
+connect 3s、总额 8s。差异只在这一处判一次，调用方不用各自记。判据：
+`tests/test_knowledge_client.py::TimeoutScalingTests`（3 条）+ 真机 `list_teachings: ok`、
+`fetch_remote: ok`。
+
+**教训**：把"远端"换成"本机"（或反过来）时，**延迟假设是最容易被忽略的契约**；`healthz` 通过
+不代表客户端预算够。
+
+## 2026-12-02：私聊命令改成"Linux 式中文 usage"，任务卡号改成固定递增编号
+
+主人两条要求：① 每个命令都要像 Linux 命令一样有一条 usage（中文）；② `执行/记住/撤回/清单` 字面
+看不懂。圆桌（中文语义 / 聊天 UX / 跨模型 qwen）+ 实测后落地：
+
+- 词表：`帮助` / `状态` / `批准 [任务卡片编号]` / `重试 [任务卡片编号]` /
+  `记下 <需要记忆的内容>` / `忘掉 [记忆条目名称]` / `记忆` / `上班` / `下班`；
+  旧词（`help/执行/记住：/撤回/清单`）全部保留为**同一张表里的别名**，不另写判定。
+- usage 写法：命令 + 两个空格 + 中文占位符，`[]` 可选、`<>` 必填；说明书 / 终端 `commands` /
+  发错引导语三处都从 `COMMANDS[*]['usage']` 渲染（单一来源）。
+- 顺带修掉圆桌实测抓到的契约不自洽：`撤回 <名称>` 文案承诺但解析器不认（现在 `忘掉 <名称>` 真支持）、
+  `状态？` 全角问号被拒、`执行 N` 双队列静默偏批准（拆成批准/重试）。
+- **任务卡号**：从"列表序号"改为 `tasks.rowid`（正整数、递增、永不复用）。序号会随新卡挪位，
+  可能导致批错卡；卡号固定，`状态` 显示 `#12`，`批准 12` 认的就是那张。
+
+**补记（同一天，主人要求"卡号和任务必须一一对应"）**：卡号最初取 `tasks.rowid`，但 `tasks` 的主键是
+TEXT ⇒ 它是**隐式 rowid 表**，SQLite 的 `VACUUM` 会重排 rowid，"#12 是哪张卡"会变。现在卡号存在真表
+`cards(task_id PRIMARY KEY, card_no UNIQUE)`：建卡时用 `MAX(card_no)+1` 分配（只增、不复用），
+老库打开时按创建顺序**幂等回填**；用例钉住四件事——每个任务恰好一个卡号、只增不复用、
+`VACUUM` 后不变、重开库后仍指向同一张卡。
+
+## 2026-12-02：命令回执静默丢失——飞书 `uuid` 上限 50 字符
+
+**现象**：主人私聊发「知识」，半小时没有任何响应；`inbox` 是 `ignored/command:knowledge_list`（命令认了），
+`outbox` 有一行 `say` 停在 `needs_attention`，`error=field validation failed`，重试 8 次都没出去。
+
+**根因**：发送用飞书 `uuid` 做幂等键，`uuid` 上限 **50 字符**（实测 54 被拒、50 通过）；
+命令回执的键是 `cmd:<34 位消息 id>:<动词>`，`knowledge_list` 拼出来 54 位 → 平台拒收。
+其它命令词较短（`status`/`help`）所以没暴露。第二个问题：`say` 进 `needs_attention` 时**不通知本人**，
+所以"发不出去"对主人表现为"没反应"。
+
+**修法**：① `Store.safe_outbox_uuid()`——入库前把幂等键收敛成飞书可接受的形式（超长/怪字符 → sha256 前 40 位，
+稳定）；所有 outbox 写入都经过它。② 发送线程在行落入 `needs_attention` 时 `notify_owner` 说一声（按行去重）。
+判据：`OutboxUuidTests`（54→40 且稳定 / 合法短键原样 / announce 落库后 ≤50）；
+真机用收敛后的键把那条 828 字的回执真实发出去成功。
+
+## 2026-12-03：P1/P2/P3 收口（ACL 工具、多 bridge 审计、限流、取消/进度命令）
+
+- **ACL 收紧脚本化**：`tools/tailnet-acl.py`（默认 dry-run）在现有 ACL 上**增量**加两条规则
+  （`tag:feishu-kb-client → ks:8477`、`autogroup:admin → ks:22`），不删既有规则——Tailscale ACL
+  是"允许即并集"，重写会把同一 tailnet 上其它业务全断掉。真正提交需要 `TAILSCALE_API_TOKEN`。
+- **一账号一 bridge 有判据了**：`tools/ks-account-audit.py`（KS 主机只读）按 `owner_open_id × origin`
+  归并最近 N 天写入，同一 open_id 多 origin 即多台机在写；CONTRACTS 写明政策。
+- **8478 收口**：明确 IPv6 不支持（403 `ipv6_unsupported`，不再含糊报 not_tailnet）+
+  同一来源每分钟最多 10 次登记（429 `rate_limited`）。
+- **新命令**：`取消  <任务卡片编号>`（放弃一张卡，历史不删）、`进度  [任务卡片编号]`
+  （看一件事干到哪了：状态/最近回执/在等谁/跑了多久）。
+- **真机顺带清账**：研发机 78 条陈旧待人工项（26 消息 + 52 事件）按 `attention-sweep` 既有出口
+  关掉（先备份），`attention_clear` 从 warn 变 ok。
+- **Windows 真实机器验证**：在研发机那台 Windows 上用 `-Mode Check` 跑了新脚本
+  （`-Distro Ubuntu-24.04 -LinuxUser <用户> -TailnetJoin -TailnetKsHost … -TailnetLabel …`），
+  WSL/用户检查通过；两项 fail 都是环境差异而非脚本问题（见下）。
+
+## 2026-12-03（续）：Tailscale ACL 真的收紧了（全放行 → 逐条枚举）
+
+拿到管理台 API token 后，读出来才发现这张 tailnet 是 `grants: [{src:*, dst:*, ip:*}]`——全放行；
+而 Tailscale ACL 没有 except/deny，`grants` 与老 `acls` 又不能混用。所以"追加两条规则"的设想不成立，
+只能把全放行改成逐条枚举：
+
+- 设备之间照旧全通（`autogroup:member → 其余 7 台 ip:*`）；
+- 到 KS：成员仅 22（SSH），管理员 22/8477/8478，`tag:feishu-kb-client` 仅 8477/8478；
+- 现有 `ssh`（Tailscale SSH）段原样保留；
+- 提交前/后策略备份在本机 `~/Documents/dsh-ops/tailnet-acl-before-*.json`（0600）。
+
+踩到的两个坑（工具已处理）：① 管理 API 的 `/acl` 返回 **HuJSON**（注释/尾逗号），不是严格 JSON；
+② 策略文件里的 `hosts` 只接受 **IP/CIDR**，写 MagicDNS 名会被拒（`ParseAddr(...): unexpected character`）。
+
+维护成本：**加设备后要重跑一次枚举**（新设备不在 dst 里，别人连不到它）；彻底免维护要等所有机器
+按 tag 重认证。

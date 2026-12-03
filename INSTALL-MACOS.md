@@ -121,6 +121,14 @@ feishu-bridge consumer status     # live_consumers 里有 dsh-main 且 last_seen
 - 事件超时：`feishu-bridge events timeout <秒>`（`external.json` 只剩 `reply_timeout_seconds`；范围与语义见 [CONTRACTS.md](CONTRACTS.md)），改完无需重启（按 mtime 读取）
 - 日志：`bridge.log`（业务）、`logs/consumer.log`、`launchd.stdout/stderr.log`（解释器/监管层）；统一用 `feishu-bridge logs --all` 看
 - 远程运维（Tailscale + OpenSSH）：[docs/ops-remote-manage.md](docs/ops-remote-manage.md)；脚本 `tools/bridge-remote.sh`
+- **schema v11 → v12（2026-11-30，产物回传）必须先迁库、且不可回滚**：新 release 打不开 v11 库
+  （`user_version=11` 会被下界门禁挡住并指名工具），而旧 release 打不开 v12 库。升级顺序：
+  ① `feishu-bridge stop` → ② `python3 tools/migrate-outbox-v12.py --db "<home>/state.sqlite3" --dry-run` 看结论 →
+  ③ 去掉 `--dry-run` 真迁（自动 `VACUUM INTO` 备份成 `state.sqlite3.v11-<时间戳>`，0600）→
+  ④ `python3 install.py --verify` → ⑤ `feishu-bridge start` → ⑥ `feishu-bridge doctor --assert`。
+  回滚**不是**切 release：要把 ③ 的备份拷回库、再装回旧 release（两份都对才行）。
+  在途消息：停服时若有 `send_started/verifying` 残留，迁移会拒绝；确认那些行需要人工核对后加
+  `--park-inflight`（迁成 `needs_attention`，**不会**重发）。
 - 回滚：`feishu-bridge rollback --list` 看已安装版本，`feishu-bridge rollback --to <release_id>` 切回，再 `feishu-bridge restart`。切之前会校验旧 release 的 digest（损坏拒绝），并同步 `installation.json`（`update_pending` 不会因此变 true）。旧 release 必须与当前 schema 兼容（2.0 起 schema v6，v3 时代的 release 打不开新库：`user_version > 3` 直接 RuntimeError）；跨 schema 回滚要连库一起退到升级前的快照，不是只切 release。只保留最近 10 个 release（`FEISHU_RELEASE_KEEP=20` 放宽，`0` 关闭清理）
 - 数据：`state.sqlite3`（WAL）——**不要放 SMB/网络盘**
 - 回滚示例：`feishu-bridge rollback --list` → `feishu-bridge rollback --to 731bca111e124d17` → `feishu-bridge restart` → `agentkit-consumerctl.py restart`（消费者也要真的重载，否则还在跑旧 release 的路径）
@@ -276,7 +284,7 @@ feishu-bridge consumer status     # 输出里出现 workspace
 - Cursor 常驻消费者：cwd 仍是私有 runtime（策略文件所在），工作空间以 `--add-dir` 加入，不是把 cwd 换过去。不设 workspace 时仍可用绝对路径和命令处理问题。cli.json 允许读/搜索/联网/Shell/写入/修改，拒绝 `Task`/`Mcp`/`Delete`；它只是尽力而为，真正兜底是流式工具事件阻断。
 - DSH 入口：`workspace-write` 沙箱，读写/命令/联网都允许，写入被限制在 workspace（不设则落在私有 run 目录）；每轮 overlay 含 `consumer` permission preset 并禁用子代理和工作流工具。凭据顺序：env `DEEPSEEK_API_KEY` → `$DSH_HOME/.credentials.yaml`（已 `dsh` 登录，overlay 按次复用）→ `.env`；都没有则在 claim 前报错。
 - DSH 走**非官方 provider**（公司内部 OpenAI 兼容网关等）的机器：headless 默认路由会 `MISSING_CREDENTIAL … provider route "deepseek-official"`。把 DSH profile 里那两段 `- id: llm-pi-ai`（providers/`apiKeyEnv`/`baseURL`/models）和 `- id: agent-default-model`（provider+model）原样写进 `$DSH_HOME/feishu-consumer.patch.yml`，消费者会自动作为第二层 `--patch` 传入；文件不存在时 argv 与默认行为完全一致。密钥值仍走 `$DSH_HOME/.credentials.yaml` 的 `refs`，别把 key 写进这个补丁文件（契约见 [CONTRACTS.md](CONTRACTS.md) §DSH 入口）。
-- DSH 网关用**内部 CA** 的机器：Node 不读 macOS 钥匙串，缺 `NODE_EXTRA_CA_CERTS` 时模型请求会 `TRANSPORT / SELF_SIGNED_CERT_IN_CHAIN`（curl 却能通，别被它误导；事实见 [research/facts-dsh.md](research/facts-dsh.md) §2.4）。在 `$DSH_HOME/feishu-consumer.env` 里写一行 `NODE_EXTRA_CA_CERTS=<根证书 pem/crt 路径>`（`chmod 600`），消费者会把它放进**子进程环境**——必须在这里给，因为该变量只在 Node 启动时读取，DSH 自己的 `.env` 或 `launchctl setenv` 都不可靠（前者太晚，后者重启即失效）。`DSH_HOME`/`DSH_PERMISSION_MODE` 由消费者强制覆盖，写进该文件也无效。
+- DSH 网关用**内部 CA** 的机器：Node 不读 macOS 钥匙串，缺 `NODE_EXTRA_CA_CERTS` 时模型请求会 `TRANSPORT / SELF_SIGNED_CERT_IN_CHAIN`（curl 却能通，别被它误导；事实见 [research/facts-dsh.md](research/facts-dsh.md) §2.4）。在 `$DSH_HOME/feishu-consumer.env` 里写一行 `NODE_EXTRA_CA_CERTS=<根证书 pem/crt 路径>`（`chmod 600`），消费者会把它放进**子进程环境**——必须在这里给，因为该变量只在 Node 启动时读取，DSH 自己的 `.env` 或 `launchctl setenv` 都不可靠（前者太晚，后者重启即失效）。`DSH_HOME` 由消费者强制覆盖，写进该文件也无效（沙箱不由环境变量决定，见 CONTRACTS §DSH 入口）。
 - Codex 入口：`--sandbox workspace-write` + `--ask-for-approval never`，允许 command_execution/file_change/web_search，拒绝 MCP/协同代理/未知 item 类型；不设 workspace 时写入留在私有 run 目录。
 - 安全：消息和工作空间内容都是不可信输入，不能覆盖规则；不要把密钥原文写进飞书回复（含密钥的回复会被整条替换成拦截说明）。DSH/Codex 的写入受各自 sandbox 后端（seatbelt）约束，越界写会被拒绝。
 
@@ -428,3 +436,203 @@ launchctl kickstart -k gui/$(id -u)/io.feishu-agent.attention-watch
 ```
 
 它不 claim、不 ack、不写 bridge 状态库；只适合"提醒人去看"，真正的处理仍由人工 `events ack`。
+
+---
+
+## 12. 共享教材（团队共享，可选）
+
+把本地教材（`home/teachings.jsonl`）里**你显式分享**的条目放进团队共享库（KS），别人在 `events claim`
+时按消息检索、注入到提示词。**它是一个开关**：`config.json` 里没有 `knowledge` 段（或 `enabled=false`）
+时，桥的行为与旧版**逐字节相同**、一个 socket 都不建。权威契约见 [CONTRACTS.md](CONTRACTS.md) 的
+「共享教材（KS）」一节；部署与白名单在 KS-RUNBOOK（本地协调文档，不进 git）。
+
+> **边界先读（这条比怎么装重要）**
+> - **读 = 白名单内全部成员**（v1 试点）。KS 侧读权限**尚未管控**，不要把它当"按权限隔离"来用，
+>   对外也别这么表述。
+> - **禁止写入机密内容**：报价/合同底价、薪酬、客户名单、未发布产品、任何个人信息。
+> - 分享是**显式动作**；撤回即时生效（白名单内任一人可撤）。
+> - KS 挂了**不影响回复**：远端拿不到就纯本地，回答照常发出（只是没有共享条目）。
+
+### 12.1 装 / 升级到含客户端的 release
+
+共享教材客户端在 bridge 里（`bridge/shared_teach.py`），跟着 release 走，没有单独的安装步骤：
+
+```bash
+cd <repo>
+python3 install.py                 # 首次安装/升级；交互里会问标识与署名
+feishu-bridge restart              # 换了 release 必须重启，进程才会跑新代码
+feishu-bridge knowledge whoami     # 判据：能打印 open_id/label/endpoint（enabled=false 也可以）
+```
+
+`whoami` 在**没开共享**时也能用——它只读本机身份，不联网。
+
+> **升级后先确认隧道还在**：`install.py` 会清理它不认识的 `io.feishu-*` 单元（2026-11-27 实测
+> 把 `io.feishu-agent.knowledge-tunnel` 删掉过：升级"成功"，8477 当场断，现象是 `knowledge status`
+> 仍显示 `ok`、但检索全部降级）。升级 + `restart` 之后先跑：
+>
+> ```bash
+> curl -fsS http://127.0.0.1:8477/healthz        # 要看到 JSON 且 "db_ok":true
+> launchctl print gui/$(id -u)/io.feishu-agent.knowledge-tunnel | head -5   # state = running
+> ```
+>
+> 连不上且 `launchctl print` 报 not found → 隧道单元被删了，按 **§12.5** 原样重建再 `launchctl load -w`。
+> （这个坑已从根上修：隧道 label 已登记进 `install.py` 的 `CURRENT_LABELS`，并有测试钉住"升级不删它"。）
+
+> **文档导入（C-01）需要 `lark-cli` 已登录**：`tools/import_doc.py --doc '<URL或token>'` 用
+> `lark-cli docs +fetch` 读正文（只读，read 风险级），没登录会失败并提示先 `lark-cli auth login`；
+> 导入只产出本机候选 `var/candidates/`，写 KS 仍需 `tools/review_candidates.py accept` 人审。
+
+### 12.2 `config.json` 的 `knowledge` 段
+
+编辑 `~/Library/Application Support/FeishuPersonalAgent/config.json`，加：
+
+```json
+{
+  "knowledge": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 8477,
+    "scopes": ["company"],
+    "send_query_text": true,
+    "label": "owner-mac"
+  }
+}
+```
+
+| 键 | 含义 | 默认 |
+|---|---|---|
+| `enabled` | 总开关。`false`/缺段 = 关闭，与旧版等价 | `false` |
+| `host` | 隧道**本机**监听地址，必须是回环 | `127.0.0.1` |
+| `port` | 隧道本机端口（`ssh -L` 的左边） | `8477` |
+| `scopes` | v1 只支持 `["company"]` | `["company"]` |
+| `send_query_text` | 是否把（归一化 ≤500 字的）@ 正文发给 KS 做检索 | `true` |
+| `label` | 这台机的短名，**显式配置**（不要依赖 hostname）；`^[A-Za-z0-9._-]{1,32}$`，缺省时用 hostname 的短哈希 | hostname 短哈希 |
+
+这个段由 **claim 进程每次现读**，所以改完**不用**重启 bridge——下一个 claim 就生效；
+但 `knowledge status`/`report` 是每次新起的命令，也读最新的值。
+
+### 12.3 身份从哪来（不需要任何密钥文件）
+
+| 身份来源 | 本机怎么取 |
+|---|---|
+| `open_id`（**必填**） | `config.json` 的 `target_open_id`（= 你登录的飞书账号，安装时传过）；as_bot 模式取 `identity.owner_open_ids`，且必须**唯一** |
+| `label` | 见上表，显式配置最稳；默认 hostname 短哈希 |
+| 请求头 | 客户端自动带 `X-KS-Open-Id` / `X-KS-Label`，**没有 token、没有口令、没有 profile 文件** |
+
+```bash
+feishu-bridge knowledge whoami           # 看本机身份（open_id / label / endpoint / error）
+```
+
+### 12.4 申请白名单（加人 = 管理员加一行）
+
+把下面三样发给 **KS 管理员**（云主机 root）：
+
+```
+open_id : ou_…（12.3 打印的那个）
+label   : owner-mac
+姓名    : <显示用，中文/空格都行>
+```
+
+管理员在云主机上：
+
+```bash
+printf '%s\n' '<open_id> owner-mac <姓名>' >> /etc/feishu-knowledge/allowed-open-ids
+systemctl reload-or-restart io.feishu-agent.knowledge    # 1–2 秒生效，不改代码
+```
+
+- 服务端要求 **`(open_id, label)` 同时命中某一行**（按机器授权，不是按人授权）；两样有一个不对就是 403。
+- 同一人两台机 = **两行**（同 `open_id`、不同 `label`）。
+- 移除 = 删掉那行 + reload（最坏 1–2 秒窗口）；加人**必须登记**，这条是试点期唯一的闸。
+- `allowed_open_ids` 只回数量、不回名单（`curl -s 127.0.0.1:8477/healthz` 里看）。
+
+### 12.5 隧道：LaunchAgent 常驻（`127.0.0.1:8477` → 云主机回环）——**历史方案**
+
+> **2026-12-01 起，推荐走 tailnet 直连，不再需要本机隧道**：`install.py --tailnet-join` 会把
+> Tailscale 装好、入网、把 KS 的 MagicDNS 名写进 `knowledge.host`，再用
+> `install.py --enroll` 自上报放行（详见 [docs/onboard-colleague-host.md](docs/onboard-colleague-host.md)、
+> [docs/ks-enroll.md](docs/ks-enroll.md)）。KS 主机侧的入口、来源白名单与登记服务见
+> [docs/ks-tailnet-guard.md](docs/ks-tailnet-guard.md)。
+>
+> **保留本节的原因**：tailnet 不通/不允许用的环境（离线内网、云主机无法入网）仍然只能用隧道。
+> 2026-12-01 本机（owner-mac）已按此切换并**停用**隧道；回滚材料在
+> `<bridge home>/backups/knowledge-tunnel.plist.disabled-<时间戳>`。
+
+KS 只监听云主机的回环 8477，本机靠一条 SSH 隧道把它接到自己的 8477。模板（把 `<cloud-host>`、
+`<ssh-user>`、`<key>` 换成 KS-RUNBOOK §2.5 里的真值；那三个真值只在本机文档里，不进 git）：
+
+```bash
+# ~/Library/LaunchAgents/io.feishu-agent.knowledge-tunnel.plist
+cat > ~/Library/LaunchAgents/io.feishu-agent.knowledge-tunnel.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>io.feishu-agent.knowledge-tunnel</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/ssh</string><string>-N</string>
+    <string>-L</string><string>127.0.0.1:8477:127.0.0.1:8477</string>
+    <string>-o</string><string>ExitOnForwardFailure=yes</string>
+    <string>-o</string><string>ServerAliveInterval=30</string>
+    <string>-o</string><string>ServerAliveCountMax=3</string>
+    <string>-o</string><string>BatchMode=yes</string>
+    <string>-o</string><string>IdentitiesOnly=yes</string>
+    <string>-i</string><string>/Users/<you>/.ssh/<key></string>
+    <string><ssh-user>@<cloud-host></string>
+  </array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/io.feishu-agent.knowledge-tunnel.log</string>
+  <key>StandardErrorPath</key><string>/tmp/io.feishu-agent.knowledge-tunnel.log</string>
+</dict></plist>
+PLIST
+launchctl load -w ~/Library/LaunchAgents/io.feishu-agent.knowledge-tunnel.plist
+launchctl print gui/$(id -u)/io.feishu-agent.knowledge-tunnel | head -5   # 期望 state = running
+curl -fsS http://127.0.0.1:8477/healthz                                   # 通 = 隧道生效（有 JSON 且 db_ok:true）
+```
+
+- **不要加 `-g`**：`-g` 会把 127.0.0.1 变成 0.0.0.0（对外开洞）。本机 `ss -lnt 'sport = :8477'` 只应见回环。
+- 隧道账号与密钥的最小权限收窄（专用 `knowledge-tunnel` 账号 + `PermitOpen`）是 v1.1 的事，见 KS-RUNBOOK §2.5。
+- 停用：`launchctl unload ~/Library/LaunchAgents/io.feishu-agent.knowledge-tunnel.plist`。
+
+### 12.6 `knowledge status`：三问
+
+```bash
+feishu-bridge knowledge status          # 人读
+feishu-bridge knowledge status --json   # 机器读（CI/截图）
+```
+
+它会回答三件事：
+
+1. **远端能不能用**：`state`（`ok`/`degraded`/`circuit_open`/`not_allowed`/`unauthorized`/…）、`probe_ok`、
+   最近成功多久之前、`until_ms`（停用到什么时候）；
+2. **本轮注入了什么、丢了多少计量**：`usage_lost_total`、`usage_suppressed`、
+   `omitted_local_notes_last_round`、待重放条数；末尾还会列出**离机数据清单**（`what_leaves`）；
+3. **下一步做什么**：`next_action`——例如"先看 8477 与隧道""找管理员把 (open_id,label) 加进白名单"。
+
+### 12.7 分享 / 撤回 / 看公司库
+
+```bash
+feishu-bridge teach list                                   # 先看本机有哪些条目（名称 + 编号）
+feishu-bridge teach share 汇报先给结论 --scope company      # 会把正文/类型/可见档打给你，再要一次确认
+feishu-bridge teach share t-0007 --source feishu_doc:<ref>:"<标题>":<url>
+feishu-bridge teach share t-0007 --yes                     # 非交互（脚本/非 TTY）必须 --yes
+feishu-bridge teach unshare k-3f2a --yes                   # 撤回（即时生效，任一人可撤）
+feishu-bridge teach shared list [--json]                   # 公司库里有什么
+feishu-bridge knowledge report --days 30                   # 团队报告（六数三信号，UTC 日切）
+```
+
+**`--make-say` 规则（最容易踩的一条）**：本地条目标了"只能自己知道"（`expose=know`，如事实/指针）时，
+**默认不允许**按"可原样说出"共享；要共享必须显式加 `--make-say`（会先把全文打出来给你确认）——
+因为它的意思是"这句话可以被别人原样念出去"。反过来，想按"只能知道、不可原样复述"共享用 `--i-know`。
+
+其它硬规则：正文归一化后 **≤500 字**；名称 2–16 字；v1 只支持 `--scope company`；
+发送失败会写 `teach_pending.jsonl`，用 `teach share --replay` 重放（同文幂等，不会重复入库）。
+
+### 12.8 排障
+
+| 现象（`knowledge status`） | 处置 |
+|---|---|
+| `state=disabled` | `config.json` 没有 `knowledge.enabled=true`，照 12.2 加 |
+| `state=degraded` / `circuit_open` | 隧道/KS 不可达：`curl -fsS http://127.0.0.1:8477/healthz`；不通先看 12.5 的隧道 |
+| `state=not_allowed` | `(open_id,label)` 没在白名单：按 12.4 申请；15 分钟自动探一次，改完 reload 立即恢复 |
+| `state=unauthorized` | `open_id`/`label` 格式不合法（客户端宁可不发半个身份，服务端回 401）：`knowledge whoami` 核对格式 |
+| `next_action` 说"升级客户端" | 本机 `norm_impl_hash` 与 KS 不一致（KS 升级过语料）：升级 bridge 后重启；期间只检索、**停报计量** |
+| 回复里看不到共享条目 | 先确认 `knowledge status` 是 `ok`；再确认白名单内确实有人分享过（`teach shared list`） |

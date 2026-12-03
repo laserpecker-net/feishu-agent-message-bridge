@@ -2395,3 +2395,131 @@ class LatencyCommandTests(unittest.TestCase):
         with patch('sys.argv', ['feishu-bridge', 'latency']), contextlib.redirect_stdout(stream):
             code = cli.main(other.name)
         self.assertEqual(code, 0)
+
+
+class DoctorKnowledgeLineTests(unittest.TestCase):
+    """doctor 的 knowledge 行：只读、不把降级装成健康（O-06 / KS-RUNBOOK §5.5）。
+
+    判据三条：① 关闭 = info（不喊人）；② 短时降级 = info（正常退避窗口）；
+    ③ 持续 ≥30 分钟或需要人动手（4xx/协议不符）= warn。
+    """
+
+    def _home(self, directory, knowledge=None, state=None):
+        home = Path(directory)
+        config = {'target_open_id': 'ou_testopenid00000000000000000000001'}
+        if knowledge is not None:
+            config['knowledge'] = knowledge
+        (home / 'config.json').write_text(json.dumps(config))
+        if state is not None:
+            (home / 'knowledge-state.json').write_text(json.dumps(state))
+        return home
+
+    def _line(self, home):
+        checks = cli._doctor_checks({'pid': 1, 'heartbeat_age_seconds': 1.0}, {}, {}, True, home=home)
+        lines = [check for check in checks if check['name'] == 'knowledge']
+        self.assertEqual(len(lines), 1, 'doctor 必须始终给出恰好一条 knowledge 行')
+        return lines[0]
+
+    def test_disabled_is_info_not_warn(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            line = self._line(self._home(directory))
+        self.assertEqual(line['status'], 'info')
+        self.assertIn('未开启', line['detail'])
+
+    def test_fresh_ok_without_history_is_a_warning(self):
+        """空状态 derive 出 ok **不等于**可用：从没成功过就报 warn（不乐观，2026-12-01 圆桌）。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            home = self._home(directory,
+                              {'enabled': True, 'port': 8477, 'scopes': ['company'], 'label': 'owner-mac'})
+            line = self._line(home)
+        self.assertEqual(line['status'], 'warn')
+        self.assertIn('从未成功过', line['detail'])
+
+    def test_short_outage_stays_info(self):
+        """刚掉线（在 60→600 秒退避窗口内）不该把人半夜叫起来。"""
+        import tempfile
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as directory:
+            home = self._home(directory,
+                              {'enabled': True, 'port': 8477, 'scopes': ['company'], 'label': 'owner-mac'},
+                              {'consecutive_failures': 2, 'last_ok_ms': now_ms - 5 * 60 * 1000})
+            line = self._line(home)
+        self.assertEqual(line['status'], 'info', line['detail'])
+        self.assertIn('degraded', line['detail'])
+
+    def test_outage_over_30_minutes_escalates_to_warn(self):
+        import tempfile
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as directory:
+            home = self._home(directory,
+                              {'enabled': True, 'port': 8477, 'scopes': ['company'], 'label': 'owner-mac'},
+                              {'consecutive_failures': 2, 'last_ok_ms': now_ms - 45 * 60 * 1000})
+            line = self._line(home)
+        self.assertEqual(line['status'], 'warn', line['detail'])
+        self.assertIn('下一步', line['detail'])
+
+    def test_unauthorized_warns_without_waiting(self):
+        """401 不是等一会就好，是要人去改白名单。"""
+        import tempfile
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as directory:
+            home = self._home(directory,
+                              {'enabled': True, 'port': 8477, 'scopes': ['company'], 'label': 'owner-mac'},
+                              {'consecutive_failures': 1, 'last_ok_ms': now_ms - 60 * 1000,
+                               'unauthorized_until_ms': now_ms + 24 * 3600 * 1000})
+            line = self._line(home)
+        self.assertEqual(line['status'], 'warn', line['detail'])
+        self.assertIn('unauthorized', line['detail'])
+
+    def test_no_home_keeps_the_old_check_list(self):
+        """老调用点（home=None）不加 knowledge 行，避免无谓的重复一份事实。"""
+        checks = cli._doctor_checks({'pid': 1, 'heartbeat_age_seconds': 1.0}, {}, {}, True)
+        self.assertFalse([check for check in checks if check['name'] == 'knowledge'])
+
+
+class KnowledgeListCliTests(unittest.TestCase):
+    """`feishu-bridge knowledge list`：命令行查"已经入库了哪些知识"。"""
+
+    def test_it_prints_entries_with_sources(self):
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from bridge import cli
+        fake = {'state': 'ok', 'has_more': False, 'error_code': None, 'teachings': [
+            {'id': 'k-1', 'kind': 'fact', 'text': '搜索联想：空输入不联想',
+             'source': {'title': '搜索联想规则'}}]}
+        buffer = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch('bridge.shared_teach.list_teachings', return_value=fake), \
+                mock.patch('sys.argv', ['feishu-bridge', '--home', str(Path(folder)),
+                                        'knowledge', 'list', '--limit', '5']), \
+                mock.patch('sys.stdout', buffer):
+            code = cli.main()
+        self.assertEqual(code, 0)
+        self.assertIn('来源：《搜索联想规则》', buffer.getvalue())
+
+    def test_json_mode_is_machine_readable(self):
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from bridge import cli
+        fake = {'state': 'ok', 'has_more': True, 'next_after': '100:k-1',
+                'error_code': None,
+                'teachings': [{'id': 'k-1', 'kind': 'fact', 'text': '甲'}]}
+        buffer = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch('bridge.shared_teach.list_teachings', return_value=fake), \
+                mock.patch('sys.argv', ['feishu-bridge', '--home', str(Path(folder)),
+                                        'knowledge', 'list', '--json']), \
+                mock.patch('sys.stdout', buffer):
+            code = cli.main()
+        self.assertEqual(code, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload['count'], 1)
+        self.assertTrue(payload['has_more'])
+        self.assertEqual(payload['next_after'], '100:k-1')

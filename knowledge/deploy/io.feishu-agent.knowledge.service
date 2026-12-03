@@ -1,0 +1,25 @@
+[Unit]
+Description=Feishu Knowledge Service (KS) - 127.0.0.1:8477
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+[Service]
+Type=exec
+User=feishu-knowledge
+Group=feishu-knowledge
+WorkingDirectory=/srv/feishu-knowledge
+EnvironmentFile=-/etc/feishu-knowledge/env
+ExecStart=/opt/feishu-knowledge/current/knowledge-server
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/srv/feishu-knowledge
+MemoryMax=256M
+[Install]
+WantedBy=multi-user.target

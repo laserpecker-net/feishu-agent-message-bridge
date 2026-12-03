@@ -16,6 +16,11 @@ The set must be one that exists in **both** the source tree and ``releases/<id>/
 ``feishu-bridge rollback`` recomputes the id from the release dir and refuses a mismatch;
 that is why the optional agentkit layer (``agentkit-consumer*.py`` + ``agentkit/``) is not
 part of the digest — its own staleness check lives in ``install.py``/``consumerctl``.
+
+``teach_tokens.py`` is in the list for the same reason as ``agent_prompt.py``: it is imported
+by ``bridge/memory.py`` (the only implementation of tokens/normalize), so a release without it
+would fail at ``import bridge.memory`` — while a bridge-only digest would happily call that
+release identical to the source tree.
 """
 import hashlib
 from pathlib import Path
@@ -24,7 +29,7 @@ from pathlib import Path
 #: 发布副本里除 `bridge/` 包之外必须一起跑起来的根级模块（`install.py` 据此复制）。
 #: 与指纹共用这一份清单：清单和"实际会跑的代码"必须是同一个集合。
 CONSUMER_FILES = ('dsh-consumer.py', 'dsh-worker.py', 'codex-consumer.py', 'consumer_runtime.py',
-                  'consumer_safety.py', 'agent_prompt.py')
+                  'consumer_safety.py', 'agent_prompt.py', 'teach_tokens.py')
 
 
 def bridge_files(source):

@@ -82,7 +82,8 @@ class WorkbenchTests(unittest.TestCase):
 
     def run_work(self, **kwargs):
         return self.bench(**{k: v for k, v in kwargs.items()
-                             if k in ('timeout', 'timeout_seconds', 'cwd', 'max_output_bytes')}).run(
+                             if k in ('timeout', 'timeout_seconds', 'cwd', 'max_output_bytes',
+                                      'idle_seconds')}).run(
             '照着做', task_id=kwargs.get('task_id', 'tsk_wb'), requirement='群里那条需求',
             stop=kwargs.get('stop'))
 
@@ -397,6 +398,93 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(len(result.artifacts), workbench.ARTIFACT_LIMIT)
         self.assertTrue(result.artifacts_truncated, '截断了就要标出来，人得知道只列了一部分')
 
+    # -- 13d 静默看门狗（借 dsh-im 的「静默窗口」超时语义）--------------------
+    def test_a_stalled_run_is_called_out_early_instead_of_burning_the_budget(self):
+        """30 分钟预算里卡死在第 2 分钟的进程，不该把剩下 28 分钟全烧掉再只说一句「超时了」。"""
+        self.fake_cli(self.session() + 'time.sleep(5)\n')
+        # 阈值下限是给真机定的（60 秒）；测试要秒级验证，所以只在这里放开区间。
+        with mock.patch.object(workbench, 'STALL_SECONDS_RANGE', (0.1, 3600.0)):
+            result = self.run_work(idle_seconds=0.4, timeout_seconds=20, task_id='tsk_stall')
+        self.assertFalse(result.ok)
+        self.assertEqual(result.kind, 'stalled')
+        self.assertIn('卡住不动了', result.text)
+        self.assertIn('没有任何进展', result.text)
+        self.assertIsNotNone(result.handoff, '任何非 done 的结局都必须交交接包')
+
+    def test_continuous_progress_is_never_killed_by_the_watchdog(self):
+        """一直有进展的活不该被静默看门狗误杀——它只看"多久没动静"，不看总时长。"""
+        code = self.session()
+        for index in range(6):
+            code += self.emit({'type': 'status', 'phase': 'step_start',
+                               'text': '第 %d 步' % index}) + 'time.sleep(0.2)\n'
+        code += ('print(json.dumps({"type":"status","phase":"turn_end",'
+                 '"reason":{"kind":"completed"}}),flush=True)\n')
+        code += 'print(json.dumps({"type":"final","text":"done"}),flush=True)\n'
+        self.fake_cli(code)
+        with mock.patch.object(workbench, 'STALL_SECONDS_RANGE', (0.1, 3600.0)):
+            result = self.run_work(idle_seconds=0.6, timeout_seconds=20, task_id='tsk_alive')
+        self.assertTrue(result.ok, '有进展却被判卡死：看门狗把"慢"当成"死"了')
+        self.assertEqual(result.text, 'done')
+
+    def test_idle_default_depends_on_the_role(self):
+        """同一个看门狗，两个角色阈值不同：干活 30 分钟预算配 600 秒，回话 7 分钟预算配 180 秒。"""
+        self.fake_cli(self.success())
+        self.assertAlmostEqual(self.bench(role='worker').idle_seconds, workbench.STALL_SECONDS)
+        self.assertAlmostEqual(self.bench(role='replier').idle_seconds,
+                               workbench.DEFAULT_IDLE_SECONDS['replier'])
+        self.assertEqual(self.bench(idle_seconds=300).idle_seconds, 300, '显式传入永远优先')
+
+    def test_idle_seconds_must_be_off_or_in_range(self):
+        """配错就起不来：静默阈值不能是随手值，否则要么不生效要么天天误杀。"""
+        self.fake_cli(self.success())
+        with self.assertRaises(workbench.WorkbenchError):
+            self.bench(idle_seconds=5).prepare()
+        self.bench(idle_seconds=0).prepare()       # 0 = 关
+        self.bench(idle_seconds=600).prepare()     # 默认值
+
+    # -- 13c 产物 provenance（借 dsh-im：两阶段 + 快照 + 内容身份）-------------
+    def test_artifacts_carry_a_digest_and_symlinks_are_not_listed(self):
+        """清单要能回答两件事："这次真的产出了什么"、"还是不是当时那个文件"。"""
+        import hashlib
+        outside = Path(self.temp.name) / 'outside.txt'
+        outside.write_text('不该被当成产物')
+        space = self.dsh_home / 'work' / 'tsk_art' / 'space'
+        space.mkdir(parents=True)
+        (space / 'a.csv').write_text('a,b\n1,2\n')
+        (space / 'linked.csv').symlink_to(outside)
+        self.fake_cli(self.success())
+        result = self.run_work(cwd=space, task_id='tsk_art')
+        listed = {item['path']: item for item in result.artifacts}
+        self.assertEqual(sorted(listed), ['a.csv'],
+                         '符号链接不算产物：它可以指向工作目录外面，报出去等于替 agent 认领文件')
+        self.assertEqual(listed['a.csv']['sha256'],
+                         hashlib.sha256('a,b\n1,2\n'.encode()).hexdigest())
+        self.assertEqual(result.artifacts_skipped, 1, '跳过多少要能看见')
+
+    def test_a_large_artifact_is_listed_without_a_digest(self):
+        """摘要缺失 = 没算，不表示空文件：大文件不值得为了摘要把回话拖慢。"""
+        space = self.dsh_home / 'work' / 'tsk_big' / 'space'
+        space.mkdir(parents=True)
+        (space / 'big.bin').write_bytes(b'x' * 16)
+        self.fake_cli(self.success())
+        with mock.patch.object(workbench, 'ARTIFACT_DIGEST_LIMIT_BYTES', 8):
+            result = self.run_work(cwd=space, task_id='tsk_big')
+        item = result.artifacts[0]
+        self.assertEqual(item['bytes'], 16)
+        self.assertNotIn('sha256', item)
+        self.assertEqual(result.artifacts_skipped, 0)
+
+    def test_handoff_prints_artifact_lines_readably(self):
+        handoff = workbench.Handoff(task_id='t1', requirement='r', last_step='s',
+                                    progress_lines=[],
+                                    artifacts=[{'path': 'report.csv', 'bytes': 12,
+                                                'sha256': 'a' * 64}],
+                                    workspace='/w', space=None, session_id='sess',
+                                    resume_command='dsh headless', failure='超时了')
+        text = handoff.as_markdown()
+        self.assertIn('- report.csv（12 字节）', text)
+        self.assertNotIn('sha256', text, '摘要给机器核对用，不塞进给人读的交接单')
+
     def test_handoff_explains_the_unattended_sandbox_policy(self):
         """接手的人必须知道无人值守那次跑的是什么策略——否则会以为命令漏了参数。"""
         handoff = workbench.Handoff(task_id='t1', requirement='r', last_step='s',
@@ -457,7 +545,14 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(module.OVERLAY_NAME, workbench.OVERLAY_NAME)
         self.assertEqual(module.AGENT_TIMEOUT_SECONDS, workbench.CONSUMER_TIMEOUT_SECONDS)
         self.assertEqual(module.MAX_OUTPUT_BYTES, workbench.DEFAULT_MAX_OUTPUT_BYTES)
-        self.assertEqual(len(workbench.RESULT_KINDS), 7)
+        # 8 种：done / lock_conflict / timeout / stalled / no_final / credential_missing /
+        # cli_unavailable / policy_violation（2026-11-30 加 stalled：静默卡死与总时长超限分开）
+        # 9 种：done / lock_conflict / timeout / stalled / no_final / policy_violation /
+        # credential_missing / cli_unavailable / error（2026-11-30 review 补上漏掉的
+        # policy_violation——它一直是 _classify 的返回值，只是没进这个元组）
+        # 10 种：done / lock_conflict / timeout / stalled / no_final / policy_violation /
+        # workdir / credential_missing / cli_unavailable / error
+        self.assertEqual(len(workbench.RESULT_KINDS), 10)
 
     # -- 15 产物清单 --------------------------------------------------------
     def test_artifacts_are_reported_relative_to_the_space_with_sizes(self):

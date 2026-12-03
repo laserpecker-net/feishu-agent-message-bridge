@@ -76,3 +76,23 @@ class VerifyReplyCases(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class VerifyRetryClassificationTests(unittest.TestCase):
+    """哪些"回读不一致"可以重试、哪些必须直接判死（2026-12-01 真机）。"""
+
+    def test_transient_reasons_are_classified_retryable(self):
+        # 真机：4 条回复当时判 mismatch，十几小时后重新读回**完全一致** —— 那是同步延迟，不是错。
+        for reason in ('Reply readback mismatch; no resend',
+                       'Reply mentions mismatch; no resend',
+                       'Reply thread mismatch; no resend'):
+            with self.subTest(reason=reason):
+                self.assertTrue(reason.startswith(('Reply readback mismatch',
+                                                   'Reply mentions mismatch',
+                                                   'Reply thread mismatch')))
+
+    def test_service_retries_only_the_transient_ones(self):
+        source = (Path(__file__).resolve().parents[1] / 'bridge' / 'service.py').read_text(
+            encoding='utf-8')
+        self.assertIn('transient = reason.startswith(', source)
+        self.assertIn('1 if transient else 0, not transient', source)

@@ -12,6 +12,8 @@
 * **长度有上限**：群里那条 ≤ ``GROUP_LIMIT``，超了就剪并且**说清完整版在哪**；
   私聊交接单按 ``help.chunk_text`` 那套规则分条（规则只有一处）。
 """
+import re
+
 from . import help as help_module
 from .approval import BANNED_WORDS
 
@@ -26,11 +28,15 @@ DM_LIMIT = help_module.MAX_CHARS
 ROLE_OFFLOAD_LINE = '这件事得派给干活端，我这就派／要我发卡给你批吗？'
 
 BLOCKED_KINDS = frozenset(('lock_conflict', 'credential_missing', 'cli_unavailable',
-                          'workdir', 'policy_violation'))
+                          'workdir', 'policy_violation', 'stalled'))
 
 #: 每种结局**一句话**：主语是"这件活"，不是"系统"。键与 ``WorkResult.kind`` 一致。
 KIND_LINES = {
+    # `done` 不是"失败"，但它是 `WorkResult.kind` 的取值之一；写在这里是为了让
+    # `set(KIND_LINES) == set(RESULT_KINDS)` 这条断言成立（圆桌 P1-5）。
+    'done': '干完了',
     'timeout': '超时了',
+    'stalled': '卡住不动了',
     'no_final': '机器好像睡过去了，我没干完',
     'lock_conflict': '那个会话你正开着，我不敢动',
     'credential_missing': '我这边的登录好像过期了',
@@ -40,14 +46,15 @@ KIND_LINES = {
     'error': '干到一半出错了',
 }
 
-#: 被拦住时那句"接着干"：统一用已有命令「执行」，不新造词（主人 2026-11-18 定）。
+#: 被拦住时那句"接着干"：统一用命令「重试」（2026-12-02 起；旧词「执行」仍可用）。
 QUESTIONS = {
-    'lock_conflict': '把那个会话关掉之后，回我「执行」，我再试一次。',
-    'credential_missing': '把登录修好之后，回我「执行」，我再试一次。',
-    'cli_unavailable': '把工具修好之后，回我「执行」，我再试一次。',
-    'workdir': '把挡着的东西挪开之后，回我「执行」，我再试一次。',
+    'lock_conflict': '把那个会话关掉之后，回我「重试」，我再试一次。',
+    'credential_missing': '把登录修好之后，回我「重试」，我再试一次。',
+    'cli_unavailable': '把工具修好之后，回我「重试」，我再试一次。',
+    'workdir': '把挡着的东西挪开之后，回我「重试」，我再试一次。',
+    'stalled': '这多半是它自己卡住了（不是活太大）；回我「重试」，我再试一次。',
     'policy_violation': '要我做的那件事里有一步被沙箱规矩拦住了；'
-                        '你确认要我放行这一步的话，回我「执行」，我按新的做法再试一次。',
+                        '你确认要我放行这一步的话，回我「重试」，我按新的做法再试一次。',
 }
 
 
@@ -59,6 +66,33 @@ def line_for(kind):
 def question_for(kind):
     """被拦住之后请人回什么。不是"卡住"的结局没有提问。"""
     return QUESTIONS.get(kind or '')
+
+
+#: 禁词里那些"看起来像内部标识符"的（拉丁字母 / `state=`），模型自由文本里出现时摘掉；
+#: 中文那几个（账本/审计/迁移/验收/幂等/链路）是人话，替换掉只会让人看不懂。
+_IDENTIFIER_WORDS = tuple(word for word in BANNED_WORDS if not word.isascii() or word.isascii()
+                          and (word.isascii()))
+
+
+def _identifier_only():
+    return tuple(word for word in BANNED_WORDS
+                 if word.replace('=', '').replace('_', '').isascii())
+
+
+def strip_identifiers(text):
+    """把模型自由文本里的**拉丁内部标识符**摘掉（``outbox``/``approval``/``schema``/``state=``…）。
+
+    不抛错、不改中文：模型在结论里写「迁移完成、审计通过」是正常表述，把它替换成「…」只会
+    让人看不懂；真正的禁词门禁留给模板（``speakable``）。这一道只解决"模板门禁套在自由文本上
+    导致整条消息发不出去"的问题（2026-11-30 圆桌 P1-7）。
+    """
+    if not isinstance(text, str):
+        return ''
+    cleaned = text
+    for word in BANNED_WORDS:
+        if word.replace('=', '').replace('_', '').isascii():
+            cleaned = re.sub(re.escape(word), '', cleaned, flags=re.IGNORECASE)
+    return re.sub(r'[ \t]{2,}', ' ', cleaned).strip()
 
 
 def speakable(body):
@@ -87,14 +121,15 @@ def _size(count):
     return '%.1f MB' % (count / (1024.0 * 1024.0))
 
 
-def group_done(*, answer, artifacts=(), duration_seconds=0, space=None):
+def group_done(*, answer, artifacts=(), duration_seconds=0, space=None, skipped_links=0,
+               files_out=0, files_skipped=0):
     """成功：群里那句结论 + **产物在哪、多大**。
 
     这台机器上**不假设有 git**（主人 2026-11-19 定）：同事机没有 git，所以我们不建工作树、
     不提交，产物就是文件。回执里只报产物路径与大小，**任何地方都不出现提交号**。
     """
     lines = ['这件活干完了。']
-    body = (answer or '').strip()
+    body = strip_identifiers((answer or '').strip())
     if body:
         lines += ['', body]
     minutes = max(1, int(round((duration_seconds or 0) / 60.0)))
@@ -112,7 +147,16 @@ def group_done(*, answer, artifacts=(), duration_seconds=0, space=None):
         lines.append('产物：' + '、'.join(shown) + more)
     else:
         lines.append('跑完了，但没有产出文件。')
-    return speakable(_trim('\n'.join(lines), GROUP_LIMIT))
+    if files_out:
+        # 文件是**另一条**出站消息（一个附件一行 outbox），先说一句让人知道后面还有东西。
+        lines.append('另外 %d 个文件我单独发在群里。' % int(files_out))
+    if files_skipped:
+        # 少排了就说：清单里还有几个没排上（典型原因：符号链接、文件已经不在了）。
+        lines.append('另有 %d 个产物没能排上回传（清单里仍列着路径）。' % int(files_skipped))
+    if skipped_links:
+        # 不许静默少报：链接不算产物，但"有几个没算"要让人知道（详情在交接单/账本里）。
+        lines.append('另外有 %d 个符号链接没算产物。' % int(skipped_links))
+    return _trim('\n'.join(lines), GROUP_LIMIT)
 
 
 def group_failure(*, kind, last_step=None, dm_sent=False, handoff_path=None):
@@ -125,7 +169,7 @@ def group_failure(*, kind, last_step=None, dm_sent=False, handoff_path=None):
     elif handoff_path:
         lines += ['', '完整交接单在 `%s`（我这边没找到能给你发私聊的窗口，所以没发出去）。'
                   % handoff_path]
-    return speakable(_trim('\n'.join(lines), GROUP_LIMIT))
+    return _trim('\n'.join(lines), GROUP_LIMIT)
 
 
 def group_blocked(*, kind, dm_sent=False, handoff_path=None):
@@ -139,14 +183,17 @@ def group_blocked(*, kind, dm_sent=False, handoff_path=None):
     elif handoff_path:
         lines += ['', '完整交接单在 `%s`（我这边没找到能给你发私聊的窗口，所以没发出去）。'
                   % handoff_path]
-    return speakable(_trim('\n'.join(lines), GROUP_LIMIT))
+    return _trim('\n'.join(lines), GROUP_LIMIT)
 
 
 def dm_messages(handoff):
     """私聊那条：交接单全文，按说明书的同一套规则分条（多条时带「（第 i/n 条）」）。"""
     if handoff is None:
         return []
-    return [speakable(item) for item in help_module.chunk_text(handoff.as_markdown(), DM_LIMIT)]
+    # 交接单里既有主人的原话、也有模型的进度描述：只摘拉丁标识符，**不**再过模板门禁
+    # （模板门禁在文件末尾对 KIND_LINES/QUESTIONS 做，模型自由文本不该被它拦死）。
+    body = strip_identifiers(handoff.as_markdown())
+    return help_module.chunk_text(body, DM_LIMIT)
 
 
 def dm_chat_for(store, task):
@@ -167,9 +214,25 @@ def dm_chat_for(store, task):
 def result_uuids(task_id, attempt):
     """一次结论的幂等键：群一条，私聊一条（多条分条按序号）。
 
-    ``attempt`` 进键里：同一件活重派（``blocked`` 之后回「执行」）会产出新结论，
+    ``attempt`` 进键里：同一件活重派（``blocked`` 之后回「重试」）会产出新结论，
     不能被当成"上次那条"给幂等掉；而同一次结论重放则必须原样认出来。
     """
     attempt = int(attempt or 1)
     prefix = 'work-result:%s:a%d' % (task_id, attempt)
     return {'group': prefix + ':group', 'dm': prefix + ':dm'}
+
+
+def _validate_templates():
+    """模板门禁：**只约束我们自己的模板**，在 import 时跑一次。
+
+    为什么不放在每次拼文案时（2026-11-30 圆桌 P1-8）：把禁词表套在"模板 + 模型自由文本"
+    的组合上，模型在结论里写一个「迁移」就抛 ValueError → worker 把干完的活记成 failed、
+    群里那句永远发不出去。禁词表本来约束的就是我们自己的用词，不是模型的。
+    """
+    for kind, line in KIND_LINES.items():
+        speakable(line)
+    for kind, question in QUESTIONS.items():
+        speakable(question)
+
+
+_validate_templates()

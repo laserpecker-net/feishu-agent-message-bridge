@@ -127,12 +127,14 @@ class WorkV10MigrationCases(unittest.TestCase):
     def test_newer_database_is_refused_by_older_code(self):
         # 上界拒绝：旧代码只认到它自己那一版，打开更新的库必须直接报错。
         Store(self.path).close()
+        current = Store.SCHEMA_VERSION
         original = Store.SCHEMA_VERSION
         try:
             Store.SCHEMA_VERSION = 9          # 旧 release（S2）的视角
             with self.assertRaises(RuntimeError) as caught:
                 Store(self.path)
-            self.assertIn('Unsupported state schema version 11', str(caught.exception))
+            self.assertIn('Unsupported state schema version %d' % current,
+                          str(caught.exception))
         finally:
             Store.SCHEMA_VERSION = original
 

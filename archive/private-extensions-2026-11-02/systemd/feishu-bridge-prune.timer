@@ -1,0 +1,14 @@
+[Unit]
+Description=Hourly housekeeping for the Feishu bridge
+
+[Timer]
+# 每小时 :15 跑一次：日志轮转需要高频兜底（崩溃风暴可能在数分钟内写出 MB 级日志）；
+# 数据库保留期由 prune.sh 内部用标记文件门控为每天一次，所以高频调用不会重复清理。
+OnCalendar=*:15
+AccuracySec=1min
+Persistent=true
+RandomizedDelaySec=60
+Unit=feishu-bridge-prune.service
+
+[Install]
+WantedBy=timers.target

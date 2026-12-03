@@ -369,7 +369,7 @@ def _append_locked(home, record):
         record['name'] = _unique_name(record.get('name') or auto_name(text),
                                       {entry['name'] for entry in views})
         if live >= MAX_ENTRIES:
-            raise ValueError('教材已满 %d 条，先说「撤回 t-0005」腾出位置再教' % MAX_ENTRIES)
+            raise ValueError('教材已满 %d 条，先说「忘掉」腾出位置再教' % MAX_ENTRIES)
     stored = dict(record, id=record.get('id') or _next_id(replay), rev=replay['rev'] + 1)
     _write_line(log_path(home), stored)
     return stored
@@ -384,7 +384,7 @@ def add_from_model(home, kind, text, message_id, at_ms=None, expose=None, name=N
     """模型判出"这是教材"之后落盘——**写盘规矩仍在这一层**（模型只提供 kind 与正文）。
 
     幂等：同一条私聊消息（``message_id``）只落一次。消费者重试/重放时不会教出两条一模一样的教材；
-    真需要改，本人去私聊里说「撤回 t-0005」再重说。
+    真需要改，本人去私聊里说「忘掉」再重说。
     """
     if not isinstance(message_id, str) or not message_id:
         raise ValueError('teach add 需要来源消息 id（幂等键）')

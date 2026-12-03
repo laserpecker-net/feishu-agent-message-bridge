@@ -1,0 +1,32 @@
+[Unit]
+Description=Feishu bridge timeout auto-replier (answers messages nobody saw in time)
+After=feishu-bridge.service
+Wants=feishu-bridge.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=pc
+Group=pc
+ExecStart=/usr/bin/python3 -u ~/feishu-personal-agent/dist/wsl2/timeout-replier/replier.py
+Restart=always
+RestartSec=5
+WorkingDirectory=~
+Environment=HOME=~
+Environment=LANG=en_US.UTF-8
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# --- 加固（2026-10-29 审计）：不新增特权 / 私有 tmp / 系统目录只读 / 限制内核面 ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

@@ -155,6 +155,26 @@ TARGET_OPEN_ID=ou_上面打印的值 bash setup.sh
 2. 它必须**等于你登录的飞书用户**——bridge 每 60 秒把 `identities.user.openId` 与 `config.json` 的 `target_open_id` 比一次，不相等就 `authenticated=false`、不回复。
 3. `TARGET_OPEN_ID` 必须是 `ou_` 开头，否则 `install.py` 直接拒绝（报错文案会重复这段说明）。
 
+**schema v11 → v12（2026-11-30，产物回传）：升级前必须先迁库，且不可回滚。** 新 release 打不开
+v11 库（`Store.__init__` 直接报「状态库还是 v11，代码要 v12：先跑 python3 tools/migrate-outbox-v12.py」，
+然后 systemd 会重启成崩溃循环）。Windows 上的正确顺序（`tools/` **不在** `releases/<id>/` 里，
+要在仓库树里跑——发行包安装的机器没有 `.git`，用运维机 `tools/bridge-remote.sh` 上去执行）：
+
+```bash
+feishu-bridge stop
+cd ~/feishu-personal-agent            # 仓库树（git clone 装的那份）
+python3 tools/migrate-outbox-v12.py --db "$HOME/.feishu-personal-agent/state.sqlite3" --dry-run
+python3 tools/migrate-outbox-v12.py --db "$HOME/.feishu-personal-agent/state.sqlite3"   # 自动 VACUUM INTO 备份成 state.sqlite3.v11-<时间戳>
+python3 tools/migrate-outbox-v12.py --db "$HOME/.feishu-personal-agent/state.sqlite3" --verify
+python3 install.py && sudo bash dist/wsl2/wsl/finalize-systemd.sh --user $USER
+feishu-bridge doctor --assert; echo rc=$?
+```
+
+回滚**不是**切 release：要把 `state.sqlite3.v11-<时间戳>` 拷回去、再装回旧 release（两份都对才行）。
+完整说明与 mac 完全相同，见 [INSTALL-MACOS.md](INSTALL-MACOS.md) §2（同一事实只写一处）。
+停服时若有 `send_started/verifying` 残留，迁移会拒绝；确认需要人工核对后加 `--park-inflight`
+（迁成 `needs_attention`，**不会**重发）。
+
 **首次安装 vs 升级/重装**（`install.py` 的统一行为，macOS 与 WSL2 相同）：
 
 - **首次安装必须传** `TARGET_OPEN_ID`（全平台一致，没有"默认值"可蹭）。不传会直接失败并打印取值说明。
@@ -817,3 +837,205 @@ feishu-bridge doctor --assert   # 期望 rc=0：authenticated(按 bot 判) / ing
 - sidecar 的运行依赖（`@larksuiteoapi/node-sdk`）由安装器装进
   `<bridge home>/identity-sidecar-app/`（**幂等、跨 release 复用**）；缺 `npm` 或装失败会在
   写单元之前报错——不会出现"单元 active、进程立刻崩"的假成功
+
+---
+
+> **2026-12-01 起：KS 首选 tailnet 直连，本节整套 SSH 隧道降为历史回退。**
+> 在 WSL2 里跑 `install.py --tailnet-join --tailnet-ks-host <ks-magicdns> --tailnet-label <label>`
+> 装好 Tailscale 并写 `knowledge.host`（MagicDNS 名），再用 `install.py --enroll` 自上报；
+> 步骤见 [docs/onboard-colleague-host.md](docs/onboard-colleague-host.md)。只有 tailnet 不可用的
+> 环境才按本节用隧道——那时 `knowledge.host` 才是 `127.0.0.1`。
+
+## 14. 共享教材（团队共享，可选 · WSL2 客户端）
+
+把本地教材（`<bridge home>/teachings.jsonl`）里**你显式分享**的条目放进团队共享库（KS），
+别人在 `events claim` 时按消息检索、注入提示词。**它是一个开关**：`config.json` 里没有 `knowledge`
+段（或 `enabled=false`）时，桥的行为与旧版**逐字节相同**、一个 socket 都不建。
+契约见 [CONTRACTS.md](CONTRACTS.md) 的「共享教材（KS）」一节。
+
+> **先说清楚这台机器要不要配**（形态 A vs 形态 B）
+> - **形态 A（WSL2 全内，默认）**：bridge 在 WSL2 里跑，`events claim` 也在 WSL2 里跑 ⇒ **要配**，就是本节。
+> - **形态 B（原生 Windows 只做消费者）**：消费者**不直连 KS**（它只读 `payload.teachings`）。
+>   KS 只在 bridge 的 `events claim` 里被调用 ⇒ **不需要也不应该配** `knowledge` 段；
+>   共享教材由"bridge 那台机"决定，见 [CONTRACTS.md](CONTRACTS.md)「进程边界」。
+>
+> **边界（比怎么装重要）**：**读 = 白名单内全部成员**（v1 试点，读权限尚未管控，不承诺"按权限隔离"）；
+> **禁止写入机密内容**（报价/合同底价、薪酬、客户名单、未发布产品、个人信息）；分享是显式动作、撤回即时生效；
+> **KS 挂了不影响回复**（纯本地，只是没有共享条目）。
+
+### 14.1 升级到含客户端的 release
+
+共享教材客户端在 bridge 里（`bridge/shared_teach.py`），跟着 release 走，没有单独安装步骤：
+
+```bash
+# WSL2 终端
+cd ~/feishu-personal-agent && python3 install.py      # 或按 §2 的发行包流程升级
+/home/$USER/.local/bin/feishu-bridge restart          # 换 release 必须重启
+/home/$USER/.local/bin/feishu-bridge knowledge whoami # 判据：打印 open_id/label/endpoint（关闭态也能用）
+```
+
+### 14.2 `config.json` 的 `knowledge` 段
+
+编辑 `~/.feishu-personal-agent/config.json`（WSL2 里的 bridge home），加：
+
+```json
+{
+  "knowledge": {
+    "enabled": true,
+    "host": "<ks>.tailnet.ts.net",
+    "port": 8477,
+    "scopes": ["company"],
+    "send_query_text": false,
+    "label": "owner-wsl2"
+  }
+}
+```
+
+| 键 | 含义 | 默认 |
+|---|---|---|
+| `enabled` | 总开关。`false`/缺段 = 关闭，与旧版等价 | `false` |
+| `host` | KS 入口地址：**tailnet 路径填 MagicDNS 名**（如 `<ks>.tailnet.ts.net`）；只有回退 SSH 隧道时才是 `127.0.0.1`（隧道本机监听地址，必须回环） | `127.0.0.1` |
+| `port` | KS 端口（tailnet 路径也是 `8477`；回退隧道时是本机 `ssh -L` 左边，Windows 侧不需要映射进 WSL2） | `8477` |
+| `scopes` | v1 只支持 `["company"]` | `["company"]` |
+| `send_query_text` | 是否把（归一化 ≤500 字的）@ 正文发给 KS 检索 | `true` |
+| `label` | 这台机的短名，**显式配置**；`^[A-Za-z0-9._-]{1,32}$` | hostname 短哈希 |
+
+该段由 **claim 进程每次现读**：改完不用重启 bridge，下一个 claim 生效（`knowledge status` 也读最新值）。
+
+### 14.3 身份（没有 token、没有口令、没有密钥文件）
+
+| 身份 | 从哪来 |
+|---|---|
+| `open_id`（必填） | `config.json` 的 `target_open_id`（= 登录的飞书账号，§2 安装时传过）；as_bot 取 `identity.owner_open_ids` 且必须唯一 |
+| `label` | 见上表；**一机一名**，别两台机用同一个 label |
+| 请求头 | 客户端自动带 `X-KS-Open-Id` / `X-KS-Label` |
+
+```bash
+/home/$USER/.local/bin/feishu-bridge knowledge whoami
+```
+
+### 14.4 申请白名单（发给 KS 管理员）
+
+```
+open_id : ou_…（14.3 打印的那个）
+label   : owner-wsl2
+姓名    : <显示用>
+```
+
+管理员在云主机执行：
+
+```bash
+printf '%s\n' '<open_id> owner-wsl2 <姓名>' >> /etc/feishu-knowledge/allowed-open-ids
+systemctl reload-or-restart io.feishu-agent.knowledge    # 1–2 秒生效，不改代码
+```
+
+- 服务端要求 **`(open_id, label)` 同时命中某一行**（按机器授权）；同一人两台机 = 两行。
+- 移除 = 删行 + reload；加人**必须登记**（试点期唯一的闸）。
+
+### 14.5 隧道：WSL2 里的 systemd 单元（`127.0.0.1:8477` → 云主机回环）
+
+KS 只监听云主机的回环 8477，WSL2 靠一条 SSH 隧道接过来。先备好密钥（`<key>` 用 KS-RUNBOOK §2.5 的真值，
+那个文件只在本机、不进 git）：
+
+```bash
+# WSL2 终端
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+# 把私钥放到 ~/.ssh/<key> 并 chmod 600；<cloud-host>/<ssh-user>/<key> 见 KS-RUNBOOK §2.5
+curl -fsS http://127.0.0.1:8477/healthz || echo '隧道还没起'
+```
+
+**首选：用户级单元 + linger**（RUNBOOK §2.5 配方）：
+
+```bash
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/io.feishu-agent.knowledge-tunnel.service <<'EOF'
+[Unit]
+Description=Feishu Knowledge SSH tunnel -> 127.0.0.1:8477
+After=network-online.target
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -L 127.0.0.1:8477:127.0.0.1:8477 \
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+    -i %h/.ssh/<key> <ssh-user>@<cloud-host>
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=default.target
+EOF
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now io.feishu-agent.knowledge-tunnel.service
+systemctl --user is-active io.feishu-agent.knowledge-tunnel   # 期望 active
+curl -fsS http://127.0.0.1:8477/healthz                        # 通 = 隧道生效
+```
+
+> **WSL2 专属注意**：WSL 回收会连带销毁**用户级** systemd 实例（`Linger=yes` 挡不住，判据与实测见
+> [docs/HISTORY.md](docs/HISTORY.md) §2）。如果发现"过一会儿就 `degraded`、隧道 unit inactive"，
+> 就把它提升成**系统级单元**（和 bridge 同一个套路）：
+
+```bash
+sudo tee /etc/systemd/system/io.feishu-agent.knowledge-tunnel.service >/dev/null <<'EOF'
+[Unit]
+Description=Feishu Knowledge SSH tunnel -> 127.0.0.1:8477
+After=network-online.target
+[Service]
+Type=simple
+User=<安装者>
+ExecStart=/usr/bin/ssh -N -L 127.0.0.1:8477:127.0.0.1:8477 \
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+    -i /home/<安装者>/.ssh/<key> <ssh-user>@<cloud-host>
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now io.feishu-agent.knowledge-tunnel
+sudo systemctl status io.feishu-agent.knowledge-tunnel --no-pager | head -5
+curl -fsS http://127.0.0.1:8477/healthz
+```
+
+- **不要加 `-g`**：`-g` 会把 127.0.0.1 变成 0.0.0.0（对外开洞）。`ss -lnt 'sport = :8477'` 只应见回环。
+- Windows 侧**不需要**端口转发 / netsh 规则：`events claim` 就在 WSL2 里，`127.0.0.1:8477` 只对 WSL2 自己有意义。
+- 停用：`systemctl --user disable --now io.feishu-agent.knowledge-tunnel`（或系统级去掉 `--user`）。
+
+### 14.6 `knowledge status`：三问
+
+```bash
+/home/$USER/.local/bin/feishu-bridge knowledge status [--json]
+```
+
+1. **远端能不能用**：`state`（`ok`/`degraded`/`circuit_open`/`not_allowed`/`unauthorized`/…）、`probe_ok`、
+   最近成功多久之前、`until_ms`；
+2. **本轮注入了什么、丢了多少计量**：`usage_lost_total`、`usage_suppressed`、
+   `omitted_local_notes_last_round`、待重放条数；末尾列**离机数据清单**（`what_leaves`）；
+3. **下一步做什么**：`next_action`。
+
+### 14.7 分享 / 撤回 / 看公司库（命令与 macOS 完全一致）
+
+```bash
+/home/$USER/.local/bin/feishu-bridge teach list
+/home/$USER/.local/bin/feishu-bridge teach share 汇报先给结论 --scope company
+/home/$USER/.local/bin/feishu-bridge teach share t-0007 --make-say        # 本地 expose=know 的条目必须加
+/home/$USER/.local/bin/feishu-bridge teach share t-0007 --yes             # 非交互必须 --yes
+/home/$USER/.local/bin/feishu-bridge teach unshare k-3f2a --yes
+/home/$USER/.local/bin/feishu-bridge teach shared list [--json]
+/home/$USER/.local/bin/feishu-bridge knowledge report --days 30
+```
+
+`--make-say` = "这句话可以被别人原样念出去"：本地 `expose=know`（只能自己知道）的条目**默认拒绝**共享，
+必须显式加 `--make-say`（会先打印全文）；反过来想按"只能知道、不可原样复述"共享用 `--i-know`。
+正文明文归一化后 **≤500 字**、名称 2–16 字、v1 只支持 `--scope company`；
+发送失败写 `teach_pending.jsonl`，`teach share --replay` 重放（同文幂等）。
+
+### 14.8 排障
+
+| 现象 | 处置 |
+|---|---|
+| `state=disabled` | `config.json` 缺 `knowledge.enabled=true`，照 14.2 加 |
+| `state=degraded` / `circuit_open` | 隧道没起或 KS 不可达：`systemctl --user status io.feishu-agent.knowledge-tunnel`、`curl -fsS http://127.0.0.1:8477/healthz` |
+| `state=not_allowed` | `(open_id,label)` 不在白名单：按 14.4 申请；15 分钟自动探一次，reload 后立即恢复 |
+| `state=unauthorized` | `open_id`/`label` 格式不合法（服务端回 401）：`knowledge whoami` 核对格式 |
+| 过一会儿就 `degraded`、隧道 unit inactive | WSL 回收销毁了用户级 systemd：按 14.5 改成系统级单元 |
+| `next_action` 说"升级客户端" | `norm_impl_hash` 与 KS 不一致：升级 bridge 后重启；期间只检索、**停报计量** |

@@ -317,24 +317,31 @@ PS
 \$ErrorActionPreference = 'Stop'
 \$zip = '$PKG_ZIP'
 \$dest = '$PKG_DIR'
-if (Test-Path \$dest) { Remove-Item -Recurse -Force \$dest }
-New-Item -ItemType Directory -Force -Path \$dest | Out-Null
+# 先解到**暂存目录**、校验通过后才替换旧目录：旧目录是这台机器上唯一一份发行包目录，
+# 新包坏掉时先删旧的等于把唯一的发行包弄没了（2026-11-30 圆桌 P2）。
+\$stage = \$dest + '.new'
+if (Test-Path \$stage) { Remove-Item -Recurse -Force \$stage }
+New-Item -ItemType Directory -Force -Path \$stage | Out-Null
 # 解压不用 Expand-Archive：它的 -Force 是"合并覆盖"，而且模块内部清理已展开项时会抛
 # "找不到路径 ...prereq.cmd" 的噪声，真正的失败被淹掉（2026-11-04 真机：升级脚本报成功、
 # 实际什么都没装）。也不用 .NET ZipFile：PS 5.1 上 [System.IO.Compression.ZipFile]
 # 可能加载不到类型。Windows 10 1803+ 自带 bsdtar，直接用它，失败即失败。
 \$tar = Join-Path \$env:SystemRoot 'System32\tar.exe'
-if (-not (Test-Path \$tar)) { Remove-Item -Recurse -Force \$dest; Write-Output 'TAR=missing'; exit 5 }
-& \$tar -xf \$zip -C \$dest
-if (\$LASTEXITCODE -ne 0) { Remove-Item -Recurse -Force \$dest -ErrorAction SilentlyContinue; Write-Output ('TAR=failed exit=' + \$LASTEXITCODE); exit 5 }
-\$repo = (Get-ChildItem \$dest -Directory | Select-Object -First 1).FullName
+if (-not (Test-Path \$tar)) { Remove-Item -Recurse -Force \$stage; Write-Output 'TAR=missing'; exit 5 }
+& \$tar -xf \$zip -C \$stage
+if (\$LASTEXITCODE -ne 0) { Remove-Item -Recurse -Force \$stage -ErrorAction SilentlyContinue; Write-Output ('TAR=failed exit=' + \$LASTEXITCODE); exit 5 }
+\$repo = (Get-ChildItem \$stage -Directory | Select-Object -First 1).FullName
 \$installer = Join-Path \$repo 'repo\dist\wsl2\install-windows.ps1'
 if (-not (Test-Path \$installer)) {
-    # 残包不能装：先删掉，免得下次 Remove-Item 半途失败又留下说不清的中间态。
-    Remove-Item -Recurse -Force \$dest -ErrorAction SilentlyContinue
+    # 残包不能装：只删暂存目录，旧发行包原样留着（下次还能用旧包装）。
+    Remove-Item -Recurse -Force \$stage -ErrorAction SilentlyContinue
     Write-Output ('INSTALLER=missing ' + \$installer)
     exit 4
 }
+# 新包校验通过：这时才替换旧目录（旧目录是唯一一份，替换必须发生在"确定能用"之后）。
+if (Test-Path \$dest) { Remove-Item -Recurse -Force \$dest }
+Move-Item -Path \$stage -Destination \$dest
+\$repo = (Get-ChildItem \$dest -Directory | Select-Object -First 1).FullName
 Write-Output ('PACKAGE=' + \$repo)
 & \$installer -SourcePath (Join-Path \$repo 'repo')
 exit \$LASTEXITCODE

@@ -1,6 +1,8 @@
-"""答得慢要先应一声、再报一次进度（2026-11-19 真机：4 分钟群里一片安静）。
+"""答得慢要先应一声、报一句进度、然后按静默续报（2026-11-19 真机：4 分钟群里一片安静）。
 
-这两条提醒的判据全在"别吵"上：快答不发、只发一次、回复进了队列就不再补话。
+判据仍然全在"别吵"上：快答不发、总条数有上限、回复进了队列就不再补话。
+2026-11-30 把"只报一次"改成"静默续报"（借 dsh-im 的静默心跳）：回话预算只有 240 秒，
+60 秒才出声等于整段路程只有一声；续报里带上已经过去多久，人才能分清"慢"和"卡死"。
 """
 import json
 import sys
@@ -99,7 +101,7 @@ class ProgressTests(unittest.TestCase):
         try:
             notice = consumer_runtime.SlowNotice(recorder, 'c', event(),
                                                  ack_seconds=0.05, progress_seconds=0.15).start()
-            self.assertTrue(_wait_for(lambda: len(recorder.calls) >= 2, 3.0), '180 秒后要报一次进度')
+            self.assertTrue(_wait_for(lambda: len(recorder.calls) >= 2, 3.0), '到点要报一次进度')
             time.sleep(0.2)
             notice.finished()
         finally:
@@ -119,6 +121,73 @@ class ProgressTests(unittest.TestCase):
         self.assertTrue(_wait_for(lambda: len(recorder.calls) >= 2, 3.0))
         notice.finished()
         self.assertIn(consumer_runtime.SLOW_PROGRESS_FALLBACK, recorder.bodies('say')[1])
+
+
+class HeartbeatTests(unittest.TestCase):
+    """续报：静默计时、带已过去多久、总条数封顶、答完立刻闭嘴。"""
+
+    def test_heartbeat_repeats_with_elapsed_minutes_and_then_stops_at_the_cap(self):
+        recorder = Recorder()
+        workbench.STEP_BOARD.clear()
+        workbench.note_step('调用工具 bash')
+        try:
+            notice = consumer_runtime.SlowNotice(recorder, 'c', event(),
+                                                 ack_seconds=0.02, progress_seconds=0.04,
+                                                 heartbeat_seconds=0.04, max_notices=3).start()
+            self.assertTrue(_wait_for(lambda: len(recorder.calls) >= 3, 3.0), '续报要按上限补齐')
+            time.sleep(0.3)
+            notice.finished()
+        finally:
+            workbench.STEP_BOARD.clear()
+        said = recorder.bodies('say')
+        self.assertEqual(len(said), 3, 'ack + progress + 一句续报，到顶就安静')
+        argv = recorder.calls[2][0]
+        self.assertEqual(argv[argv.index('--uuid') + 1], 'heartbeat:om_x:1')
+        self.assertIn('调用工具 bash', said[2])
+        self.assertIn('分钟', said[2])
+
+    def test_heartbeat_stops_as_soon_as_the_answer_lands(self):
+        recorder = Recorder()
+        notice = consumer_runtime.SlowNotice(recorder, 'c', event(),
+                                             ack_seconds=0.02, progress_seconds=0.04,
+                                             heartbeat_seconds=0.20, max_notices=5).start()
+        self.assertTrue(_wait_for(lambda: len(recorder.calls) >= 2, 3.0))
+        notice.finished()
+        time.sleep(0.5)
+        self.assertEqual(len(recorder.calls), 2, '答完之后不许再补话')
+
+    def test_each_heartbeat_has_its_own_stable_uuid(self):
+        def run():
+            recorder = Recorder()
+            notice = consumer_runtime.SlowNotice(recorder, 'c', event(),
+                                                 ack_seconds=0.02, progress_seconds=0.04,
+                                                 heartbeat_seconds=0.04, max_notices=4).start()
+            self.assertTrue(_wait_for(lambda: len(recorder.calls) >= 4, 3.0))
+            notice.finished()
+            return [argv[argv.index('--uuid') + 1] for argv, _ in recorder.calls]
+        first, second = run(), run()
+        self.assertEqual(first, second, '同一条来源消息的重放必须用同一组键')
+        self.assertEqual(first[0], 'ack:om_x')
+        self.assertEqual(first[1], 'progress:om_x')
+        self.assertEqual(first[2:], ['heartbeat:om_x:1', 'heartbeat:om_x:2'])
+
+    def test_heartbeat_cadence_covers_the_whole_budget(self):
+        """条数上限不是随手值：它必须覆盖整个回话预算，否则长预算的后半段又变回一片安静。
+
+        预算改成自适应（`answer_budget`，最多 `ANSWER_MAX_SECONDS`）之后，"最多 4 条"就不再
+        成立——420 秒里最后一句停在 180 秒，剩 4 分钟又是沉默。这条不等式是两边的契约。
+        """
+        self.assertLessEqual(consumer_runtime.SLOW_PROGRESS_SECONDS,
+                             consumer_runtime.ANSWER_MAX_SECONDS / 4,
+                             '第一句进度必须出现在预算的前四分之一内')
+        heartbeats = consumer_runtime.SLOW_MAX_NOTICES - 2  # 减去 ack 与第一句进度
+        last = consumer_runtime.SLOW_PROGRESS_SECONDS + heartbeats * consumer_runtime.SLOW_HEARTBEAT_SECONDS
+        self.assertGreaterEqual(last + consumer_runtime.SLOW_HEARTBEAT_SECONDS,
+                                consumer_runtime.ANSWER_MAX_SECONDS,
+                                '最后一句之后到预算末尾的间隔不能超过一个心跳')
+        self.assertLessEqual(consumer_runtime.AGENT_TIMEOUT_SECONDS,
+                             consumer_runtime.ANSWER_MAX_SECONDS,
+                             '基线 240 秒只是缺省值，自适应上限必须不小于它')
 
 
 class IdempotenceTests(unittest.TestCase):
@@ -182,6 +251,7 @@ class WordingTests(unittest.TestCase):
         # 与卡片/回写共用同一份禁用词表（bridge/report.speakable），不另写一份判据。
         report_module.speakable(consumer_runtime.SLOW_ACK_TEXT)
         report_module.speakable(consumer_runtime.SLOW_PROGRESS_TEXT % '调用工具 bash')
+        report_module.speakable(consumer_runtime.SLOW_HEARTBEAT_TEXT % (3, '调用工具 bash'))
         report_module.speakable(consumer_runtime.SLOW_PROGRESS_FALLBACK)
 
 

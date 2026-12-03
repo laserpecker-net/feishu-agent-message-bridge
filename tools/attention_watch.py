@@ -32,8 +32,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 from consumer_safety import leaked_secret  # noqa: E402
 
-DEFAULT_HOME = Path(os.environ.get("FEISHU_BRIDGE_HOME")
-                    or Path.home() / "Library" / "Application Support" / "FeishuPersonalAgent")
+def _default_home():
+    """默认 home 只有一个来源：``bridge/host.py`` 的 ``default_home()``。
+
+    以前这里硬编码 macOS 的 ``~/Library/Application Support/...``：在 WSL2 上会**新建**一个空库，
+    巡检永远看不到真实的待人工项（2026-11-30 圆桌 P2）。
+    """
+    override = os.environ.get("FEISHU_BRIDGE_HOME")
+    if override:
+        return Path(override)
+    from bridge import host
+    return Path(host.default_home())
+
+
+DEFAULT_HOME = _default_home()
 DEFAULT_STATE = DEFAULT_HOME / "attention-watch-state.json"
 DEFAULT_LOG = DEFAULT_HOME / "attention-watch.log"
 

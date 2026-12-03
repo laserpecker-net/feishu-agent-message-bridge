@@ -1169,6 +1169,53 @@ if __name__ == '__main__':
     unittest.main()
 
 
+class LegacyServiceRegistrationTests(unittest.TestCase):
+    """`_remove_legacy_services` 的白名单是**登记制**：漏登记 = 升级即删（I-04 实测）。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.home = root / 'home'
+        self.units = root / 'LaunchAgents'
+        self.home.mkdir(parents=True)
+        self.units.mkdir(parents=True)
+
+    def write_plist(self, label, argv=('/usr/bin/true',)):
+        path = self.units / (label + '.plist')
+        path.write_bytes(plistlib.dumps({'Label': label, 'ProgramArguments': list(argv)}))
+        return path
+
+    def test_knowledge_tunnel_unit_is_registered_and_not_removed(self):
+        """I-04 实测：隧道单元漏登记 → 每次 install.py 都把 8477 隧道删掉。"""
+        self.assertIn(install.KNOWLEDGE_TUNNEL_LABEL, install.CURRENT_LABELS)
+        tunnel = self.write_plist(install.KNOWLEDGE_TUNNEL_LABEL, (
+            '/usr/bin/ssh', '-N', '-L', '127.0.0.1:8477:127.0.0.1:8477', 'root@example.invalid'))
+        removed = install._remove_legacy_services(self.home, self.units)
+        self.assertEqual(removed, [], '隧道单元被当成旧版本删掉了（登记漏了）')
+        self.assertTrue(tunnel.exists())
+
+    def test_real_legacy_unit_is_still_removed(self):
+        """防"改宽成谁都不删"：真旧命名的单元（带 feishu）必须继续被清掉。"""
+        legacy = self.write_plist('io.feishu-agent.old-consumer')
+        kept = self.write_plist('com.example.other')  # 不带 feishu、argv 也不指向本安装
+        removed = install._remove_legacy_services(self.home, self.units)
+        self.assertIn(str(legacy), removed)
+        self.assertFalse(legacy.exists())
+        self.assertTrue(kept.exists())
+
+    def test_tunnel_unit_is_also_kept_when_parked_copy_exists(self):
+        """park 副本（home 下）同样按同一张白名单判：隧道副本也不能被清。"""
+        parked = Path(self.home) / install.PARKED_DIR
+        parked.mkdir(parents=True)
+        (parked / (install.KNOWLEDGE_TUNNEL_LABEL + '.plist')).write_bytes(
+            plistlib.dumps({'Label': install.KNOWLEDGE_TUNNEL_LABEL,
+                            'ProgramArguments': ['/usr/bin/ssh']}))
+        removed = install._remove_legacy_services(self.home, self.units)
+        self.assertEqual(removed, [])
+        self.assertTrue((parked / (install.KNOWLEDGE_TUNNEL_LABEL + '.plist')).exists())
+
+
 class ConfigDefaultAgreementTests(unittest.TestCase):
     """安装默认值和服务端 fallback 是同一事实的两处写法，必须一致。
 
@@ -1189,3 +1236,53 @@ class ConfigDefaultAgreementTests(unittest.TestCase):
         from bridge.transport import SEARCH_MIN_INTERVAL_SECONDS
         self.assertEqual(install.CONFIG_DEFAULTS['search_min_interval_seconds'],
                          SEARCH_MIN_INTERVAL_SECONDS)
+
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+class SchemaGuardTests(unittest.TestCase):
+    """安装前必须挡住"库比代码旧"（2026-11-30：schema v12 之后，切 current 会变崩溃循环）。"""
+
+    def _home(self, version=None):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        home = Path(folder.name)
+        if version is not None:
+            import sqlite3
+            connection = sqlite3.connect(str(home / 'state.sqlite3'))
+            try:
+                connection.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)')
+                connection.execute('PRAGMA user_version=%d' % version)
+                connection.commit()
+            finally:
+                connection.close()
+        return home
+
+    def test_missing_database_passes(self):
+        install._guard_state_schema(REPO, self._home())   # 全新机器：不拦
+
+    def test_current_database_passes(self):
+        from bridge.store import Store
+        home = self._home()
+        Store(home / 'state.sqlite3').close()
+        install._guard_state_schema(REPO, home)
+
+    def test_older_database_blocks_the_install_with_the_exact_command(self):
+        home = self._home(version=11)
+        with self.assertRaises(RuntimeError) as caught:
+            install._guard_state_schema(REPO, home)
+        message = str(caught.exception)
+        self.assertIn('先迁库再装', message)
+        self.assertIn('migrate-outbox-v12.py', message)
+        self.assertIn('feishu-bridge stop', message, '要给出停服那一步')
+        self.assertIn('崩溃循环', message, '要说明"不迁就装"的后果')
+
+    def test_install_refuses_before_touching_current(self):
+        """守门在 preflight 里：整条 install() 在写任何东西之前就失败。"""
+        home = self._home(version=11)
+        with self.assertRaises(RuntimeError) as caught:
+            install.install(source=REPO, home=home, activate=False,
+                            lark_binary=sys.executable)
+        self.assertIn('先迁库再装', str(caught.exception))
+        self.assertFalse((home / 'current').exists(), '拒绝时不许切 current')

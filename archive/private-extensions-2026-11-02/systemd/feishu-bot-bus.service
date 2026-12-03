@@ -1,0 +1,34 @@
+[Unit]
+Description=Feishu Peggy event-bus feeder (lark-cli long connection -> SQLite queue)
+After=feishu-bot-lane.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=pc
+Group=pc
+Environment=BOT_LANE_HOME=~/.feishu-bot-lane
+Environment=LARK_BINARY=/usr/local/bin/lark-cli
+Environment=HOME=~
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 -u ~/feishu-personal-agent/dist/wsl2/bot-lane/bot_bus.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+
+# --- 加固（2026-10-29 审计）：不新增特权 / 私有 tmp / 系统目录只读 / 限制内核面 ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

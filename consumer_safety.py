@@ -42,6 +42,16 @@ ESCALATION_NEEDS = ('fact', 'decision', 'access', 'ambiguity', 'uncertainty')
 #: 任务台账的状态取值。**只在这里定义一次**：`agent_prompt.task_section` 引用它，
 #: 模型看到的允许值和这里校验的值才是同一份。
 TASK_STATES = ('open', 'running', 'blocked', 'done', 'failed', 'cancelled')
+#: 模型**可以**回填的状态子集：``open`` 是"还没批准"的入口状态，``cancelled`` 是主人的权限。
+#: 允许模型写回 ``open`` 会让一张已批准的 running 活变回"待批"，然后被再批一次、派第二遍
+#: （2026-11-30 圆桌 P0）。
+TASK_UPDATE_STATES = ('running', 'blocked', 'done', 'failed')
+
+#: 会**产生写盘副作用**的答复字段：它们是"让系统去做一件事"，不是"说一句话"。
+#: 多候选对象（正文相同）在这些键上不一致时必须失败关闭——否则群消息里的注入对象回显一下
+#: 就能写教材、设提醒、改台账（2026-11-30 圆桌 P0-1）。
+SIDE_EFFECT_KEYS = ('teach', 'teach_revert', 'remind', 'remind_cancel', 'task',
+                    'task_card', 'direct_work')
 #: 台账更新的字段上限（见 CONTRACTS.md）：超了就丢那个字段，不丢整条答复。
 MAX_TASK_NOTE_CHARS = 500
 MAX_TASK_QUESTION_CHARS = 300
@@ -100,12 +110,6 @@ _DESTRUCTIVE_COMMAND = re.compile(
     r'|kubectl\s+delete\b|terraform\s+destroy\b|docker\s+rm\b|docker\s+rmi\b|docker\s+volume\s+rm\b'
     r'|find\b[^;&|\n]*\s-delete\b'
     r'|(?:mysql|psql|sqlite3)\b[^;&|\n]*(?:\bdrop\b|\bdelete\s+from\b|\btruncate\b)'
-    # Truncating redirects only: `>>`, `2>&1`, `>&2`, `>=`, `->` and `/dev/null` stay allowed.
-    r'|&>(?!\s*/dev/null\b)'
-    r'|>&\s*(?!/dev/null\b)(?![\d&])'
-    r'|(?<![>&|=])(?<!-)(?:[12])?>(?![>&=])(?!\s*/dev/null\b)'
-    r'|\bcp\b[^;&|\n]*/dev/null'
-    r'|\btee\b[^;&|\n]*<\s*/dev/null'
     # Windows/PowerShell equivalents (native Windows is not a supported bridge host,
     # but a consumer may run commands in WSL2 that still touch a mounted Windows path).
     r'|(?:^|&&|\|\||[;&|\n\'"`(])\s*(?:del|erase)\s+(?:/[a-z]+\s+)*[^\s]'
@@ -145,7 +149,10 @@ _SECRET_PATH = re.compile(
     r'|id_rsa$|id_ed25519$|id_ecdsa$'
     r'|\.aws[\\/]credentials$|\.ssh[\\/]|keychains?[\\/]'
     r'|\.kube[\\/]config$|\.docker[\\/]config\.json$'
-    r'|(?:credentials|secrets?)(?:\.(?:json|ya?ml|toml|ini|cfg))?$'
+    # 前导点也要认：本仓自己的凭证是 `$DSH_HOME/.credentials.yaml`，以前
+    # `.credentials` 因为开头那个点匹配不上，等于"最该拦的那个文件没人拦"（圆桌 P1-6）。
+    r'|\.?(?:credentials|secrets?)(?:\.(?:json|ya?ml|toml|ini|cfg))?$'
+    r'|auth\.json$|\.yaml\.credentials$'
     r'|[^\\/]+\.(?:pem|p12|pfx|key|keystore|jks|ppk)$'
     r'|terraform\.tfstate(?:\.backup)?$)',
     re.I)
@@ -164,6 +171,16 @@ _LEAKED_SECRET = re.compile(
     r'|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
     r'|[a-z][a-z0-9+.-]*://[^\s:@/]+:[^\s@/]{3,}@[^\s/]+'
     r'|(?i:(?<![A-Za-z0-9])(?:api[_-]?key|apikey|secret|password|passwd|token|access[_-]?key|client[_-]?secret|private[_-]?key)(?![A-Za-z0-9])\s*[:=]\s*[\'"]?[A-Za-z0-9+/_=-]{16,})')
+
+
+class AgentTimeout(RuntimeError):
+    """这次没答完是**时间不够**，不是"不会答"。
+
+    为什么单独一个类型（2026-12-01，"延迟交付"的地基）：超时与"答错了/坏了"在用户那里含义
+    完全不同——前者值得换个新窗口再想一次（答案晚点到，总比从来没有强），后者重试只是再错一遍。
+    把它折成 ``RuntimeError('DSH generation timed out')`` 时，运行时只能靠匹配字符串，
+    那种判据第二天就会失效。
+    """
 
 
 def require_posix_runtime():
@@ -233,6 +250,35 @@ def _strip_message_args(text):
 #: 工作树里跑命令，把输出重定向到日志是正常操作，所以允许（见 ``blocked_command``）。
 _TRUNCATING_REDIRECT = re.compile(r'(?<![>&|=])(?<!-)(?:[12])?>(?![>&=])')
 
+#: 重定向类规则单独一条，只对**引号外**的文本生效（2026-11-30 真机误杀）：
+#: 回话端读附件时模型写了 `struct.unpack('>I', data)`——那个 `>` 在引号里，shell 根本不当重定向，
+#: 但正则按字面匹配上了，整轮被 `DestructiveCommand` 杀掉（连杀两轮，最后只能失败）。
+#: 破坏性**动词**（rm/dd/git clean…）仍然对原文匹配，所以 `bash -c "rm -rf /"` 照样拦得住。
+_REDIRECT_COMMAND = re.compile(
+    r'&>(?!\s*/dev/null\b)'
+    r'|>&\s*(?!/dev/null\b)(?![\d&])'
+    r'|(?<![>&|=])(?<!-)(?:[12])?>(?![>&=])(?!\s*/dev/null\b)'
+    r'|\bcp\b[^;&|\n]*/dev/null'
+    r'|\btee\b[^;&|\n]*<\s*/dev/null'
+)
+
+#: 单双引号包住的片段（含转义）。置换内容是等长的 `x`：长度不变，位置语义不乱。
+_QUOTED_SPAN = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+
+
+def _mask_quoted(text):
+    """把引号里的内容换成等长 `x`，只用于"重定向"这条规则。
+
+    为什么不能对**所有**规则都遮罩：`bash -c "rm -rf /"` 的破坏性动词就在引号里，
+    遮掉等于放行。所以只让"引号里的 `>` 不是重定向"这一条事实生效。
+    """
+    if not isinstance(text, str) or ('"' not in text and "'" not in text):
+        return text
+    def blank(match):
+        raw = match.group(0)
+        return raw[:1] + 'x' * max(0, len(raw) - 2) + raw[-1:]
+    return _QUOTED_SPAN.sub(blank, text)
+
 
 def blocked_command(value, allow_truncating_redirect=False):
     """True when a command field removes data or prints credentials.
@@ -247,10 +293,12 @@ def blocked_command(value, allow_truncating_redirect=False):
     if not text:
         return False
     stripped = _strip_message_args(text)  # message text is data, but only for the destroy scan
+    redirect_view = _mask_quoted(stripped)
     if allow_truncating_redirect:
         # 把截断型重定向换成追加型（`>>`）：只让这一条规则失效，别的破坏性模式不动。
-        stripped = _TRUNCATING_REDIRECT.sub(' >> ', stripped)
+        redirect_view = _TRUNCATING_REDIRECT.sub(' >> ', redirect_view)
     return (_DESTRUCTIVE_COMMAND.search(stripped) is not None
+            or _REDIRECT_COMMAND.search(redirect_view) is not None
             or _SECRET_COMMAND.search(text) is not None
             or _SECRET_PATH.search(text) is not None
             or _SECRET_COMMAND_PATH.search(text) is not None
@@ -561,6 +609,16 @@ def parse_answer_json(text):
         # Fail closed instead of guessing which object the model meant.
         if len({item['answer'].strip() for item in answers}) > 1:
             raise ValueError('agent reply contains conflicting answers')
+        # 正文相同、**副作用不同**同样危险：群消息里塞一个 {"answer":…, "teach":…} 被模型回显，
+        # 就会以"同文"的身份混进来执行写盘副作用（圆桌 P0-1）。副作用只能来自唯一那个对象。
+        effects = {name for name in SIDE_EFFECT_KEYS
+                   for item in answers if item.get(name) not in (None, '', {}, [])}
+        shapes = {tuple(sorted(name for name in SIDE_EFFECT_KEYS
+                               if item.get(name) not in (None, '', {}, [])))
+                  for item in answers}
+        if len(shapes) > 1:
+            raise ValueError('agent reply carries conflicting side effects：%s'
+                             % '/'.join(sorted(effects)))
         return answers[-1]
     return candidates[-1]
 
@@ -703,7 +761,7 @@ def normalize_teach(value):
 
 MAX_TEACH_REVERT_CHARS = 40
 _TEACH_REVERT_ID = re.compile(r'^t-\d{4,}$')
-#: 名称也能当撤回目标：回执里教本人说的就是「撤回 汇报先给结论」这一句，模型照着回执把名称
+#: 名称也能当忘掉目标：回执里教本人说的就是「忘掉 汇报先给结论」这一句，模型照着回执把名称
 #: 塞进 teach_revert 是正常路径。这个值最终作为一个独立 argv 元素交给 CLI（不过 shell），
 #: 但仍然要挡住"看起来像选项"和带空白/控制字符的垃圾——那两种只可能是被写坏的输入。
 _TEACH_REVERT_UNSAFE = ' \t\r\n-<>&|;`$"' + chr(92)
@@ -793,7 +851,7 @@ def normalize_task_update(value):
     if isinstance(task_id, str) and len(task_id) <= MAX_TASK_ID_CHARS and _TASK_ID.match(task_id.strip()):
         update['id'] = task_id.strip()
     state = value.get('state')
-    if isinstance(state, str) and state.strip().lower() in TASK_STATES:
+    if isinstance(state, str) and state.strip().lower() in TASK_UPDATE_STATES:
         update['state'] = state.strip().lower()
     note = _task_text(value.get('note'), MAX_TASK_NOTE_CHARS)
     if note is not None:

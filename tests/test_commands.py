@@ -111,23 +111,31 @@ def bodies(service, mid):
 
 class MatchTests(unittest.TestCase):
     def test_every_advertised_command_hits(self):
+        # 带必填载荷的命令（`记下 <内容>`）光发命令词不算命令——这是"不许吞掉一句话"的判据。
+        samples = {'记下': '记下 汇报先给结论', '取消': '取消 12'}
         for word in commands.ADVERTISED:
-            if word.endswith('：'):
-                continue
+            text = samples.get(word, word)
             with self.subTest(word=word):
-                self.assertIsNotNone(commands.match(word))
-                self.assertIsNotNone(commands.match('  ' + word + '  '))
-                self.assertIsNotNone(commands.match(word + '。'))
-                self.assertIsNotNone(commands.match('@_user_1 ' + word + '！'))
+                self.assertIsNotNone(commands.match(text))
+                self.assertIsNotNone(commands.match('  ' + text + '  '))
+                self.assertIsNotNone(commands.match(text + '。'))
+                self.assertIsNotNone(commands.match('@_user_1 ' + text + '！'))
+            if word in samples:
+                self.assertIsNone(commands.match(word))
 
     def test_help_is_case_insensitive(self):
         self.assertEqual(commands.match('HELP')[0], 'help')
 
     def test_remember_needs_payload(self):
+        # 新写法（无冒号）+ 旧写法（有冒号）都算，**内容不能为空**。
+        self.assertEqual(commands.match('记下 汇报先给结论'), ('remember', '汇报先给结论'))
+        self.assertEqual(commands.match('记下汇报先给结论'), ('remember', '汇报先给结论'))
         self.assertEqual(commands.match('记住：汇报先给结论'), ('remember', '汇报先给结论'))
         self.assertEqual(commands.match('记住:汇报先给结论'), ('remember', '汇报先给结论'))
-        self.assertIsNone(commands.match('记住：'))
-        self.assertIsNone(commands.match('记住'))
+        self.assertEqual(commands.match('记住 汇报先给结论'), ('remember', '汇报先给结论'))
+        for word in ('记下', '记下 ', '记住：', '记住'):
+            with self.subTest(word=word):
+                self.assertIsNone(commands.match(word))
 
     def test_hold_and_release_use_the_same_switch(self):
         self.assertEqual(commands.match('下班')[0], 'hold')
@@ -136,18 +144,34 @@ class MatchTests(unittest.TestCase):
         self.assertFalse(hasattr(hold, 'command_for'))
 
     def test_near_miss_words_do_not_match(self):
-        for word in ('停一下', '继续', '下班了', '上班了', '暂停', '恢复', '帮助',
-                     '说明书', '怎么用', '取消', '撤回一下', '状态如何'):
+        # 注意：**决定词**（取消/等等/算了/不要…）不在这里——它们是审批答复的一部分，
+        # 放进来就会让"回哪个词"取决于 5 分钟节流窗口（2026-11-30 圆桌 P1）。
+        # 2026-12-02 起「帮助/说明书」是**真命令**（help 的别名），不再算近似词。
+        for word in ('停一下', '继续', '下班了', '上班了', '暂停', '恢复',
+                     '怎么用', '帮助一下', '撤回一下', '状态如何'):
             with self.subTest(word=word):
                 self.assertIsNone(commands.match(word))
                 self.assertTrue(commands.looks_like_command(word))
 
-    def test_execute_with_and_without_number(self):
+    def test_approve_and_retry_are_two_words_two_objects(self):
+        # 新词：批准 只批待批卡、重试 只管卡住的活——编号不再串队列。
+        self.assertEqual(commands.match('批准'), ('approve', None))
+        self.assertEqual(commands.match('批准 2'), ('approve', '2'))
+        self.assertEqual(commands.match('重试'), ('retry', None))
+        self.assertEqual(commands.match('重试 1'), ('retry', '1'))
+        self.assertEqual(commands.match(' 批准 '), ('approve', None))
+        self.assertEqual(commands.match('重试。'), ('retry', None))
+        for word in ('批准了', '批准一下', '批准 2 张', '批准x', '批准 -1',
+                     '重试了', '重试 1 张', '重试x'):
+            with self.subTest(word=word):
+                self.assertIsNone(commands.match(word))
+
+    def test_the_old_execute_word_still_works_as_an_alias(self):
+        # 旧词不消失（肌肉记忆/旧文档），但**不写在说明书里**：它只是别名。
         self.assertEqual(commands.match('执行'), ('execute', None))
         self.assertEqual(commands.match('执行 2'), ('execute', '2'))
-        self.assertEqual(commands.match('执行2'), ('execute', '2'))
-        self.assertEqual(commands.match(' 执行 '), ('execute', None))
-        self.assertEqual(commands.match('执行。'), ('execute', None))
+        self.assertEqual(commands.match('执行 待批 2'), ('execute', '待批 2'))
+        self.assertEqual(commands.match('执行 卡住 1'), ('execute', '卡住 1'))
         for word in ('执行了', '执行一下', '执行 2 张', '执行x', '执行 -1'):
             with self.subTest(word=word):
                 self.assertIsNone(commands.match(word))
@@ -157,16 +181,18 @@ class MatchTests(unittest.TestCase):
         self.assertFalse(commands.looks_like_command('帮我把那个表格看一下'))
 
     def test_guide_names_the_precise_commands(self):
-        for word in ('下班', '上班', '状态', '清单', '撤回', 'help'):
+        # GUIDE 从 ADVERTISED 生成：新词必须在，旧词（别名）不在广告里。
+        for word in ('下班', '上班', '状态', '记忆', '忘掉', '帮助', '批准', '重试'):
             self.assertIn(word, commands.guide())
+        self.assertIn('[任务卡片编号]', commands.guide())
+        self.assertIn('<需要记忆的内容>', commands.guide())
 
     def test_manual_matches_the_table(self):
         body = help_manual.text()
         for word in commands.ADVERTISED:
             with self.subTest(word=word):
-                self.assertIn(word, body)
-        for word in commands.ADVERTISED:
-            self.assertIn('- ' + word, body, word)
+                # 说明书用 usage（含 [] / <> 参数）作为命令标题：批准 [编号] / 记下 <内容>
+                self.assertIn(commands.COMMANDS[word]['usage'], body)
 
 
 class ManualTests(unittest.TestCase):
@@ -174,7 +200,7 @@ class ManualTests(unittest.TestCase):
         lines = help_manual.text().splitlines()
         for word in commands.ADVERTISED:
             with self.subTest(word=word):
-                start = lines.index('- ' + word)
+                start = lines.index('- ' + commands.COMMANDS[word]['usage'])
                 self.assertTrue(lines[start + 1].startswith('  做什么：'), lines[start + 1])
                 self.assertTrue(lines[start + 2].startswith('  什么时候用：'), lines[start + 2])
                 self.assertTrue(lines[start + 3].startswith('  示例：'), lines[start + 3])
@@ -184,14 +210,19 @@ class ManualTests(unittest.TestCase):
 
     def test_manual_lists_commands_in_table_order(self):
         body = help_manual.text()
-        positions = [body.index('- ' + word) for word in commands.ADVERTISED]
+        positions = [body.index('- ' + commands.COMMANDS[word]['usage'])
+                     for word in commands.ADVERTISED]
         self.assertEqual(positions, sorted(positions))
-        self.assertEqual(body.count('- help'), 1)
+        # 每个 usage 只出现一次（没有重复广告）
+        for word in commands.ADVERTISED:
+            self.assertEqual(body.count('- ' + commands.COMMANDS[word]['usage']), 1)
 
     def test_manual_explains_numbering(self):
         body = help_manual.text()
-        self.assertIn('执行 2', body)
-        self.assertIn('编号', body)
+        self.assertIn('批准 12', body)          # 示例用固定卡号
+        self.assertIn('重试 7', body)
+        self.assertIn('卡号', body)
+        self.assertIn('不会变', body)
 
 
 class DeliveryTests(unittest.TestCase):
@@ -235,7 +266,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn('汇报先给结论', bodies(service, 'om_remember')[-1])
 
         service.run_command('revert', None, SELF_CHAT, 'om_revert', time.time() + 2)
-        self.assertIn('已撤回', bodies(service, 'om_revert')[-1])
+        self.assertIn('已忘掉', bodies(service, 'om_revert')[-1])
         service.run_command('list', None, SELF_CHAT, 'om_list_2', time.time() + 3)
         self.assertIn('没有生效的记忆条目', bodies(service, 'om_list_2')[-1])
 
@@ -322,24 +353,31 @@ class ExecuteTests(unittest.TestCase):
         said = bodies(service, 'om_cmd')
         self.assertTrue(any('已批准' in body for body in said), said)
 
-    def test_two_pending_without_number_lists_them(self):
+    def test_two_pending_without_number_lists_them_with_card_numbers(self):
         service, ids = self.setup_service('第一件事', '第二件事')
         self.assertEqual(self.task_state(service, ids[0])['state'], 'open')
         self.assertEqual(self.task_state(service, ids[1])['state'], 'open')
         said = bodies(service, 'om_cmd')
-        self.assertTrue(any('1. 第一件事' in body and '2. 第二件事' in body for body in said), said)
+        # 列表带**固定卡号**（#N），不是 1./2. 这种会挪位的序号
+        cards = [int(item['card_no']) for item in service.store.approval_queue()]
+        self.assertTrue(any('#%d 第一件事' % cards[0] in body and '#%d 第二件事' % cards[1] in body
+                            for body in said), said)
 
-    def test_number_picks_that_card(self):
-        service, ids = self.setup_service('第一件事', '第二件事', text='执行 2')
+    def test_card_number_picks_that_card(self):
+        service, ids = self.setup_service('第一件事', '第二件事')
+        cards = [int(item['card_no']) for item in service.store.approval_queue()]
+        now = time.time()
+        service.run_command('approve', str(cards[1]), SELF_CHAT, 'om_cmd2', now,
+                            text='批准 %d' % cards[1])
         self.assertEqual(self.task_state(service, ids[0])['state'], 'open')
         self.assertEqual(self.task_state(service, ids[1])['state'], 'running')
         self.assertEqual(self.task_state(service, ids[1])['approval_kind'], 'command')
 
-    def test_out_of_range_does_nothing(self):
-        service, ids = self.setup_service('唯一一件事', text='执行 9')
+    def test_unknown_card_number_does_nothing(self):
+        service, ids = self.setup_service('唯一一件事', text='批准 999')
         self.assertEqual(self.task_state(service, ids[0])['state'], 'open')
         said = bodies(service, 'om_cmd')
-        self.assertTrue(any('没有第 9 张' in body for body in said), said)
+        self.assertTrue(any('没有卡号 #999' in body for body in said), said)
 
     def test_no_pending_says_so(self):
         service, _ = self.setup_service()
@@ -365,7 +403,7 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(self.task_state(service, ids[0])['state'], 'open')
         self.assertNotEqual(service.store.get_message('om_cmd')['error'], 'command:execute')
 
-    def test_status_lists_cards_with_numbers(self):
+    def test_status_lists_cards_with_stable_numbers(self):
         payload = message('状态', mid='om_status')
         folder, service = build_service(payload)
         self.addCleanup(folder.cleanup)
@@ -373,6 +411,192 @@ class ExecuteTests(unittest.TestCase):
         now = time.time()
         service.store.draft_task(SELF_CHAT, '第一件事', now)
         service.store.draft_task(SELF_CHAT, '第二件事', now + 1)
+        cards = [int(item['card_no']) for item in service.store.approval_queue()]
         deliver(service, [payload])
         said = bodies(service, 'om_status')
-        self.assertTrue(any('1. 第一件事' in body and '2. 第二件事' in body for body in said), said)
+        self.assertTrue(any('#%d 第一件事' % cards[0] in body
+                            and '#%d 第二件事' % cards[1] in body for body in said), said)
+
+
+class CardNumberStabilityTests(unittest.TestCase):
+    """卡号是**固定编号**（tasks.rowid，正整数递增），不是会挪位的列表序号。"""
+
+    def test_card_numbers_are_positive_and_increasing(self):
+        folder, service = build_service(message('状态', mid='om_x'))
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(service.store.close)
+        now = time.time()
+        drafted = []
+        for index, title in enumerate(('甲', '乙', '丙')):
+            task = service.store.draft_task(SELF_CHAT, title, now + index)
+            numbers = {item['id']: int(item['card_no'])
+                       for item in service.store.approval_queue()}
+            drafted.append(numbers[task['id']])
+        # 卡号 = rowid：正整数、按建卡顺序严格递增（列表展示顺序是另一回事）
+        self.assertTrue(all(number >= 1 for number in drafted))
+        self.assertEqual(drafted, sorted(drafted))
+        self.assertEqual(len(set(drafted)), len(drafted))
+
+    def test_a_new_card_does_not_renumber_existing_ones(self):
+        """新卡进来后，老卡的卡号不变（这正是"序号会挪位"要解决的问题）。"""
+        folder, service = build_service(message('状态', mid='om_x'))
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(service.store.close)
+        now = time.time()
+        service.store.draft_task(SELF_CHAT, '老的', now)
+        first = int(service.store.approval_queue()[0]['card_no'])
+        service.store.draft_task(SELF_CHAT, '新的', now + 1)
+        cards = {int(item['card_no']): item['title'] for item in service.store.approval_queue()}
+        self.assertEqual(cards[first], '老的')
+
+    def test_cards_share_one_number_space_across_both_queues(self):
+        folder, service = build_service(message('状态', mid='om_x'))
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(service.store.close)
+        now = time.time()
+        pending = service.store.draft_task(SELF_CHAT, '待批的', now)
+        blocked = service.store.draft_task(SELF_CHAT, '卡住的', now + 1)
+        service.store.set_task_state(blocked['id'], 'blocked', now)
+        numbers = ([int(i['card_no']) for i in service.store.approval_queue()]
+                   + [int(i['card_no']) for i in service.store.blocked_queue()])
+        self.assertEqual(len(numbers), len(set(numbers)), '卡号不能同时属于两个队列')
+
+
+class CardNumberReceiptTests(unittest.TestCase):
+    """回执要按卡号说清楚，而且 CLI/测试直接调命令（没有 inbox 行）时也要发得出去。"""
+
+    def setUp(self):
+        folder, self.service = build_service(message('状态', mid='om_x'))
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(self.service.store.close)
+        self.now = time.time()
+        self.first = self.service.store.draft_task(SELF_CHAT, '第一件事', self.now)
+        self.second = self.service.store.draft_task(SELF_CHAT, '第二件事', self.now + 1)
+
+    def bodies(self):
+        return [row['body'] for row in self.service.store.connection.execute(
+            'SELECT body FROM outbox ORDER BY row_id').fetchall()]
+
+    def test_approve_by_card_number_reports_that_number(self):
+        cards = [int(item['card_no']) for item in self.service.store.approval_queue()]
+        self.service.run_command('approve', str(cards[1]), SELF_CHAT, 'om_cmd',
+                                 self.now + 10, text='批准 %d' % cards[1])
+        said = self.bodies()
+        self.assertTrue(any('已批准 #%d' % cards[1] in body for body in said), said)
+        self.assertEqual(self.task_state(self.second['id'])['state'], 'running')
+        self.assertEqual(self.task_state(self.first['id'])['state'], 'open')
+
+    def test_unknown_card_number_is_reported_not_silently_ignored(self):
+        self.service.run_command('approve', '999', SELF_CHAT, 'om_cmd', self.now + 10)
+        said = self.bodies()
+        self.assertTrue(any('没有卡号 #999' in body for body in said), said)
+        self.assertEqual(self.task_state(self.first['id'])['state'], 'open')
+
+    def test_a_card_in_the_other_queue_points_to_the_right_word(self):
+        self.service.store.set_task_state(self.second['id'], 'blocked', self.now + 2)
+        card = int(self.service.store.blocked_queue()[0]['card_no'])
+        self.service.run_command('approve', str(card), SELF_CHAT, 'om_cmd', self.now + 10)
+        said = self.bodies()
+        self.assertTrue(any('卡住的活' in body and '重试 %d' % card in body for body in said), said)
+
+    def task_state(self, task_id):
+        return [task for task in self.service.store.tasks() if task['id'] == task_id][0]
+
+
+class KnowledgeListCommandTests(unittest.TestCase):
+    """`知识 [条数]`：列出已经入库（共享库）的知识，带来源；条数可选、有上限。"""
+
+    def setUp(self):
+        folder, self.service = build_service(message('状态', mid='om_x'))
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(self.service.store.close)
+        self.now = time.time()
+
+    def bodies(self):
+        return [row['body'] for row in self.service.store.connection.execute(
+            'SELECT body FROM outbox ORDER BY row_id').fetchall()]
+
+    def fake_list(self, items, *, state='ok', has_more=False, replace=None):
+        from unittest import mock
+        result = {'state': state, 'teachings': items, 'has_more': has_more,
+                  'error_code': None}
+        if replace:
+            result.update(replace)
+        return mock.patch('bridge.shared_teach.list_teachings', return_value=result)
+
+    def test_it_lists_entries_with_source_titles(self):
+        items = [{'id': 'k-1', 'kind': 'fact', 'text': '搜索联想规则：空输入不联想',
+                  'source': {'title': '搜索联想规则'}},
+                 {'id': 'k-2', 'kind': 'lesson', 'text': '别改数字', 'source': {}}]
+        with self.fake_list(items, has_more=True):
+            self.service.run_command('knowledge_list', None, SELF_CHAT, 'om_k', self.now)
+        said = self.bodies()[-1]
+        self.assertIn('[fact]', said)
+        self.assertIn('来源：《搜索联想规则》', said)
+        self.assertIn('还有更多', said)
+
+    def test_it_caps_the_number_and_rejects_non_numbers(self):
+        items = [{'id': 'k-%d' % i, 'kind': 'fact', 'text': '条目%d' % i} for i in range(3)]
+        with self.fake_list(items) as patched:
+            self.service.run_command('knowledge_list', '30', SELF_CHAT, 'om_k2', self.now)
+        self.assertEqual(patched.call_args.kwargs.get('limit'), 30)
+        self.service.run_command('knowledge_list', '很多', SELF_CHAT, 'om_k3', self.now)
+        self.assertIn('只能跟条数', self.bodies()[-1])
+
+    def test_disabled_shared_library_says_so_and_points_at_local_memory(self):
+        with self.fake_list([], state='disabled'):
+            self.service.run_command('knowledge_list', None, SELF_CHAT, 'om_k4', self.now)
+        said = self.bodies()[-1]
+        self.assertIn('共享库没开', said)
+        self.assertIn('记忆', said)
+
+    def test_an_unreachable_library_is_reported_not_silently_empty(self):
+        with self.fake_list([], state='degraded', replace={'error_code': 'timeout'}):
+            self.service.run_command('knowledge_list', None, SELF_CHAT, 'om_k5', self.now)
+        said = self.bodies()[-1]
+        self.assertIn('暂时读不到共享库', said)
+        self.assertIn('timeout', said)
+
+
+class CancelAndProgressTests(unittest.TestCase):
+    """`取消 <卡号>` 与 `进度 [卡号]`：都要按卡号说话，找不到就明说。"""
+
+    def setUp(self):
+        folder, self.service = build_service(message('状态', mid='om_x'))
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(self.service.store.close)
+        self.now = time.time()
+        self.task = self.service.store.draft_task(SELF_CHAT, '整理三月销售明细', self.now)
+        self.number = self.service.store.card_no_for(self.task['id'])
+
+    def bodies(self):
+        return [row['body'] for row in self.service.store.connection.execute(
+            'SELECT body FROM outbox ORDER BY row_id').fetchall()]
+
+    def test_cancel_by_card_number_ends_the_task(self):
+        self.service.run_command('cancel', str(self.number), SELF_CHAT, 'om_c1', self.now)
+        task = self.service.store.get_task(self.task['id'])
+        self.assertEqual(task['state'], 'cancelled')
+        self.assertIn('已取消 #%d' % self.number, self.bodies()[-1])
+
+    def test_cancel_unknown_card_says_so(self):
+        self.service.run_command('cancel', '999', SELF_CHAT, 'om_c2', self.now)
+        self.assertIn('没有卡号 #999', self.bodies()[-1])
+        self.assertEqual(self.service.store.get_task(self.task['id'])['state'], 'open')
+
+    def test_cancel_a_finished_task_is_a_no_op_with_explanation(self):
+        self.service.store.set_task_state(self.task['id'], 'done', self.now)
+        self.service.run_command('cancel', str(self.number), SELF_CHAT, 'om_c3', self.now)
+        self.assertIn('已经结束了', self.bodies()[-1])
+
+    def test_progress_lists_active_cards_with_numbers(self):
+        self.service.run_command('progress', None, SELF_CHAT, 'om_p1', self.now)
+        said = self.bodies()[-1]
+        self.assertIn('#%d' % self.number, said)
+        self.assertIn('在办的事', said)
+
+    def test_progress_for_one_card_and_unknown_card(self):
+        self.service.run_command('progress', str(self.number), SELF_CHAT, 'om_p2', self.now)
+        self.assertIn('#%d' % self.number, self.bodies()[-1])
+        self.service.run_command('progress', '999', SELF_CHAT, 'om_p3', self.now)
+        self.assertIn('没有卡号 #999', self.bodies()[-1])

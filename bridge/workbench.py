@@ -17,9 +17,11 @@ overlay、NDJSON 事件契约、`start_new_session=True` + 超时杀进程组、
   **任何非 `done` 的结局都必须造出一份交接包**（`Handoff`）——只杀不交 = 没做完。
 """
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import shlex
 import signal
@@ -35,6 +37,11 @@ def _paths():
     from bridge import platform_paths
 
     return platform_paths
+
+
+def _AgentTimeout(message):
+    """超时/停滞统一抛 ``consumer_safety.AgentTimeout``（可复制模块里的唯一类型）。"""
+    return _safety().AgentTimeout(message)
 
 
 def _safety():
@@ -63,16 +70,38 @@ def sandbox_mode(role=DEFAULT_ROLE):
     except KeyError:
         raise ValueError('未知角色：%r（可选：%s）' % (role, ', '.join(ROLES))) from None
 #: 每轮 overlay 关掉的工具行（`dsh headless --patch` 会在 profile 层之后叠加它们）。
+#: 行 id 逐字来自 dsh-base 的 `cordis.patch.yml`（本机核对过：19 个 tool-* 行）。
+#: 2026-12-01 复核修正：漏了 ``tool-agent-team``（四个 ``team_task_*`` 工具挂在它下面），
+#: 而 ``tool-subagent-list-agents`` 这个 id 在 base 里**不存在**——写在名单里等于静默失效。
 DISABLED_TOOLS = ('tool-subagent', 'tool-subagent-fork', 'tool-subagent-control',
-                  'tool-subagent-list-agents', 'tool-workflow')
+                  'tool-agent-team', 'tool-workflow')
 OVERLAY_NAME = 'consumer-overlay.yml'
 #: 产物清单最多列这么多个文件（清单给人看，不把整个目录倒进群消息）。
 ARTIFACT_LIMIT = 200
+#: 超过这个字节数就不算摘要：``sha256`` 缺失表示"没算"，不表示"文件是空的"。
+ARTIFACT_DIGEST_LIMIT_BYTES = 32 * 1024 * 1024
+
+
+def _file_digest(path, size):
+    """产物的内容摘要（sha256 十六进制）。太大或读不动 → ``None``（明说未计算，不猜）。"""
+    if size > ARTIFACT_DIGEST_LIMIT_BYTES:
+        return None
+    digest = hashlib.sha256()
+    try:
+        with open(path, 'rb') as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b''):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
 #: 可选的**机器级**补丁层，放在用户 DSH home 里（见 CONTRACTS.md §DSH 入口）。
 EXTRA_PATCH_NAME = 'feishu-consumer.patch.yml'
 #: 可选的**机器级**环境变量文件（同上；典型用途：内部 CA 的 NODE_EXTRA_CA_CERTS）。
 EXTRA_ENV_NAME = 'feishu-consumer.env'
-#: 这两条是消费者的策略，机器级 env 文件不许覆盖（见 extra_env）。
+#: 机器级 env 文件里**不许透传**的键（见 ``extra_env``）。这不是"我们设成什么"，而是
+#: "机器配置改不动这些旋钮"：``DSH_HOME`` 决定凭证/会话落点；``DSH_PERMISSION_MODE`` 是
+#: 基座的沙箱旋钮——我们不设它（那层已被 overlay 静态行替换，属死代码），但也不许机器文件
+#: 把它塞进子进程（哪天基座版本又读它，就等于机器配置偷偷改了沙箱）。
 FORCED_ENV = frozenset({'DSH_HOME', 'DSH_PERMISSION_MODE'})
 #: 安装版 headless 可能发出的事件类型；出现别的**直接失败**（不容忍部分成功）。
 ALLOWED_EVENTS = frozenset({'session', 'status', 'thinking', 'text', 'tool_call',
@@ -128,6 +157,21 @@ def last_step_text(default='等模型回话'):
 CONSUMER_TIMEOUT_SECONDS = 240.0
 #: 干活端的默认任务级预算：30 分钟。到点杀进程组，但必须交出交接包。
 TASK_TIMEOUT_SECONDS = 1800.0
+#: 静默看门狗：**连续这么多秒一个进展事件都没有**就判它卡住（0 = 关掉）。
+#:
+#: 为什么不能只靠总时长（借 dsh-im 的「静默窗口」语义）：30 分钟的总预算里，一个卡死在第 2
+#: 分钟的进程会把这 28 分钟全部烧掉，交出来的交接单还只能说「超时了」——而人真正要知道的是
+#: 「它从第 2 分钟起就没再动」。反过来，一直有进展的活不该被总时长误杀。
+STALL_SECONDS = 600.0
+#: 静默阈值的合法范围（秒）。配错就起不来，不静默按默认值跑。
+STALL_SECONDS_RANGE = (60.0, 3600.0)
+#: 没显式配 ``workbench.idle_seconds`` 时，按角色取的默认看门狗：
+#: 干活端 600（任务预算 1800，卡死 10 分钟就该说）；回话端 180（预算最多 420，
+#: 半分钟级的沉默在回话里已经很久了）。显式配置永远优先。
+#: 回话端的静默看门狗：以前 180s，而答案预算上限是 420s（`consumer_runtime.answer_budget`）——
+#: 一次长模型调用/长工具（期间没有 NDJSON 事件）就会被判 stalled → 整轮作废重来。
+#: 300s 仍能在 420s 预算内发现问题，又给长调用留出余量（2026-12-01 圆桌 P2）。
+DEFAULT_IDLE_SECONDS = {'worker': STALL_SECONDS, 'replier': 300.0}
 #: 单次运行的事件流/日志总量上限（stdout 与 stderr 合计）。
 DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 #: 超时/取消时给进程组的缓冲时间：SIGTERM 之后多久 SIGKILL。
@@ -144,7 +188,10 @@ WORKBENCH_KINDS = ('dsh-web', 'dsh-desktop')
 LAUNCH_MODES = ('direct', 'cmd-interop')
 
 #: 七种结局。`done` 之外都必须带交接包。
-RESULT_KINDS = ('done', 'lock_conflict', 'timeout', 'no_final',
+#: `WorkResult.kind` 的**完整**取值（9 种）。`policy_violation` 由 `_classify` 产生，
+#: 以前漏在这行元组里，于是"结局有几种"在代码里有 8 和 9 两个答案（2026-11-30 review）。
+RESULT_KINDS = ('done', 'lock_conflict', 'timeout', 'stalled', 'no_final', 'policy_violation',
+                'workdir',
                 'credential_missing', 'cli_unavailable', 'error')
 
 
@@ -258,10 +305,18 @@ def answer_of(text):
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError('DSH returned an empty answer')
-    try:
-        _safety().extract_answer(text)
-    except ValueError as error:
-        raise ValueError('Invalid DSH answer: %s' % error) from None
+    # **只有**看上去像我们要求的那个 JSON 才做结构校验：纯人话（长答案、代码块）原样交给
+    # `finalize_reply`——它才是解析/脱敏/长度上限的唯一入口，而且它有 prose 兜底。
+    # 以前这里无条件 extract_answer，于是 `finalize_reply` 的容错分支对 DSH 入口**不可达**，
+    # 模型回一段人话就被判 AgentFailed（2026-11-30 圆桌 P1-4）。
+    stripped = text.strip()
+    # 看起来是 JSON（以 { 或 [ 开头）就必须是合法契约；纯人话才放行。
+    # 这样既保住"坏 JSON/错 schema 必须失败关闭"，也让 prose 兜底真的可达。
+    if '"answer"' in text or stripped[:1] == '{':
+        try:
+            _safety().extract_answer(text)
+        except ValueError as error:
+            raise ValueError('Invalid DSH answer: %s' % error) from None
     return text
 
 
@@ -288,6 +343,8 @@ class RunEvents:
         #: ``final`` 文本怎么解析：回话端用 ``answer_of``（要 JSON），干活端用 ``plain_answer``。
         self.parse_answer = parse_answer or answer_of
         self.session_id = None
+        #: 已经跑过几轮（goal / goal-round-driver 会在同一会话里续轮）。
+        self.turn = 0
         self.completed = False
         self.final = None
         self.tool_calls = 0
@@ -328,16 +385,22 @@ class RunEvents:
             self.session_id = session_id
         elif kind == 'status':
             phase = event.get('phase')
-            if phase == 'turn_end':
+            if phase == 'turn_start':
+                # DSH 的 headless 会话可以有多轮（goal / goal-round-driver 会在同一会话里续轮，
+                # 见 dsh-headless `while(true){await whenIdle();…}`）。以前这里把"第二轮"
+                # 当成非法事件，整轮直接判 error、答案全丢（2026-11-30 圆桌 P1）。
+                self.turn = int(self.turn or 0) + 1
+                self.completed = False
+            elif phase == 'turn_end':
                 reason = event.get('reason')
-                if self.completed or not isinstance(reason, dict) or reason.get('kind') != 'completed':
+                if not isinstance(reason, dict) or reason.get('kind') != 'completed':
                     # 这一轮没跑完：**把 reason 里的真错误捞出来**再抛，否则后面只能去猜
                     # stderr 的最后一行（2026-11-19 真机：交接单里的"为什么停"写成了一行
                     # model listing 日志，人看不出发生过什么）。
                     self._note_reason(reason)
                     raise RuntimeError('DSH turn did not complete')
                 self.completed = True
-            elif phase not in ('turn_start', 'step_start', 'step_end') or self.completed:
+            elif phase not in ('step_start', 'step_end'):
                 raise RuntimeError('Invalid DSH status')
             else:
                 self._note_step(event)
@@ -368,10 +431,19 @@ class RunEvents:
             self.error_message = message.strip()
 
     def _note_step(self, event):
-        """把 step 的文字记成一行进度（只用于交接包，不参与任何判定）。"""
-        text = event.get('text') or event.get('title') or event.get('step')
+        """把 step 记成一行进度（只用于交接包，不参与任何判定）。
+
+        真实 ``status`` 事件只有 ``phase/turn/step``（``step`` 是数字），以前取
+        ``text/title/step`` 当字符串，于是 ``progress`` 永远是空的、交接单永远写
+        "还没有可以列出来的步骤"（2026-11-30 圆桌 P1-16）。
+        """
+        text = event.get('text') or event.get('title')
         if not isinstance(text, str) or not text.strip():
-            return
+            turn, step = event.get('turn'), event.get('step')
+            if isinstance(turn, int) and isinstance(step, int) and event.get('phase') == 'step_start':
+                text = '第 %d 轮第 %d 步' % (turn, step)
+            else:
+                return
         line = text.strip().splitlines()[0][:120]
         note_step(line)
         if line not in self.progress:
@@ -380,6 +452,12 @@ class RunEvents:
 
     def _tool_call(self, event):
         safety = _safety()
+        if event.get('truncated'):
+            # DSH 会把超长事件按 8 KiB 截断并置 truncated。被截断的 tool_call 意味着
+            # 我们看不到完整命令——尾部完全可能是 `; rm -rf …` 或 `cat ~/.ssh/...`。
+            # 安全边界不能建立在"被截掉的那半截大概是干净的"上面：失败关闭。
+            self.violations.append('TruncatedToolCall')
+            raise PolicyViolation('TruncatedToolCall', tool=str(event.get('tool') or ''), command=None)
         tool = event.get('tool')
         if not isinstance(tool, str) or not tool.strip():
             raise RuntimeError('Invalid DSH tool call')
@@ -473,18 +551,22 @@ def kill_interop(process):
 
 def generate_headless(binary, overlay, run_dir, workdir, prompt, stop_event, receipt, *,
                       timeout=None, max_output_bytes=None, kill=None, events=None,
-                      argv=None, env_overrides=None):
+                      argv=None, env_overrides=None, idle_timeout=None):
     """跑一次 `dsh headless`，返回 final 的原文；任何不对劲都抛 ``RuntimeError``。
 
     这是回话端与干活端**共用的唯一实现**。参数全部显式传入（超时、输出上限、收尸函数），
     这样回话端能保住它自己那 240 秒的策略，而不必让本模块猜。
     """
     timeout = CONSUMER_TIMEOUT_SECONDS if timeout is None else timeout
+    #: 静默窗口：``None``/0 = 只看总时长（回话端今天的行为）。配了它，卡死的进程会**提前**
+    #: 被判出来，而不是把整个预算烧完才说「超时了」。
+    idle_timeout = None if not idle_timeout else float(idle_timeout)
     max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES if max_output_bytes is None else max_output_bytes
     kill = kill or kill_group
     events = events or RunEvents(workdir)
     process = None
     deadline = time.monotonic() + timeout
+    last_output = time.monotonic()
     pending = b''
     total = 0
     # A private anonymous file avoids blocking a stdin pipe before the timeout loop.
@@ -494,14 +576,20 @@ def generate_headless(binary, overlay, run_dir, workdir, prompt, stop_event, rec
         source.write(prompt.encode('utf-8'))
         source.seek(0)
         environment = dict(os.environ, **extra_env())
-        environment['DSH_PERMISSION_MODE'] = 'read-only'
+        # 这里**不再设** DSH_PERMISSION_MODE：base/headless 里读它的那几行都被 overlay 的
+        # 静态 `sandbox-policy`/`approval`/`permission` 行整行替换掉了，设了也没人读——
+        # 那属于"看起来在保护"的死代码（AGENTS §1）。角色分离的实际机制只有 overlay 一行，
+        # 见 `_overlay_rows` 与 CONTRACTS 的 §DSH 入口。
         # cmd-interop：DSH_HOME 等必须按 Windows 形态覆盖给子进程。
         for key, value in (env_overrides or {}).items():
             environment[key] = value
         try:
             if argv is None:
-                argv = [str(binary), 'headless', '--patch', str(overlay)] + \
-                    extra_patch_args() + ['--json', '-']
+                # 顺序即优先级（后叠加的覆盖先前的）：**机器级层在前、消费者冻结层在后**。
+                # 反过来时，机器层的任何一行都能把沙箱/审批/禁用工具重新打开，
+                # 与"overlay 由 CONTRACTS 冻结"的声明相反（2026-11-30 圆桌 P2）。
+                argv = [str(binary), 'headless'] + extra_patch_args() + \
+                    ['--patch', str(overlay), '--json', '-']
             process = subprocess.Popen(argv,
                                        cwd=str(workdir), stdin=source, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, env=environment,
@@ -512,8 +600,13 @@ def generate_headless(binary, overlay, run_dir, workdir, prompt, stop_event, rec
             while selector.get_map() or process.poll() is None:
                 if stop_event.is_set():
                     raise RuntimeError('DSH generation cancelled')
-                if time.monotonic() >= deadline:
-                    raise RuntimeError('DSH generation timed out')
+                now = time.monotonic()
+                if now >= deadline:
+                    raise _AgentTimeout('DSH generation timed out')
+                if idle_timeout and now - last_output >= idle_timeout:
+                    # 只说人话里最重要的事实：多久没动静。归类见 ``_classify`` → 'stalled'。
+                    raise _AgentTimeout('DSH generation stalled: no progress for %d s'
+                                        % int(now - last_output))
                 for key, _mask in selector.select(timeout=0.05):
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
@@ -524,6 +617,8 @@ def generate_headless(binary, overlay, run_dir, workdir, prompt, stop_event, rec
                         raise RuntimeError('DSH output limit exceeded')
                     key.data.write(chunk)
                     if key.fileobj is process.stdout:
+                        # 只有**进展事件**才算"活着"：stderr 里可能全是日志噪声。
+                        last_output = time.monotonic()
                         pending += chunk
                         while b'\n' in pending:
                             line, pending = pending.split(b'\n', 1)
@@ -694,6 +789,19 @@ def scrub(text, limit=400):
     return line[:limit]
 
 
+def _artifact_line(item):
+    """交接单里的一行产物：``路径（N 字节）``。
+
+    只写路径与大小，不写摘要——摘要不是给眼睛读的，它在 ``handoff.json`` 里
+    （``sha256`` 字段），要核对时用那个。
+    """
+    if not isinstance(item, dict):
+        return str(item)
+    path = item.get('path') or '（没有路径）'
+    size = item.get('bytes')
+    return '%s（%s 字节）' % (path, size) if isinstance(size, int) else str(path)
+
+
 @dataclass(frozen=True)
 class Handoff:
     """一份能让人接着干的交接包。非 ``done`` 的结局里**必须有**。"""
@@ -733,7 +841,8 @@ class Handoff:
         else:
             lines.append('（还没有可以列出来的步骤）')
         lines += ['', '## 已经产出的文件']
-        lines += ['- %s' % item for item in self.artifacts] if self.artifacts else ['（没有产物）']
+        lines += ['- %s' % _artifact_line(item) for item in self.artifacts] \
+            if self.artifacts else ['（没有产物）']
         lines += ['', '## 工作空间',
                   '- 业务目录：`%s`' % self.workspace]
         if self.space:
@@ -759,6 +868,8 @@ class WorkResult:
     artifacts: list = field(default_factory=list)
     #: 产物太多、清单被截到 ``ARTIFACT_LIMIT`` 条：**不判失败**，但要让人知道"只列了前 N 个"。
     artifacts_truncated: bool = False
+    #: 清单里被跳过的符号链接数：链接不算产物（它可能指向 ``space`` 外面），但要让人知道有。
+    artifacts_skipped: int = 0
     handoff: "Handoff | None" = None
     work_dir: "str | None" = None
 
@@ -773,7 +884,7 @@ class Workbench:
 
     def __init__(self, config=None, *, cli=None, home=None, work_root=None, workspace=None,
                  cwd=None, space_root=None, timeout=None, max_output_bytes=None, stop=None,
-                 kind=None, allow_truncating_redirect=False, role=None):
+                 kind=None, allow_truncating_redirect=False, role=None, idle_seconds=None):
         block = dict((config or {}).get('workbench') or {})
         self.config = config or {}
         self.kind = kind or block.get('kind') or 'dsh-web'
@@ -817,6 +928,10 @@ class Workbench:
         self.timeout = float(timeout if timeout is not None else block.get('timeout_seconds') or TASK_TIMEOUT_SECONDS)
         self.max_output_bytes = int(max_output_bytes if max_output_bytes is not None
                                      else block.get('max_output_bytes') or DEFAULT_MAX_OUTPUT_BYTES)
+        #: 静默看门狗（秒，0 = 关）。缺省值只在这里定义一次，配置写错在 prepare() 里失败。
+        idle_default = DEFAULT_IDLE_SECONDS.get(self.role, STALL_SECONDS)
+        self.idle_seconds = float(idle_seconds if idle_seconds is not None
+                                  else block.get('idle_seconds', idle_default) or 0)
         self.credential_overlay = block.get('credential_overlay') or 'auto'
         #: 见 ``consumer_safety.blocked_command``：干活端只多放一条
         #: "截断型重定向"，其余破坏性模式照旧拦。
@@ -830,6 +945,7 @@ class Workbench:
         """启动自检；不通过抛 :class:`WorkbenchError`（带 ``kind``）。"""
         if self.kind not in WORKBENCH_KINDS:
             raise WorkbenchError('未知的 workbench.kind：%s' % self.kind, 'cli_unavailable')
+        self._check_idle_seconds()
         if self.launch not in LAUNCH_MODES:
             raise WorkbenchError('未知的 workbench.launch：%s（可选 %s）'
                                  % (self.launch, ' / '.join(LAUNCH_MODES)), 'cli_unavailable')
@@ -885,6 +1001,14 @@ class Workbench:
         if self.credential_route() is None:
             raise WorkbenchError('没有可用的 headless 凭证：环境里没有 DEEPSEEK_API_KEY，'
                                  '也没有已保存的 dsh 登录', 'credential_missing')
+
+    def _check_idle_seconds(self):
+        """静默看门狗：要么关（0），要么在合法区间里。配错不静默按默认跑。"""
+        value = float(self.idle_seconds or 0)
+        if value and not (STALL_SECONDS_RANGE[0] <= value <= STALL_SECONDS_RANGE[1]):
+            raise WorkbenchError('workbench.idle_seconds 只能是 0（关闭）或 %d..%d 秒，当前是 %s'
+                                 % (STALL_SECONDS_RANGE[0], STALL_SECONDS_RANGE[1], value),
+                                 'cli_unavailable')
 
     #: cmd-interop 下 cwd 不可见时的指导文案（真机 2026-11-20：cmd 拒绝 UNC 作 cwd）
     INTEROP_CWD_HINT = ('把 `worker.work_root` 指到 Windows 能看到的位置，'
@@ -1084,10 +1208,13 @@ class Workbench:
             raise WorkbenchError('找不到 Windows 侧的 dsh：配置 workbench.cli'
                                  '（形如 …\\resources\\runtime\\cli\\bin\\dsh.cmd）', 'cli_unavailable')
         paths = self._paths_safe()
-        args = ['headless', '--patch', self._windows_target(overlay, 'overlay 路径')]
+        # 顺序即优先级（后叠加者覆盖先前的）：**机器级层在前、消费者冻结层在后**。
+        # 以前 interop 这里是 overlay 在前、机器层在后 → Windows 上机器层能把沙箱/审批/
+        # 禁用工具重新打开，而 mac 直连路径已经收口（2026-12-01 圆桌 P1，平台同语义）。
+        args = ['headless']
         for extra in extra_patch_args():
             args.append(paths.wsl_to_win(extra) if paths.looks_like_wsl_path(extra) else extra)
-        args += ['--json', '-']
+        args += ['--patch', self._windows_target(overlay, 'overlay 路径'), '--json', '-']
         return interop_command(cli, args)
 
     def _argv_for(self, overlay):
@@ -1169,8 +1296,14 @@ class Workbench:
             rows.append(('same_as_desktop', same, True))
         return rows
 
-    def run(self, prompt, *, task_id, requirement, session_id=None, stop=None):
-        """跑一件活。**不抛异常**：失败一律落到 ``WorkResult``（并带交接包）。"""
+    def run(self, prompt, *, task_id, requirement, stop=None):
+        """跑一件活。**不抛异常**：失败一律落到 ``WorkResult``（并带交接包）。
+
+        注意这里**没有** ``session_id`` 形参：真正的会话 id 来自这一轮的事件流
+        （``events.session_id``，交接单据此写 ``--session-id`` 续跑命令）。以前收下一个
+        ``session_id`` 却从不使用，看签名的人会以为"重派会接着上次的会话跑"——那是个假承诺
+        （2026-11-30 圆桌 P2）。
+        """
         if not task_id or not isinstance(task_id, str):
             raise ValueError('task_id is required')
         stop = stop or self.stop or threading.Event()
@@ -1191,14 +1324,21 @@ class Workbench:
         try:
             self.prepare()
             route = self.credential_route()
-            overlay = write_overlay(work_dir / OVERLAY_NAME, route, self.role)
+            overlay_path = work_dir / OVERLAY_NAME
+            if overlay_path.exists() or overlay_path.is_symlink():
+                # 上一轮崩在这里留下的残骸：它只对本轮有意义，删掉再写。
+                try:
+                    overlay_path.unlink()
+                except OSError:
+                    pass
+            overlay = write_overlay(overlay_path, route, self.role)
             try:
                 argv, _ = self._argv_for(overlay)
                 text = generate_headless(self._binary(), overlay, work_dir, self.cwd, prompt,
                                         stop, receipt, timeout=self.timeout,
                                         max_output_bytes=self.max_output_bytes, events=events,
                                         argv=argv, env_overrides=self._env_overrides(),
-                                        kill=self._kill_for())
+                                        kill=self._kill_for(), idle_timeout=self.idle_seconds)
             finally:
                 try:
                     os.unlink(overlay)
@@ -1218,7 +1358,7 @@ class Workbench:
         except Exception as error:  # noqa: BLE001 - 任何意外都必须变成"带交接包的失败"
             kind, failure = 'error', scrub('%s: %s' % (type(error).__name__, error))
         duration = time.monotonic() - started
-        artifacts, truncated = self._artifacts(self.cwd)
+        artifacts, truncated, symlinks = self._artifacts(self.cwd)
         handoff = None
         if kind != 'done':
             handoff = self._handoff(task_id, requirement, events, artifacts, None,
@@ -1228,6 +1368,7 @@ class Workbench:
                           session_id=events.session_id or '', duration_seconds=round(duration, 3),
                           output_bytes=int(receipt.get('output_bytes') or 0),
                           artifacts=artifacts, artifacts_truncated=truncated,
+                          artifacts_skipped=symlinks,
                           handoff=handoff, work_dir=str(work_dir))
 
     def _rotate(self, work_dir):
@@ -1237,7 +1378,10 @@ class Workbench:
         "重派"变成 FileExistsError；而直接删掉会把上一次的证据也一起扔掉——重派时
         最需要的恰恰是"上次是怎么死的"。
         """
-        names = ('stdout.ndjson', 'stderr.log', 'handoff.md', 'handoff.json', 'overlay.yml')
+        # `OVERLAY_NAME` 才是真文件名（之前写死 'overlay.yml'，谁都不匹配）：上一轮被
+        # SIGKILL 后残留的 overlay 会让**同一件活的重派**永久失败（write_overlay 用 O_EXCL）
+        # （2026-11-30 圆桌 P1-7）。
+        names = ('stdout.ndjson', 'stderr.log', 'handoff.md', 'handoff.json', OVERLAY_NAME)
         existing = [work_dir / name for name in names if (work_dir / name).exists()]
         if not existing:
             return
@@ -1266,6 +1410,9 @@ class Workbench:
             return 'policy_violation'
         if LOCK_CONFLICT_MARKER in tail or LOCK_CONFLICT_MARKER in message:
             return 'lock_conflict'
+        if 'stalled' in message:
+            # 静默卡死与"总时长超了"要分开：前者重试可能就好，后者是把活切小了再派。
+            return 'stalled'
         if 'timed out' in message or 'cancelled' in message:
             return 'timeout'
         if 'MISSING_CREDENTIAL' in evidence or 'no API key' in evidence:
@@ -1311,10 +1458,16 @@ class Workbench:
     def _failure_text(self, kind, events, work_dir, error):
         texts = {'lock_conflict': '这个会话你正开着，我不敢动；关掉我再来',
                  'timeout': '超时了，卡在%s' % (('「%s」' % events.last_step) if events.last_step else '中途'),
+                 'stalled': '卡住不动了：%s' % ('「%s」之后再没动静' % events.last_step
+                                              if events.last_step else '一直没进展'),
                  'no_final': '机器睡过去了，我没干完',
                  'credential_missing': '我这边的登录好像过期了',
                  'cli_unavailable': '我这边工具起不来，先别派活',
                  'policy_violation': '有个动作被沙箱规则拦了'}
+        if kind == 'stalled':
+            seconds = re.search(r'(\d+) s', str(error))
+            return (texts['stalled'] + ('（%s 秒没有任何进展；回我「重试」一次通常就好）'
+                                        % seconds.group(1)) if seconds else texts['stalled'])
         if kind == 'no_final':
             # 退出码是"机器睡过去"和"代码崩了"的唯一切口，有就带上。
             code = getattr(self, '_last_exit_code', None)
@@ -1332,12 +1485,20 @@ class Workbench:
         return '干到一半出错了：%s' % (scrub(detail) or '（没有更多信息）')
 
     def _artifacts(self, space, limit=ARTIFACT_LIMIT):
-        """产物清单：扫**工作目录本身**，跳过隐藏文件/目录，只报相对路径与字节数。
+        """产物清单：扫**工作目录本身**，跳过隐藏文件/目录与符号链接，报相对路径、字节数与摘要。
 
         上限两条（``ARTIFACT_LIMIT``）：最多列这么多个文件；超过就截断清单——
         清单是给人看的，不是把整个目录倒进群消息。**不因为超限就判失败**。
+
+        两条硬边界（2026-11-30 补，借 dsh-im 的产物 provenance）：
+
+        * **不跟符号链接**：清单要回答"这次真的产出了什么"。链接可以被指到 ``space`` 外面，
+          把它当产物报出去，等于让一句"产出：x"去描述一个 agent 没写过的文件；
+        * **带内容摘要**：``sha256`` 让事后能核对"账本里这个文件还是不是当时那个"。
+          超过 ``ARTIFACT_DIGEST_LIMIT_BYTES`` 不算摘要（``sha256`` 缺失即"未计算"，
+          不是"为空文件"），大文件不值得为了一个摘要把回话拖慢。
         """
-        found, truncated = [], False
+        found, truncated, skipped = [], False, 0
         try:
             for path in sorted(Path(space).rglob('*')):
                 if len(found) >= limit:
@@ -1346,16 +1507,23 @@ class Workbench:
                 relative = path.relative_to(space)
                 if any(part.startswith('.') for part in relative.parts):
                     continue
+                if path.is_symlink():
+                    skipped += 1
+                    continue
                 if not path.is_file():
                     continue
                 try:
                     size = path.stat().st_size
                 except OSError:
                     continue
-                found.append({'path': str(relative), 'bytes': int(size)})
+                item = {'path': str(relative), 'bytes': int(size)}
+                digest = _file_digest(path, size)
+                if digest:
+                    item['sha256'] = digest
+                found.append(item)
         except OSError:
             pass
-        return found, truncated
+        return found, truncated, skipped
 
     def _handoff(self, task_id, requirement, events, artifacts, space, cwd, failure):
         session_id = events.session_id or ''

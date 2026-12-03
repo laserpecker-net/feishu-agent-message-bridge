@@ -1,0 +1,35 @@
+[Unit]
+Description=feishu-bridge HTTP event gateway for Windows consumers
+After=feishu-bridge.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=pc
+Group=pc
+# 只绑回环：Windows 侧通过 WSL2 的 localhost 转发访问，无需对外暴露。
+# 实测（2026-10-29）：WSL 内绑 127.0.0.1 的端口，Windows 的 http://127.0.0.1:<port>
+# 仍可访问（HTTP 200），所以 0.0.0.0 + --allow-remote 没有必要。
+ExecStart=~/.feishu-personal-agent/bin/feishu-bridge events serve --host 127.0.0.1 --port 8766
+Restart=always
+RestartSec=5
+WorkingDirectory=~
+Environment=HOME=~
+Environment=LANG=en_US.UTF-8
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# --- 加固（2026-10-29 审计）：不新增特权 / 私有 tmp / 系统目录只读 / 限制内核面 ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

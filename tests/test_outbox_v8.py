@@ -37,6 +37,14 @@ def load_tasks_v11_tool():
     return module
 
 
+def load_outbox_v12_tool():
+    spec = importlib.util.spec_from_file_location(
+        'migrate_outbox_v12', ROOT / 'tools' / 'migrate-outbox-v12.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def load_work_tool():
     spec = importlib.util.spec_from_file_location(
         'migrate_work_v10', ROOT / 'tools' / 'migrate-work-v10.py')
@@ -549,9 +557,10 @@ class MigrationCases(unittest.TestCase):
         self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
 
     def test_migrated_database_opens_in_the_new_code(self):
-        # 升级是**三步链条**：v7 --outbox--> v8 --tasks--> v9 --work--> v10。
-        # 只跑第一步的库，新代码会拒（v8 没有 tasks 的 hints 等列）；跑完前两步也仍会拒
-        # （v9 没有 consumers.role）。这里把三步连起来证明"迁完就能开"。
+        # 升级是**五步链条**：v7 --outbox--> v8 --tasks--> v9 --work--> v10 --tasks--> v11
+        # --outbox--> v12（2026-11-30 加最后一步：产物回传要 kind='file' + attach 列）。
+        # 每一步的库都会被下一步的下界门禁挡住并**指名该跑哪个工具**——这里逐段断言再依次跑完，
+        # 证明"迁完就能开"（而不是"最后一个刚好能开"）。
         self.assertEqual(self.tool.main(['--db', str(self.path)]), 0)
         with self.assertRaises(RuntimeError) as caught:
             Store(self.path)
@@ -565,6 +574,10 @@ class MigrationCases(unittest.TestCase):
             Store(self.path)
         self.assertIn('migrate-tasks-v11', str(caught.exception))
         self.assertEqual(load_tasks_v11_tool().main(['--db', str(self.path)]), 0)
+        with self.assertRaises(RuntimeError) as caught:
+            Store(self.path)
+        self.assertIn('migrate-outbox-v12', str(caught.exception))
+        self.assertEqual(load_outbox_v12_tool().main(['--db', str(self.path)]), 0)
         store = Store(self.path)
         try:
             self.assertEqual(store.get_outbox_by_inbox('m1')['state'], 'reply_verified')

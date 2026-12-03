@@ -10,7 +10,9 @@
 * **"活有结论"与"事件没人处理"是两件事**：活的结论（超时/锁/凭证/工作目录）要 ack 掉事件
   并给任务落状态 + 交接包；只有账本本身写不进去（干线坏了）才走 ``fail_event`` 的重试语义。
 """
+import hashlib
 import json
+import logging
 import os
 import socket
 import sqlite3
@@ -18,24 +20,158 @@ import threading
 import time
 from pathlib import Path
 
-from . import hold, report, workbench as workbench_module
+from . import capabilities, hold, report, workbench as workbench_module
 
 
 #: 干活端消费者名（与 launchd 单元同源，见 ``install.py:DSH_WORKER_LABEL``）。
 DEFAULT_CONSUMER = 'dsh-worker'
 #: 一件活的租约：任务级超时 1800 秒，租约要覆盖"跑完 + 落账"这段，否则会被别人当成过期领走。
+#: 一次领活的租约（秒）。必须 > 任务上限，否则正常长活也会在跑的时候被回收再领。
 DEFAULT_LEASE_SECONDS = 2100
+#: 跑活期间续租的间隔（秒）；理由同 ``DEFAULT_LEASE_SECONDS`` 的注释。
+LEASE_RENEW_SECONDS = 300.0
 #: 没有活时的轮询间隔。
 POLL_SECONDS = 5.0
 #: 同时只跑一件活：一台机器一个人，回到常识。
 DEFAULT_MAX_CONCURRENCY = 1
+#: 一次结论最多回传几个文件（再多就变成"往群里灌文件"；群里那句已经列了路径）。
+UPLOAD_LIMIT = 3
+#: 跑活期间刷新任务 ``updated_at`` 的间隔（秒）。服务的心跳会按"多久没更新"判任务是否停滞，
+#: 而一条编码活动辄十几分钟——不刷就会被判死、翻回 open，跑完的结论再也没地方落（圆桌 P0）。
+TASK_HEARTBEAT_SECONDS = 60.0
+#: 长活的**进度回执**：每这么久在提出这条活的那个会话里说一句"还在干"。
+#: 为什么需要（2026-12-01 从 dsh-im 的"进度可见"榨出来的一条）：一条编码活可能跑 20–30 分钟，
+#: 期间账本在动、心跳在刷，但**人那边一个字都收不到**——和过去的"静默心跳"是同一类问题。
+PROGRESS_SECONDS = 240.0
+#: 进度节奏：第 1 条 4 分钟，之后逐步拉长（4/12/24/39 分钟），覆盖 30 分钟的活；
+#: 固定 240s×3 只能盖住前 12 分钟（2026-12-01 圆桌 P2）。
+PROGRESS_SCHEDULE = (240.0, 480.0, 720.0, 900.0)
+#: 最多几条：再多就是刷屏，而且结论里本来就会说干了多久。
+PROGRESS_LIMIT = len(PROGRESS_SCHEDULE)
+
+
+class _LeaseHeartbeat:
+    """跑活期间续租：租约到期被回收再领 = 同一件活两个进程同时写同一个 space。"""
+
+    def __init__(self, store, consumer, event, now=time.time,
+                 interval=LEASE_RENEW_SECONDS, lease=DEFAULT_LEASE_SECONDS):
+        self.store, self.consumer, self.event = store, consumer, event
+        self.now, self.interval, self.lease = now, interval, lease
+        self._stop = threading.Event()
+        self._thread = None
+        self.lost = False
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name='work-lease', daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            try:
+                ok = self.store.renew_event(
+                    self.consumer, self.event['id'], self.now(), self.lease,
+                    claim_token=self.event.get('claim_token'))
+            except Exception:  # noqa: BLE001 - 续租失败不能连累正在跑的活
+                logging.warning('lease renew failed event=%s', self.event.get('id'))
+                return
+            if not ok:
+                # 已经不再持有：别人接管了。记下来，交给收尾阶段按既有 CAS 语义处理。
+                self.lost = True
+                logging.warning('lease lost event=%s consumer=%s',
+                                self.event.get('id'), self.consumer)
+                return
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+class _ProgressNotice:
+    """跑活期间定期往原会话发一条进度（``say``，不是回复）。
+
+    用 ``say`` 而不是 ``reply``：这不是对那条消息的答复，结论另有一条；``say`` 也不会碰
+    inbox 状态（``publish_say`` 的既有语义）。uuid 里带 attempt + 序号，重派/重放都幂等。
+    """
+
+    def __init__(self, store, consumer, task, now=time.time,
+                 interval=PROGRESS_SECONDS, limit=PROGRESS_LIMIT):
+        self.store, self.consumer, self.task = store, consumer, task
+        self.now, self.interval, self.limit = now, interval, limit
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name='work-progress', daemon=True)
+        self._thread.start()
+        return self
+
+    def _body(self, minutes):
+        title = (self.task.get('title') or '').strip()
+        if len(title) > 40:
+            title = title[:40] + '…'
+        return '还在干（已经 %d 分钟）：%s' % (minutes, title or '这件事')
+
+    def _run(self):
+        started = self.now()
+        for index in range(1, self.limit + 1):
+            wait = PROGRESS_SCHEDULE[min(index - 1, len(PROGRESS_SCHEDULE) - 1)] \
+                if self.interval == PROGRESS_SECONDS else self.interval
+            if self._stop.wait(wait):
+                return
+            try:
+                body = self._body(max(1, int((self.now() - started) / 60)))
+                self.store.publish_say(
+                    self.consumer, self.now(), body,
+                    'work-progress:%s:%s:%d' % (self.task['id'],
+                                                int(self.task.get('attempts') or 1), index),
+                    chat_id=self.task.get('chat_id'))
+            except Exception:  # noqa: BLE001 - 进度是旁路，失败不能连累正在跑的活
+                logging.warning('work progress notice failed task=%s', self.task.get('id'))
+                return
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+class _TaskHeartbeat:
+    """跑活时的保活线程：只刷 ``updated_at``，不动状态、不写 step。"""
+
+    def __init__(self, store, task_id, executor, now=time.time, interval=TASK_HEARTBEAT_SECONDS):
+        self.store, self.task_id, self.executor = store, task_id, executor
+        self.now, self.interval = now, interval
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name='task-heartbeat', daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            try:
+                # 状态已经被改成别的（作废/完成）时 set_task_executor 的 CAS 会返回 False，
+                # 这时就停下：活已经不归这次结论管了。
+                if not self.store.set_task_executor(self.task_id, self.executor, self.now()):
+                    return
+            except Exception:  # noqa: BLE001 - 保活失败不能连累正在跑的活
+                logging.warning('task heartbeat failed task=%s', self.task_id)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 #: 认得出"会话被占用"的那句话（真机实测文案，见设计稿 §6.1）。
 LOCK_MARKER = 'already owned by an active write handle'
 
 #: 哪些失败算"卡住了、等人处理"（blocked），哪些算"干不成"（failed）。
 BLOCKED_KINDS = frozenset(('lock_conflict', 'credential_missing', 'cli_unavailable',
-                          'workdir', 'policy_violation'))
+                          'workdir', 'policy_violation', 'stalled'))
 
 
 class WorkdirError(RuntimeError):
@@ -122,6 +258,14 @@ def worker_config(config=None, *, home=None, consumer=None, max_concurrency=None
     #: 每个活的目录根。默认 ``<bridge home>/work``；Windows（cmd-interop）上**必须**配成
     #: ``/mnt/c/Users/<用户>/…``，否则 cmd.exe 会把 cwd 翻成 UNC 并拒绝启动。
     work_root = Path(block.get('work_root') or (home / 'work')).expanduser()
+    # cmd-interop（WSL 里经 cmd.exe 跑 Windows 桌面版）要求 work_root 是 WSL 可见形态
+    # （`/mnt/c/…`），而配置里可能写成 Windows 形态（`C:\…`）。**解析只做一处**：
+    # 用 workbench 的同一个换算函数，避免工作台在 `/mnt/c/…` 干活、账本/回传却在按字面建的
+    # `C:\…` 目录里找文件（2026-11-30 review：那时产物回传会静默消失）。
+    launch = str((block.get('launch') or ((config or {}).get('workbench') or {}).get('launch')
+                  or 'direct')).strip().lower()
+    if launch == 'cmd-interop':
+        work_root = Path(workbench_module._interop_posix_path(str(work_root)))
     return {'home': home, 'work_root': work_root,
             'consumer': consumer or block.get('consumer_name') or DEFAULT_CONSUMER,
             'max_concurrency': int(max_concurrency if max_concurrency is not None
@@ -264,8 +408,18 @@ class Worker:
 
         workbench = self.workbench_factory(space)
         prompt = self.prompt_builder(requirement, hints, space=space)
-        result = workbench.run(prompt, task_id=task_id, requirement=requirement,
-                               session_id=task_id, stop=stop)
+        heartbeat = _TaskHeartbeat(self.store, task_id,
+                                   'dsh-web@' + machine_name(), now=self.now).start()
+        progress = _ProgressNotice(self.store, self.consumer, task, now=self.now).start()
+        lease = _LeaseHeartbeat(self.store, self.consumer, event, now=self.now).start()
+        self._lease = lease
+        try:
+            result = workbench.run(prompt, task_id=task_id, requirement=requirement,
+                                   stop=stop)
+        finally:
+            heartbeat.stop()
+            progress.stop()
+            lease.stop()
         state = 'done' if result.ok else ('blocked' if result.kind in BLOCKED_KINDS else 'failed')
         kind = result.kind
         handoff, message = result.handoff, (result.text or result.kind)
@@ -278,24 +432,26 @@ class Worker:
                 '（产出 %d 个文件）' % count if count else '（跑完了，但没有产出文件）')
             if getattr(result, 'artifacts_truncated', False):
                 message += '（产物很多，清单只列前 %d 个）' % count
+            if getattr(result, 'artifacts_skipped', 0):
+                message += '（另有 %d 个符号链接没算产物）' % result.artifacts_skipped
         record = self._record(task, attempt, state=state, kind=kind,
                               message=message, handoff=handoff,
                               space=str(space),
                               answer=result.text if result.ok else '',
-                              artifacts=artifacts,
-                              duration=result.duration_seconds)
+                              artifacts=artifacts, duration=result.duration_seconds,
+                              skipped_links=getattr(result, 'artifacts_skipped', 0))
         self._persist(task_id, attempt, record)
         return self._conclude(event, claim_token, task, record)
 
     # -- 结论的落地与投递 ------------------------------------------------
     def _record(self, task, attempt, *, state, kind, message, handoff,
-                space=None, answer='', artifacts=(), duration=0.0):
+                space=None, answer='', artifacts=(), duration=0.0, skipped_links=0):
         """把一次结局整理成一份可落盘、可重发的记录（``result-a<n>.json`` 的形状）。"""
         question = report.question_for(kind) if state == 'blocked' else None
         return {'task_id': task['id'], 'attempt': int(attempt or 1), 'state': state,
                 'kind': kind, 'message': (message or '')[:400], 'answer': (answer or '')[:4000],
                 'artifacts': list(artifacts or []), 'duration_seconds': float(duration or 0.0),
-                'space': space, 'question': question,
+                'space': space, 'question': question, 'skipped_links': int(skipped_links or 0),
                 'requirement': (task.get('title') or '')[:200],
                 'handoff': None if handoff is None else {
                     'task_id': handoff.task_id, 'requirement': handoff.requirement,
@@ -353,17 +509,113 @@ class Worker:
             space=raw.get('space'), session_id=raw.get('session_id') or '',
             resume_command=raw.get('resume_command') or '', failure=raw.get('failure') or '')
 
+    def _binding_gap(self, task_id):
+        """绑定闸门：这件活的结论**现在**还有收件人吗？空串表示还等着，否则返回原因。
+
+        为什么不能只在领活时判断（那时已经判断过一次，见 ``handle``）：主人在活跑着的时候
+        可以 ``feishu-bridge task state <id> cancelled``，而干活端是跑完之后才投递的。中间
+        这段窗口里收件人已经没了——照发会让群里出现一句属于已作废活的"跑完了"，而紧接着的
+        ``record_work_result`` 因为 CAS 只认 ``running`` 会静默返回 None：两边账都对不上，
+        却没有一处报错（dsh-im 把这条叫 Binding Gate，投递那一刻才判）。
+        """
+        task = self.store.get_task(task_id)
+        if task is None:
+            return 'task-missing'
+        state = task.get('state')
+        if state != 'running':
+            return 'task-%s' % (state or 'unknown')
+        return ''
+
+    def _upload_plan(self, record):
+        """这次结论能不能回传文件：能就返回 ``[attach]``，不能就返回空表。
+
+        门禁只有一条：**能力快照说 ``upload_file`` 是 verified**（服务进程探测出来的那份，
+        写在 ``status.json`` 里）。不自己去探测，也不"先试一次看看"——每件活都先撞一次权限墙，
+        既慢又吵。做不到时的替代方案是现成的：群里那句已经列了路径与大小（`report.group_done`）。
+        """
+        items = [item for item in (record.get('artifacts') or []) if isinstance(item, dict)]
+        space = record.get('space')
+        if not items or not space:
+            return [], 0
+        try:
+            if not capabilities.can(self.home, 'upload_file'):
+                return [], 0
+        except Exception:  # noqa: BLE001 - 读不到快照就按"不能"处理（保守）
+            return [], 0
+        plan, skipped = [], 0
+        for item in items:
+            if len(plan) >= UPLOAD_LIMIT:
+                break
+            relative = item.get('path')
+            if not isinstance(relative, str) or not relative:
+                skipped += 1
+                continue
+            candidate = Path(space) / relative
+            try:
+                if candidate.is_symlink():
+                    skipped += 1
+                    continue
+                resolved = candidate.resolve()
+                info = resolved.stat()
+            except OSError:
+                skipped += 1
+                continue
+            if not resolved.is_file():
+                skipped += 1
+                continue
+            plan.append({'path': str(resolved), 'name': resolved.name,
+                         'bytes': int(info.st_size), 'sha256': item.get('sha256') or ''})
+        if skipped:
+            logging.info('artifact upload skipped %d of %d for task space=%s',
+                         skipped, len(items), space)
+        return plan, skipped
+
+    def _queue_files(self, task_id, record, plan, origin_mid):
+        """把回传计划排进 outbox（``kind='file'``，幂等键带 attempt）。返回排了几个。"""
+        if not plan:
+            return 0
+        attempt = int(record.get('attempt') or 1)
+        chat_id = (self.store.get_task(task_id) or {}).get('chat_id') or ''
+        queued = 0
+        for index, attach in enumerate(plan, 1):
+            key = '%s:%s:%s:%d' % ('file', task_id, attempt, index)
+            external_uuid = hashlib.sha256(key.encode('utf-8')).hexdigest()[:40]
+            try:
+                if origin_mid:
+                    result = self.store.publish_file(self.consumer, self.now(), attach,
+                                                    external_uuid, inbox_id=origin_mid)
+                elif chat_id:
+                    result = self.store.publish_file(self.consumer, self.now(), attach,
+                                                    external_uuid, chat_id=chat_id)
+                else:
+                    continue
+            except (LookupError, ValueError, sqlite3.Error) as error:
+                # 排不进队列不算"活失败"：摘要已经发出、路径也在里面，人照样能自己取文件。
+                logging.warning('file queue failed task=%s name=%s %s',
+                                task_id, attach.get('name'), error)
+                continue
+            if isinstance(result, dict) and result.get('ok'):
+                queued += 1
+        return queued
+
     def _report(self, task_id, record, *, group_uuid, dm_uuid, dm_chat):
         """把群里那句（必要时还有私聊交接单）排进 outbox。幂等由 uuid 保证，重发不刷屏。"""
+        gap = self._binding_gap(task_id)
+        if gap:
+            # 闸门关：不排队、不私聊、不改账本状态（那已经不归这次结论管了），只把原因交回去。
+            return {'dm_sent': False, 'dm_chat': None, 'gated': gap}
         state, kind = record.get('state'), record.get('kind')
         handoff = self._handoff(record)
         handoff_path = 'work/%s/handoff.md' % task_id
         origin_mid = (self.store.get_task(task_id) or {}).get('origin_mid')
         if state == 'done':
+            plan, skipped = self._upload_plan(record)
             body = report.group_done(answer=record.get('answer'),
                                      artifacts=record.get('artifacts'),
                                      duration_seconds=record.get('duration_seconds'),
-                                     space=record.get('space'))
+                                     space=record.get('space'),
+                                     skipped_links=record.get('skipped_links') or 0,
+                                     files_out=len(plan), files_skipped=skipped)
             if origin_mid:
                 self.store.publish_say(self.consumer, self.now(), body, group_uuid,
                                        inbox_id=origin_mid)
@@ -372,7 +624,9 @@ class Worker:
                 if chat_id:
                     self.store.publish_say(self.consumer, self.now(), body, group_uuid,
                                            chat_id=chat_id)
-            return {'dm_sent': False, 'dm_chat': None}
+            # 摘要先进队列（seq 先），文件跟着排在后面——outbox 保证同一条消息按 seq 发。
+            self._queue_files(task_id, record, plan, origin_mid)
+            return {'dm_sent': False, 'dm_chat': None, 'files': len(plan)}
         dm_sent = bool(dm_chat)
         if state == 'blocked':
             body = report.group_blocked(kind=kind, dm_sent=dm_sent, handoff_path=handoff_path)
@@ -404,6 +658,11 @@ class Worker:
         attempt = int(record.get('attempt') or 1)
         uuids = report.result_uuids(task_id, attempt)
         dm_chat = report.dm_chat_for(self.store, task)
+        if getattr(getattr(self, '_lease', None), 'lost', False):
+            # 租约已被别人接管：再投递/落账就是两个进程写同一件活。结论留在 result.json，
+            # 让接管方按既有"补发"路径处理（2026-12-01 圆桌 P1）。
+            logging.warning('task %s 的租约已丢失：不再投递/落账，交给接管方补发', task_id)
+            return {'task_id': task_id, 'result': 'lease_lost', 'kind': 'lease_lost'}
         try:
             delivery = self._report(task_id, record, group_uuid=uuids['group'],
                                     dm_uuid=uuids['dm'], dm_chat=dm_chat)
@@ -418,6 +677,18 @@ class Worker:
                                   'report enqueue failed', retry_delay=30, claim_token=claim_token)
             return {'task_id': task_id, 'result': 'failed', 'kind': 'report_failed'}
         state = record.get('state')
+        if delivery.get('gated'):
+            # 绑定闸门关上：群里那句和私聊交接单都不发（收件人已经不是这件活了），但**必须留痕**，
+            # 否则这就是一次"悄悄什么都没做"。事件照 ack（结论已经在 result.json 里，重领也没意义）。
+            self.store.note_task(task_id,
+                                 '结论没有投递：这件活已经不在跑了（%s），结论保留在 work/%s/result-a%s.json'
+                                 % (delivery['gated'], task_id, attempt),
+                                 self.now())
+            self.store.ack_event(self.consumer, event['id'], self.now(), claim_token=claim_token)
+            logging.info('work result gated: task=%s gap=%s attempt=%s', task_id, delivery['gated'], attempt)
+            return {'task_id': task_id, 'result': state, 'kind': record.get('kind'),
+                    'attempt': attempt, 'recovered': recovered, 'gated': delivery['gated'],
+                    'dm_sent': False}
         note = '结论：%s。%s' % (state, (record.get('message') or '').strip()[:300])
         handoff = self._handoff(record)
         if handoff is not None:

@@ -64,17 +64,62 @@ _credential_route = workbench.credential_route
 _dsh_home = workbench.dsh_home
 
 
+#: 运行目录保留多少个（每个里面是这一轮的事件流与 stderr；长期不清会一直长）。
+RUNS_KEEP = 200
+#: 超过这个天数的运行目录一律删（诊断只看最近几次）。
+RUNS_KEEP_DAYS = 14
+
+
+def _prune_runs(root, keep=RUNS_KEEP, days=RUNS_KEEP_DAYS):
+    """清掉旧的运行目录：留最近 ``keep`` 个、且不满 ``days`` 天的。
+
+    为什么要有（2026-11-30 圆桌 P2）：每轮最多写 2 MiB，但 ``run-*`` 目录**从来不删**；
+    跑久了会攒出几千个目录，`ls`/备份/排查都变慢。删的是运行证据，不是账本。
+    """
+    import shutil
+    import time as _time
+    try:
+        entries = [path for path in root.iterdir()
+                   if path.is_dir() and path.name.startswith('run-')]
+    except OSError:
+        return 0
+    entries.sort(key=lambda path: path.stat().st_mtime if path.exists() else 0, reverse=True)
+    cutoff = _time.time() - days * 86400
+    removed = 0
+    for index, path in enumerate(entries):
+        try:
+            too_many = index >= keep
+            too_old = path.stat().st_mtime < cutoff
+        except OSError:
+            continue
+        if not (too_many or too_old):
+            continue
+        try:
+            shutil.rmtree(path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _kill_group(process):
     """收尸进程组。保留本模块的名字：既有测试直接调用替换它。"""
     return workbench.kill_group(process)
 
 
-def _generate(binary, overlay, run_dir, workdir, prompt, stop_event, receipt, events):
-    """跑一次 headless，返回 final 原文。参数显式传入，避免本模块再定义一套默认值。"""
+def _generate(binary, overlay, run_dir, workdir, prompt, stop_event, receipt, events,
+              timeout=None, idle_timeout=None):
+    """跑一次 headless，返回 final 原文。
+
+    ``timeout`` / ``idle_timeout`` 由运行时按"事件剩余窗口"算好传进来（见
+    `consumer_runtime.answer_budget`）；不给就用本模块的基线，保持旧调用面可用。
+    """
     return workbench.generate_headless(binary, overlay, run_dir, workdir, prompt, stop_event,
-                                       receipt, timeout=AGENT_TIMEOUT_SECONDS,
+                                       receipt,
+                                       timeout=AGENT_TIMEOUT_SECONDS if timeout is None else timeout,
                                        max_output_bytes=MAX_OUTPUT_BYTES,
-                                       kill=_kill_group, events=events)
+                                       kill=_kill_group, events=events,
+                                       idle_timeout=idle_timeout)
 
 
 def build_agent(home: Path):
@@ -92,15 +137,20 @@ def build_agent(home: Path):
             'DEEPSEEK_API_KEY to the .env in $DSH_HOME or the workspace '
             '(headless ignores the GUI sign-in); no bridge event was claimed')
 
-    def generate(payload: dict, event: dict, stop_event: threading.Event) -> str:
+    def generate(payload: dict, event: dict, stop_event: threading.Event, *,
+                 timeout=None, idle_timeout=None) -> str:
         if stop_event.is_set():
             raise RuntimeError('DSH generation cancelled')
-        prompt = build_prompt(payload, workspace, timeout_seconds=AGENT_TIMEOUT_SECONDS,
+        # 预算跟着真实窗口走（`consumer_runtime.answer_budget`）；提示词里的"你有多少秒"
+        # 必须与真正会执行的超时是同一个数，否则模型按 240 秒规划、实际只给 120 秒。
+        budget = AGENT_TIMEOUT_SECONDS if timeout is None else float(timeout)
+        prompt = build_prompt(payload, workspace, timeout_seconds=budget,
                               owner_name=owner_name_at(home),
                               teachings=payload.get('teachings'), role=CONSUMER_ROLE)
         root = Path(home) / 'consumer-agent-runs' / 'dsh'
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         root.chmod(0o700)
+        _prune_runs(root)
         run_dir = Path(tempfile.mkdtemp(prefix='run-', dir=str(root))).resolve()
         receipt = {'event_id': event.get('id'), 'status': 'failed',
                    'profile': 'headless', 'model': 'inherited',
@@ -118,7 +168,8 @@ def build_agent(home: Path):
             overlay = write_overlay(run_dir / OVERLAY_NAME, credential, CONSUMER_ROLE)
             receipt['overlay'] = overlay
             answer = _generate(binary, overlay, run_dir, workspace or run_dir,
-                               prompt, stop_event, receipt, events)
+                               prompt, stop_event, receipt, events,
+                               timeout=budget, idle_timeout=idle_timeout)
             receipt['status'] = 'completed'
             return answer
         finally:

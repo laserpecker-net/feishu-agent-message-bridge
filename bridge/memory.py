@@ -15,16 +15,19 @@
 "本月收入合计" 和查询 "收入" 匹配不上；装 trigram 分词器又依赖 SQLite 版本（Windows 侧
 未验证，见设计稿 §8.3）。所以这里自己切：汉字按二元组、英文数字按词，存进 ``tokens`` 列。
 没有 FTS5 模块的 SQLite 会退化成普通表 + Python 扫描（``mode`` 字段会如实报出来）。
+
+分词算法**不在这里**：唯一实现在根级 ``teach_tokens.py``（共享教材客户端与一致性语料
+生成器用的是同一份），这里只 import。两份实现会让同一条教材算出两个 text_hash。
 """
 
 import hashlib
 import math
-import re
 import sqlite3
 import time
 from pathlib import Path
 
 from agent_prompt import TEACHING_MAX_CHARS
+from teach_tokens import tokens
 
 from . import teach as teach_log
 
@@ -40,30 +43,11 @@ RECENCY_HALF_LIFE_DAYS = 180.0
 #: FTS 先粗筛多少个候选，再在 Python 里精排。200 条教材时等于"全进"，不影响结果。
 CANDIDATE_LIMIT = 80
 
-_CJK_RUN = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff]+')
-_ASCII_WORD = re.compile(r'[a-z0-9_]+')
 _INDEX_SCHEMA = 1
 
 
 def cache_path(home):
     return Path(home) / INDEX_NAME
-
-
-def tokens(text):
-    """把一段任意文本切成"可被 LIKE/MATCH 命中的词"：汉字二元组 + 英文数字词。
-
-    单字成词（"钱"）保留，因为中文里单字查询确实存在；二元组让"收入"能命中"本月收入合计"。
-    """
-    if not isinstance(text, str) or not text:
-        return []
-    lowered = text.lower()
-    words = _ASCII_WORD.findall(lowered)
-    for run in _CJK_RUN.findall(lowered):
-        if len(run) == 1:
-            words.append(run)
-        else:
-            words.extend(run[index:index + 2] for index in range(len(run) - 1))
-    return words
 
 
 def _token_text(text):

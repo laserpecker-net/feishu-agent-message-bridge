@@ -53,7 +53,7 @@ EXPECTED_OVERLAY = """- id: sandbox-policy
   disabled: true
 - id: tool-subagent-control
   disabled: true
-- id: tool-subagent-list-agents
+- id: tool-agent-team
   disabled: true
 - id: tool-workflow
   disabled: true
@@ -150,7 +150,6 @@ class DshConsumerTests(unittest.TestCase):
                 'assert argv[3:]==["--json","-"], argv\n'
                 'assert os.stat(argv[2]).st_mode & 0o777 == 0o600\n'
                 'assert open(argv[2]).read()==' + repr(EXPECTED_OVERLAY) + '\n'
-                'assert os.environ["DSH_PERMISSION_MODE"]=="read-only"\n'
                 'assert os.stat(os.getcwd()).st_mode & 0o777 == 0o700\n'
                 'open("seen-prompt","w").write(prompt)\n') + self.success()
         with self.fake_cli(code):
@@ -219,10 +218,15 @@ class DshConsumerTests(unittest.TestCase):
         self.assertEqual(text, raw)
         self.assertEqual(safety.finalize_reply(text)['ask_owner']['needs'], 'decision')
 
-    def test_final_answer_without_json_still_fails(self):
+    def test_plain_text_final_is_passed_through_to_the_runtime(self):
+        """纯文本 final 不再在适配器层被判死（2026-11-30 圆桌 P1-4）。
+
+        适配器只校验"有没有答案"，JSON 的结构校验与容错都在 `consumer_safety.finalize_reply`
+        那一处；否则它里面的 prose 兜底对 DSH 入口永远不可达，模型回一段人话就 AgentFailed。
+        """
         with self.fake_cli(self.success('只有文字，没有 JSON')):
-            with self.assertRaises((RuntimeError, ValueError)):
-                self.run_agent()
+            text = self.run_agent()
+        self.assertEqual(text, '只有文字，没有 JSON')
 
     def test_ordinary_tool_calls_are_allowed_and_counted(self):
         workspace = Path(self.temp.name) / 'workspace'
@@ -345,13 +349,18 @@ class DshConsumerTests(unittest.TestCase):
         overlay = (run / 'consumer-overlay.yml').resolve()
         self.assertEqual(overlay.read_text(), EXPECTED_OVERLAY + CREDENTIAL_ROWS)
 
-    def test_user_patch_is_a_second_patch_layer_and_is_recorded(self):
-        """机器级 provider 补丁：用户 DSH home 里的文件作为第二层 `--patch` 原样叠加。"""
+    def test_user_patch_is_a_layer_before_the_frozen_overlay(self):
+        """机器级补丁层**排在冻结层之前**：后叠加者优先，冻结行必须最后才真的冻结。
+
+        2026-12-01 修正：以前机器层在后，它任何一行都能把沙箱/审批/禁用工具重新打开。
+        """
         extra = self.dsh_home / 'feishu-consumer.patch.yml'
         extra.write_text('- id: agent-default-model\n  config:\n    model: m\n')
         code = ('argv = sys.argv[1:]\n'
                 'assert argv.count("--patch") == 2, argv\n'
-                'assert argv[3:5] == ["--patch", %r], argv\n'
+                'assert argv[1:3] == ["--patch", %r], argv\n'
+                'assert argv[3] == "--patch", argv\n'
+                'assert os.path.basename(argv[4]) == "consumer-overlay.yml", argv\n'
                 'assert argv[5:] == ["--json", "-"], argv\n'
                 % str(extra)) + self.success()
         with self.fake_cli(code):
@@ -375,8 +384,10 @@ class DshConsumerTests(unittest.TestCase):
                             'NODE_EXTRA_CA_CERTS=/tmp/example-root-ca.crt\n'
                             'export DSH_PERMISSION_MODE=workspace-write\n'
                             'DSH_HOME=/tmp/not-allowed\n')
+        # 内部 CA 必须进子进程；DSH_HOME 由消费者强制覆盖（机器配置改不掉私有 home 这条不变量）。
+        # 沙箱不再由环境变量决定（角色分离只靠 overlay 静态行），所以这里不检查 DSH_PERMISSION_MODE。
         code = ('assert os.environ["NODE_EXTRA_CA_CERTS"] == "/tmp/example-root-ca.crt"\n'
-                'assert os.environ["DSH_PERMISSION_MODE"] == "read-only"\n') + self.success()
+                'assert os.environ["DSH_HOME"] != "/tmp/not-allowed"\n') + self.success()
         with self.fake_cli(code):
             self.assertEqual(self.run_agent(), '989')
         receipt, _run = self.receipt()
@@ -440,7 +451,8 @@ class DshConsumerTests(unittest.TestCase):
             self.success('{"answer":""}'),
             self.success('{"other":"wrong schema"}'),
             self.success('{broken json'),
-            self.success('plain text violates JSON contract'),
+            # 注意：纯文本（不带 "answer" 字段）**不再**是适配器层的失败——那是
+            # `finalize_reply` 的 prose 容错路径，2026-11-30 圆桌 P1-4 修的就是它。
             'print(json.dumps({"type":"final","text":"premature"}))\n',
             self.success().replace('"kind":"completed"', '"kind":"cancelled"'),
         ]
@@ -489,7 +501,10 @@ class DshConsumerTests(unittest.TestCase):
                 self.assertTrue(pid_file.exists())
                 pid = int(pid_file.read_text())
                 # A reparented zombie is dead even if the OS has not yet reaped it.
-                deadline = time.monotonic() + 1
+                # 3s（不是 1s）：全量套件并行跑时 fork/ps 会排队，1s 的回收窗口偶发假红
+                # （2026-12-01 全量跑出现过一次；单跑与连跑两次全绿）。
+                # 产品判据仍是上面的 `< 3s`（取消/超时必须在 3 秒内返回），这里只是回收轮询。
+                deadline = time.monotonic() + 3
                 while True:
                     result = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)],
                                             capture_output=True, text=True)

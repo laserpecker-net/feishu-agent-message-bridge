@@ -655,21 +655,24 @@ class SelfScanTests(unittest.TestCase):
 
 class DispatchGuardTests(unittest.TestCase):
     def test_undispatched_attempts_never_become_outcome_unknown(self):
-        # P1-01: 60 failed pre-dispatch attempts (nothing ever left the process) must stay
-        # retryable, even across a crash-recovery pass 27 hours later.
+        # P1-01：没派发过的失败（请求没离开本进程）**永远**不能变成"结果未知"。
+        # 2026-11-30 圆桌补的上限：重试次数有顶（Store.MAX_SEND_ATTEMPTS），到顶交给人工，
+        # 但仍然是 needs_attention —— 不是 outcome_unknown（那意味着"可能已发出"）。
         service = build_service(self, config={'sending_enabled': True})
         now = queue_reply(service)
-        for _ in range(60):
+        cap = service.store.MAX_SEND_ATTEMPTS
+        for _ in range(cap):
             outgoing = service.store.claim_outbox(now, 120)
             self.assertIsNotNone(outgoing)
             self.assertEqual(outgoing['mode'], 'send')
             self.assertIsNone(service.store.get_outbox_by_inbox('om_input')['first_send_at'])
             self.assertTrue(service.store.fail_outbox(_row(service.store, 'om_input'), outgoing['attempt_id'], now,
                                                       'pre-dispatch abort', 0))
-        self.assertEqual(service.store.get_outbox_by_inbox('om_input')['state'], 'retry_wait')
+        row = service.store.get_outbox_by_inbox('om_input')
+        self.assertEqual(row['state'], 'needs_attention', '到顶交给人工')
+        self.assertNotEqual(row['state'], 'outcome_unknown', '没派发过就不是"结果未知"')
         service.store.recover(now + 100000)
-        self.assertEqual(service.store.get_outbox_by_inbox('om_input')['state'], 'retry_wait')
-        self.assertNotEqual(service.store.get_message('om_input')['state'], 'needs_attention')
+        self.assertEqual(service.store.get_outbox_by_inbox('om_input')['state'], 'needs_attention')
 
     def test_dispatched_attempt_expires_into_outcome_unknown(self):
         # P1-01: after the guard stamps dispatch, a 3300s-expired attempt is genuinely
@@ -1129,7 +1132,9 @@ class TeachIntakeTests(TeachEntryCase):
     def test_command_words_are_plain_text_now(self):
         # 「教材清单」「复盘」「忘掉最后一条」「记」「答」「做」都要模型理解并自己动手
         # （清单/撤回/复盘用 CLI，那些命令写在 prompt 里）。
-        for index, text in enumerate(('教材清单', '复盘', '忘掉最后一条', '记', '答', '做')):
+        # 「忘掉最后一条」从 2026-12-02 起属于**近似命令**（忘掉是命令词）：
+        # 它只回"命令要精确"，不再交给模型——否则同一个词会有两种结局。
+        for index, text in enumerate(('教材清单', '复盘', '记', '答', '做')):
             with self.subTest(text=text):
                 service = self.service(external=True)
                 self.assert_handed_to_model(service, text, mid='om_cmd%d' % index)
@@ -1477,3 +1482,202 @@ class TaskApprovalFlowTests(TaskCardCase):
         self.assertEqual(after['state'], 'cancelled')
         said = service.store.get_outbox_by_inbox('om_origin', kind='say')
         self.assertIn('作废', said['body'])
+
+
+class BotTeachChannelTests(unittest.TestCase):
+    """as_bot 的教材私聊：owner 的第一条私聊消息登记会话（bot 列不出 p2p 会话）。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        config = {'target_open_id': 'ou_owner', 'sending_enabled': False,
+                  'identity': {'mode': 'bot', 'bot': {'app_id': 'cli_test000000',
+                                                      'sidecar': 'service'}}}
+        (self.home / 'config.json').write_text(json.dumps(config))
+        self.service = Service(self.home, config)
+        self.addCleanup(self.service.store.close)
+
+    def _transport(self, *, owner_ids=('ou_owner',), scopes=('im:message',)):
+        class Transport:
+            teach_channel_from_events = True
+            p2p_history_scope = 'im:message'
+
+            def owner_open_ids(self):
+                return list(owner_ids)
+        outer = self
+        self.service.transport = Transport()
+        # 让 p2p_readable 直接用给定 scopes（不走真实探测）
+        self.service._scopes = set(scopes)
+        self.service._scopes_error = ''
+        self.service._scopes_at = time.time()
+        return self.service
+
+    def message(self, sender='ou_owner', sender_type='user'):
+        return {'chat_id': 'oc_dm_1', 'sender': {'id': sender, 'sender_type': sender_type}}
+
+    def test_owner_dm_registers_the_teach_channel(self):
+        service = self._transport()
+        service._maybe_register_bot_teach_chat(self.message(), 'oc_dm_1', None, set())
+        from bridge import teach as teach_log
+        self.assertEqual(teach_log.enabled_chat(self.home), 'oc_dm_1')
+        # 登记时必须重置 self 扫描游标**并把水位推到现在**：否则 watermark 还是旧会话时代的，
+        # doctor 会一直报"落后 N 天"（2026-12-02 真机踩过）。
+        scan = service.store.get_scan('self') or {}
+        self.assertFalse(scan.get('active'))
+        self.assertGreaterEqual(int(scan.get('watermark_ms') or 0),
+                                int((time.time() - 5) * 1000))
+
+    def test_a_colleague_dm_does_not_register(self):
+        service = self._transport()
+        service._maybe_register_bot_teach_chat(self.message(sender='ou_colleague'), 'oc_dm_1', None, set())
+        from bridge import teach as teach_log
+        self.assertIsNone(teach_log.enabled_chat(self.home))
+
+    def test_group_chat_is_never_the_teach_channel(self):
+        service = self._transport()
+        service._maybe_register_bot_teach_chat(self.message(), 'oc_group_1', None, {'oc_group_1'})
+        from bridge import teach as teach_log
+        self.assertIsNone(teach_log.enabled_chat(self.home))
+
+    def test_an_explicit_disable_is_respected(self):
+        from bridge import teach as teach_log
+        teach_log.write_config(self.home, {'version': 1, 'enabled': False})
+        service = self._transport()
+        service._maybe_register_bot_teach_chat(self.message(), 'oc_dm_1', None, set())
+        self.assertIsNone(teach_log.enabled_chat(self.home))
+
+
+class ForgetByNameTests(unittest.TestCase):
+    """`忘掉 记忆条目名称` 要真的按名称定位（不是只忘最近一条）。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        config = {'target_open_id': 'ou_owner', 'sending_enabled': False}
+        (self.home / 'config.json').write_text(json.dumps(config))
+        self.service = Service(self.home, config)
+        self.addCleanup(self.service.store.close)
+
+    def add(self, text, name):
+        from bridge import teach as teach_log
+        return teach_log.add_from_model(self.home, 'principle', text, 'om_' + name,
+                                        at_ms=1793790000000, name=name)
+
+    def said(self):
+        return [row['body'] for row in self.service.store.connection.execute(
+            'SELECT body FROM outbox ORDER BY row_id').fetchall()]
+
+    def test_forget_by_name_disables_that_entry_not_the_last(self):
+        from bridge import teach as teach_log
+        self.add('第一条规矩', '甲')
+        self.add('第二条规矩', '乙')
+        self.service.run_command('revert', '甲', 'oc_dm', 'om_cmd1', time.time(), '忘掉 甲')
+        live = [item['text'] for item in teach_log.entries(self.home)
+                if item.get('status') == 'active']
+        self.assertEqual(live, ['第二条规矩'])
+        self.assertTrue(any('第一条规矩' in line for line in self.said()))
+
+    def test_unknown_name_says_so_instead_of_silently_forgetting(self):
+        from bridge import teach as teach_log
+        self.add('第一条规矩', '甲')
+        self.service.run_command('revert', '不存在', 'oc_dm', 'om_cmd2', time.time(), '忘掉 不存在')
+        live = [item['text'] for item in teach_log.entries(self.home)
+                if item.get('status') == 'active']
+        self.assertEqual(live, ['第一条规矩'], '名称没命中时不许误删最近一条')
+        self.assertTrue(any('没找到' in line for line in self.said()))
+
+
+class SendTimeUuidTests(unittest.TestCase):
+    """发送时也要用收敛后的幂等键：历史行（库里存着超长键）不必改库也能发出去。"""
+
+    def test_say_send_uses_a_normalised_uuid(self):
+        import json as _json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from bridge.service import Service
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        home = Path(folder.name)
+        (home / 'config.json').write_text(_json.dumps({'target_open_id': 'ou_owner',
+                                                       'sending_enabled': True}))
+        service = Service(home, {'target_open_id': 'ou_owner', 'sending_enabled': True})
+        self.addCleanup(service.store.close)
+        long_key = 'cmd:om_x100b7fcbbd54c0a8df7885dbb9d5499:knowledge_list'
+        # 直接用超长键造一行 say（模拟修复前入库的历史行）
+        service.store.connection.execute(
+            "INSERT INTO outbox(inbox_id,chat_id,seq,kind,body,body_hash,uuid,created_at,next_due)"
+            " VALUES (NULL,'oc_x',1,'say','旧回执','h',?,0,0)", (long_key,))
+        service.store.connection.commit()
+        row = service.store.claim_outbox(time.time(), 60)
+        self.assertIsNotNone(row)
+
+        class Transport:
+            def send_text(self, chat_id, body, dedupe_uuid=None):
+                Transport.seen = dedupe_uuid
+                return 'om_sent_1'
+
+        service.transport = Transport()
+        service.authenticated.set()
+        service.send_say_row(row)
+        self.assertEqual(Transport.seen, service.store.safe_outbox_uuid(long_key))
+        self.assertLessEqual(len(Transport.seen), service.store.MAX_OUTBOX_UUID)
+
+
+class BotSelfScanTests(unittest.TestCase):
+    """as_bot 没有搜索接口：教材私聊扫描必须按 chat_id 读窗口消息，否则水位永不前进。"""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from bridge.service import Service
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.home.joinpath('config.json').write_text(json.dumps(
+            {'target_open_id': 'ou_owner', 'sending_enabled': False}))
+        self.service = Service(self.home, {'target_open_id': 'ou_owner', 'sending_enabled': False})
+        self.addCleanup(self.service.store.close)
+        from bridge import teach as teach_log
+        # 窗口要"可用"：启用时刻与 epoch 都退后一分钟，否则 end-start < 1s 时这一拍会被跳过
+        # （那是真实保护：刚启用教学的头几拍不搜）。
+        origin_ms = int((time.time() - 60) * 1000)
+        teach_log.write_config(self.home, teach_log.default_channel('oc_dm', origin_ms))
+        self.service.store.set_meta('service_epoch_ms', origin_ms)
+
+    def test_self_scan_uses_chat_messages_for_push_identities(self):
+        calls = {}
+
+        class Transport:
+            search_supported = False
+
+            def chat_messages(self, chat_id, start_ms, end_ms, page_size=50, max_pages=20):
+                calls['chat'] = (chat_id, start_ms, end_ms)
+                return ([{'message_id': 'om_1'}, {'message_id': 'om_2'}], True)
+
+            def search(self, *args, **kwargs):
+                raise AssertionError('as_bot 不该走 search')
+
+        self.service.transport = Transport()
+        outcome = self.service.collect_scan('self')
+        self.assertEqual(calls['chat'][0], 'oc_dm')
+        self.assertIsNone(outcome['token'])
+        # 水位要前进（否则 doctor 一直报"扫描落后"）
+        self.assertEqual(self.service.store.get_scan('self')['watermark_ms'], outcome['end_ms'])
+
+    def test_an_incomplete_window_shrinks_and_retries(self):
+        class Transport:
+            search_supported = False
+
+            def chat_messages(self, chat_id, start_ms, end_ms, page_size=50, max_pages=20):
+                return ([{'message_id': 'om_1'}], False)
+
+            def search(self, *args, **kwargs):
+                raise AssertionError('as_bot 不该走 search')
+
+        self.service.transport = Transport()
+        outcome = self.service.collect_scan('self')
+        self.assertEqual(outcome['notice'], 'window_too_large')
+        self.assertFalse(self.service.store.get_scan('self')['active'])

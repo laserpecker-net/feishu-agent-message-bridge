@@ -102,6 +102,22 @@ class BotIdentity(UserIdentity):
             return set()
         return BOT_SCOPES - granted
 
+    #: as_bot 没有"@我"的搜索接口（`search()` 直接抛 protocol）；但它能按 chat_id 读窗口消息。
+    search_supported = False
+    #: 私聊正文的判据：as_bot 用应用权限 `im:message`——它能读"已知 chat_id、自己参与的私聊"，
+    #: 只是不能枚举 p2p 会话（2026-12-01 真机核对）。
+    p2p_history_scope = 'im:message'
+    #: as_bot 的教材私聊 = owner 与 bot 的 DM：会话 id 由私聊事件登记（bot 列不出 p2p 会话）。
+    teach_channel_from_events = True
+
+    def granted_scopes(self):
+        """机器人身份实测到的**应用权限**集合；``lark-cli`` 不报就是 ``None``（说不知道）。"""
+        scope = self._auth_bot().get('scope')
+        if isinstance(scope, list):
+            scope = ' '.join(item for item in scope if isinstance(item, str))
+        granted = set(scope.split()) if isinstance(scope, str) else None
+        return granted or None
+
     def user_scopes(self):
         """机器人身份没有"用户 token 的 scope"，教学通道那条前置判断因此判为缺。"""
         return set()

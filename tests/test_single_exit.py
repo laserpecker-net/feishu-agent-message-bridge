@@ -21,7 +21,9 @@ import unittest
 BRIDGE = Path(__file__).resolve().parent.parent / 'bridge'
 
 #: 发送层的方法名（``Transport`` 的公开发送面）。
-SEND_METHODS = ('reply', 'send_text', 'send_dm', 'delete_message')
+#: 出站发送层的全部方法。新增一种出站（2026-11-30 的 `send_file`）必须加进来，
+#: 否则「唯一出口」这道闸对新路径就是空的：谁都能在别处直接调它。
+SEND_METHODS = ('reply', 'send_text', 'send_dm', 'delete_message', 'send_file')
 
 #: 整个文件都允许调用发送层。
 ALLOWED_FILES = {'service.py'}

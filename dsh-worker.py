@@ -54,7 +54,13 @@ def main(argv=None):
         # 另起一个对象再 describe，就会打印「cli_version 未知」（2026-11-20 真机踩到）。
         work_root = Path(settings.get('work_root') or (Path(settings['home']) / 'work'))
         probe = worker.workbench_factory(work_root)
-        probe.prepare()
+        try:
+            probe.prepare()
+        except Exception as error:  # noqa: BLE001 - 自检失败要给人话与 rc=2，不是 traceback
+            print('干活端自检失败：%s: %s' % (type(error).__name__, error), file=sys.stderr)
+            if isinstance(error, worker_module.WorkdirError):
+                print('下一步：%s' % error.reason, file=sys.stderr)
+            return 2
         print('干活端可用：consumer=%s 工作目录根=%s 并发=%d'
               % (settings['consumer'], work_root, settings['max_concurrency']))
         # 工作台自检：**两端打印同样的行**（launch/kind/cli/home/... ），只有值不同。

@@ -18,7 +18,7 @@ import time
 
 from bridge import host, release as brelease
 
-LABEL = 'io.feishu-agent.bridge'
+LABEL = host.LABEL  # 唯一来源：bridge/host.py（两份常量漂移过）
 #: 已退役的引擎 A（旧 `bridge/consumer.py`）的 LaunchAgent。只用于**安装时清理**：
 #: 它指向的 `feishu-bridge consumer foreground` 已经被删除，留着会让 launchd 每次登录启动失败。
 RETIRED_CONSUMER_LABEL = 'io.feishu-agent.cursor-consumer'
@@ -45,9 +45,17 @@ DSH_CONSUMER_KINDS = ('dsh', 'codex')
 INGEST_GATEWAY_LABEL = 'io.feishu-agent.ingest-gateway'
 #: sidecar 默认往 8787 送事件；这个数与 `bridge/identity/bot.py` 的默认值必须一致。
 INGEST_GATEWAY_PORT = 8787
+#: KS 隧道单元（本机 `127.0.0.1:8477` → 云主机回环，建法见 INSTALL-MACOS.md §12.5）。
+#: 它**不由安装器创建**，但 `_remove_legacy_services` 的判据是"不在 CURRENT_LABELS、且名字带
+#: feishu 或 argv 指向本安装 ⇒ 当成旧版本删掉"。2026-11-27（I-04）实测：这条漏登记，升级一次就
+#: 把隧道删了、8477 当场断，而界面上"升级成功"。
+#: **规则：新增任何 `io.feishu-agent.*` 单元，先登记进下面的 `CURRENT_LABELS`**——
+#: 不登记 = 下次 `install.py` 替你删掉（S3a 的干活端单元第一版也是这么被自己删的）。
+KNOWLEDGE_TUNNEL_LABEL = 'io.feishu-agent.knowledge-tunnel'
 
 CURRENT_LABELS = (LABEL, AGENTKIT_LABEL, ATTENTION_LABEL, DSH_CONSUMER_LABEL,
-                  DSH_WORKER_LABEL, host.IDENTITY_SIDECAR_LABEL, INGEST_GATEWAY_LABEL)
+                  DSH_WORKER_LABEL, host.IDENTITY_SIDECAR_LABEL, INGEST_GATEWAY_LABEL,
+                  KNOWLEDGE_TUNNEL_LABEL)
 AGENTKIT_DIR = 'agentkit'
 #: 消费者运行时：**每个 release 都自带**，不依赖仓库工作树。
 #: 理由（2026-11-03 统一）：macOS 的消费者一直从 `releases/<id>/` 跑，而 Windows/WSL2 的
@@ -263,6 +271,16 @@ def _merge_config_defaults(config):
     for key, value in CONFIG_DEFAULTS.items():
         merged.setdefault(key, value)
     return merged
+
+
+def _default_tailnet_label(config):
+    """没给 --tailnet-label 时的默认机器标签：**唯一来源**是 `shared_teach._default_label()`。
+
+    以前安装器自己算了一套（hostname 原样/短哈希），客户端另有一套 → 同一台机在
+    `knowledge whoami` 与白名单里可能给出两个 label，403 循环；两处必须同一个实现。
+    """
+    from bridge import shared_teach
+    return shared_teach._default_label()
 
 
 def _read_config(path):
@@ -1215,6 +1233,54 @@ def _systemctl(args):
         return None
 
 
+def _guard_state_schema(source, home):
+    """库版本落后于这份代码就**拒绝安装**，并打印精确的迁移命令。
+
+    为什么必须在切 `current` 之前挡（2026-11-30 schema v12 之后才有的坑）：新 release 的
+    ``Store.__init__`` 遇到旧库会抛错，而 service 由 launchd/systemd 带着 KeepAlive——
+    切过去就是**崩溃循环**，`doctor` 只能看到"服务没在跑"，看不出真正原因。
+    这里读一次 ``PRAGMA user_version``（只读、不建库），落后就停下来说清楚下一步。
+    """
+    database = Path(home) / 'state.sqlite3'
+    if not database.exists():
+        return  # 全新机器：新代码自己会建成当前版本
+    try:
+        connection = sqlite3.connect('file:%s?mode=ro' % database, uri=True)
+        try:
+            version = connection.execute('PRAGMA user_version').fetchone()[0]
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        raise RuntimeError('读不出状态库版本（%s）：%s。先确认库没坏再装'
+                           % (database, error)) from None
+    from bridge import store as bridge_store  # 唯一的版本事实
+    wanted = bridge_store.Store.SCHEMA_VERSION
+    if version < 7:
+        # v1..v6 的库由 Store 自己在打开时就地升到当前版本（版本链），不需要外部迁移。
+        return
+    if version > wanted:
+        # 反方向同样致命：拿旧发行包装到已经升级过的库上，新进程会撞上界门禁
+        # 直接抛 Unsupported state schema version，KeepAlive/Restart=always 就是崩溃循环
+        # （2026-11-30 圆桌 P0-1）。这种情况只能退库，不能装。
+        raise RuntimeError(
+            '状态库已经是 v%s，这份代码只到 v%s：**装旧代码不会成功**。\n'
+            '  要么装与库匹配的新版本；要么先按回滚流程把库退到升级前的快照'
+            '（<home>/backups/ 或 state.sqlite3.v%d-*），再装这份代码。'
+            % (version, wanted, version))
+    if version == wanted:
+        return
+    step, tail = bridge_store._MIGRATION_CHAIN.get(
+        version, ('（没有对应迁移脚本，先看 docs/HISTORY.md）', ''))
+    raise RuntimeError(
+        '状态库还是 v%s，这份代码要 v%s：**先迁库再装**，否则新 release 会起不来'
+        '（KeepAlive 会把它变成崩溃循环）。\n'
+        '  1) feishu-bridge stop\n'
+        '  2) cd %s && python3 %s --db "%s" --dry-run   # 先看结论\n'
+        '  3) python3 %s --db "%s"                      # 真迁（自动 VACUUM INTO 备份）\n'
+        '  4) 再跑这份安装（本命令）\n%s'
+        % (version, wanted, source, step, database, step, database, tail or ''))
+
+
 def _preflight(source, home, service, link, lark_binary, config_path,
                agentkit=None, dsh=None):
     """所有会失败的前置检查集中在任何写操作之前（P2-21/D05 fail-after-mutation）。"""
@@ -1228,6 +1294,7 @@ def _preflight(source, home, service, link, lark_binary, config_path,
                            % sys.executable)
     if host.is_linux() and any(character.isspace() for character in str(home)):
         raise RuntimeError('Linux/WSL2 安装目录不能包含空白字符：%s' % home)
+    _guard_state_schema(source, home)
     expected_launcher = (home / 'bin' / 'feishu-bridge').resolve()
     if host.is_macos():
         if service.exists():
@@ -1293,7 +1360,11 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
             with_dsh_consumer=False, dsh_consumer=DSH_CONSUMER_DEFAULT, dsh_kind='dsh',
             dsh_workspace=None, dsh_worker=DSH_WORKER_DEFAULT, activate=False,
             identity_mode=None, owner_open_ids=None, bot_app_id=None, bot_open_id=None,
-            bot_app_secret_file=None):
+            bot_app_secret_file=None, enroll=False, enroll_token_file=None, enroll_url=None,
+            enroll_name=None,
+            tailnet_join=False, tailnet_authkey_file=None,
+            tailnet_ks_host=None, tailnet_label=None, tailnet_hostname=None,
+            tailnet_tags=None):
     """构建并提交一次安装；返回 installation.json receipt。
 
     顺序（P2-21）：前置检查 → 构建+校验 release → 原子写 launcher → 原子切换 current（提交点）
@@ -1356,6 +1427,27 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
             # 端口：sidecar 与网关必须是同一个数（bot.py 的默认值也是 8787）；已有值不覆盖。
             identity_block['bot'].setdefault('gateway_port', INGEST_GATEWAY_PORT)
         pending_config['identity'] = identity_block
+        if tailnet_join:
+            # 先把 tailnet 装/连做完，再把结果写进 knowledge：失败时配置与 release 都还没落盘，
+            # 不会留下"配置说走 tailnet、实际没入网"的半成品。
+            from bridge import tailnet as tailnet_module
+            label = tailnet_label or _default_tailnet_label(pending_config)
+            tailnet = tailnet_module.ensure(
+                ks_host=tailnet_ks_host,
+                label=label,
+                authkey_file=tailnet_authkey_file,
+                hostname=tailnet_hostname,
+                tags=tuple(tailnet_tags or ()),
+                log=lambda line: print('tailnet: %s' % line, file=sys.stderr))
+            merged_knowledge = dict(pending_config.get('knowledge') or {})
+            merged_knowledge.update(tailnet['knowledge'])
+            # `send_query_text` 是"哪些数据离机"的运维决定：本次没显式给就沿用旧值。
+            old_send = (pending_config.get('knowledge') or {}).get('send_query_text')
+            if isinstance(old_send, bool):
+                merged_knowledge['send_query_text'] = old_send
+            pending_config['knowledge'] = merged_knowledge
+            for note in tailnet['notes']:
+                print('tailnet: %s' % note, file=sys.stderr)
         pending_config.setdefault('sending_enabled', False)
         pending_config.setdefault('lark_binary', str(lark_binary))
         # 内置 analyst 已删除：agent_timeout / cursor_binary 这两个键没有读者了，升级时一并抹掉。
@@ -1506,6 +1598,31 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
                            'owner_open_ids': list(identity_block.get('owner_open_ids') or [])}
     receipt['activation'] = {'bridge': activation, 'dsh_consumer': dsh_result,
                              'dsh_worker': worker_result}
+    if enroll:
+        # 自上报放在这里（而不是 main() 里）：`install(enroll=True)` 与 CLI 走同一条路，
+        # 回执也能一起落进 installation.json，事后查得到"这台机到底登记成功没有"。
+        from bridge import enroll as enroll_module
+        from bridge import shared_teach as _shared_teach
+        try:
+            _ks_cfg = _shared_teach.config(home)
+            base_url = enroll_url or ('http://%s:8478' % (_ks_cfg.get('host') or ''))
+            token = enroll_module.resolve_token(token_file=enroll_token_file)
+            result = enroll_module.enroll(
+                base_url=base_url, token=token,
+                # 身份解析只有一处：与服务端/CLI 用同一个函数，bot 模式没有 target_open_id
+                # 时也能回退到唯一 owner（以前这里只读裸 target_open_id）。
+                open_id=str(_ks_cfg.get('open_id') or ''),
+                label=str(_ks_cfg.get('label') or ''),
+                name=str(enroll_name or ''))
+            receipt['enroll'] = dict(result, ok=True)
+            print('enroll: 已登记（label=%s，tailnet 来源=%s，KS 身份=%s）'
+                  % (result.get('label'), '新加' if result.get('applied_ip') else '已存在',
+                     '新加' if result.get('applied_ks') else '已存在'), file=sys.stderr)
+        except Exception as error:  # noqa: BLE001 - 登记失败不改本机状态
+            receipt['enroll'] = {'ok': False, 'error': str(error)[:300]}
+            print('warning: 入网登记没成功：%s' % error, file=sys.stderr)
+            print('warning: 本机已装好、可正常收发；缺的是 KS 访问权。修好后重跑：'
+                  'feishu-bridge enroll --token-file <新 token>', file=sys.stderr)
     _atomic_json(home / 'installation.json', receipt)
     return receipt
 
@@ -1621,6 +1738,28 @@ def main():
     parser.add_argument('--dsh-workspace', default=None,
                         help='Agent 工作区（默认 ~/dsh-workspace，Windows 脚本同一默认值）')
     parser.add_argument('--signature', default=None, help=SIGNATURE_HELP)
+    parser.add_argument('--enroll', action='store_true',
+                        help='安装后把自己登记进 KS（tailnet 来源 + KS 身份两条白名单），'
+                             '需要 --enroll-token-file（由管理员在 KS 主机签发）')
+    parser.add_argument('--enroll-token-file', default=None, metavar='FILE',
+                        help='单次登记令牌文件（0600）；不落配置、不进日志')
+    parser.add_argument('--enroll-url', default=None, metavar='URL',
+                        help='登记服务地址（默认 http://<knowledge.host>:8478）')
+    parser.add_argument('--enroll-name', default=None, metavar='NAME',
+                        help='白名单姓名列（默认取令牌里登记的姓名）')
+    parser.add_argument('--tailnet-join', action='store_true',
+                        help='把本机加入 tailnet 并写好 knowledge 配置（缺 tailscale 时自动装；'
+                             '需要 --tailnet-authkey-file 或 TAILNET_AUTHKEY + --tailnet-ks-host）')
+    parser.add_argument('--tailnet-authkey-file', default=None, metavar='FILE',
+                        help='一次性预授权 key 文件（0600）；不落配置、不进日志')
+    parser.add_argument('--tailnet-ks-host', default=None, metavar='NAME',
+                        help='KS 的 tailnet 地址（MagicDNS 名优先，如 feishu-ks.<tailnet>.ts.net）')
+    parser.add_argument('--tailnet-label', default=None, metavar='LABEL',
+                        help='KS 白名单里的机器标签（默认取主机名，需与白名单一致）')
+    parser.add_argument('--tailnet-hostname', default=None, metavar='NAME',
+                        help='tailnet 里的设备名（默认取当前主机名）')
+    parser.add_argument('--tailnet-tag', action='append', default=None, metavar='tag:...',
+                        help='advertise 的 tag（可重复；需 ACL 里已声明 tagOwners）')
     parser.add_argument('--identity-mode', default=None, choices=('user', 'bot'),
                         help='身份模式：user=个人账号（默认）；bot=机器人应用。'
                              '**一台机器只能一种**，切换即等同换一套收发通道')
@@ -1646,7 +1785,17 @@ def main():
                       owner_open_ids=args.owner_open_id,
                       bot_app_id=args.bot_app_id,
                       bot_open_id=args.bot_open_id,
-                      bot_app_secret_file=args.bot_app_secret_file)
+                      bot_app_secret_file=args.bot_app_secret_file,
+                      enroll=args.enroll,
+                      enroll_token_file=args.enroll_token_file,
+                      enroll_url=args.enroll_url,
+                      enroll_name=args.enroll_name,
+                      tailnet_join=args.tailnet_join,
+                      tailnet_authkey_file=args.tailnet_authkey_file,
+                      tailnet_ks_host=args.tailnet_ks_host,
+                      tailnet_label=args.tailnet_label,
+                      tailnet_hostname=args.tailnet_hostname,
+                      tailnet_tags=args.tailnet_tag)
     print(json.dumps(receipt, ensure_ascii=False, indent=2))
     activation = receipt.get('activation') or {}
     bridge_ok = bool((activation.get('bridge') or {}).get('ok'))

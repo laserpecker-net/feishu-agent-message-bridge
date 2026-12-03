@@ -1,19 +1,37 @@
 import fcntl
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import os
+import shutil
 import signal
+import tempfile
 import threading
 import time
 
 from .reply import owner_name_at, render_reply
 from .store import Store, reply_uuid
+
+#: 附件登记里的摘要必须是 64 位十六进制（与 consumer_safety 的判定同一形状）。
+_SHA256_RE = __import__('re').compile(r'^[0-9a-f]{64}$')
+
+
+def _path_key(path):
+    """比较两个路径用：先归一，再在 Windows 上按大小写不敏感折叠。
+
+    为什么不能直接比字符串（2026-11-20 真机踩过的同类事故）：WSL2 上同一个目录可以写成
+    ``/mnt/c/work`` 与 ``C:\\work``，DrvFs 还不区分大小写。字形不同就判"不在允许根下"，
+    结果是**该发的文件被永久拒发**（fail_outbox(permanent=True) 不重试）。
+    """
+    key = os.path.normcase(os.path.realpath(str(path)))
+    return key
 from . import commands as command_table
 from . import help as help_manual
 from . import hold
 from . import teach as teach_log
+from . import inbound as inbound_files
 from .identity import build_identity
 from .transport import (Transport, TransportError, mentioned, message_text, message_version,
                         verify_reply_reason)
@@ -127,6 +145,12 @@ class Service:
         self._self_channel_try_at = 0.0
         self._p2p_ok = None
         self._p2p_checked_at = 0.0
+        # 入站附件的清理节奏（每小时一次；入站目录按天保留，见 bridge/inbound.py）。
+        self._inbound_clean_at = 0.0
+        # 授权探测缓存（能力快照与教材通道共用一次子进程，见 capability_snapshot）
+        self._scopes = None
+        self._scopes_error = ''
+        self._scopes_at = 0.0
 
     def error(self, stage, error):
         message = '%s: %s' % (type(error).__name__, str(error)[:700])
@@ -296,19 +320,19 @@ class Service:
         queue = self.store.approval_queue()
         if queue:
             listing = '\n'.join(
-                '  %d. %s（等你 %d 分钟）' % (
-                    index, (item.get('title') or '')[:40],
+                '  #%s %s（等你 %d 分钟）' % (
+                    item.get('card_no'), (item.get('title') or '')[:40],
                     max(0, int((now - item.get('created_at') or now) / 60)))
-                for index, item in enumerate(queue, 1))
-            pending = '- 等你批的卡（%d 张）：\n%s' % (len(queue), listing)
+                for item in queue)
+            pending = '- 等你批的卡（%d 张，回「批准 卡号」）：\n%s' % (len(queue), listing)
         else:
             pending = '- 等你批的卡：0 张'
         blocked = self.store.blocked_queue()
         if blocked:
             listing = '\n'.join(
-                '  %d. %s' % (index, (item.get('title') or '')[:40])
-                for index, item in enumerate(blocked, 1))
-            pending += '\n- 卡住的活（%d 张，回「执行」重派）：\n%s' % (len(blocked), listing)
+                '  #%s %s' % (item.get('card_no'), (item.get('title') or '')[:40])
+                for item in blocked)
+            pending += '\n- 卡住的活（%d 张，回「重试 卡号」重派）：\n%s' % (len(blocked), listing)
         last = self.health.get('last_search_at') or 0
         age = '%d 分钟前' % max(0, int((now - last) / 60)) if last else '还没扫过'
         return '%s\n%s\n- 最近一次扫描：%s' % (head, pending, age)
@@ -322,77 +346,163 @@ class Service:
             return 3
 
     def _pending_listing(self, queue, head):
-        """待批卡片的编号清单——``状态`` 与 ``执行`` 用同一份，编号才不会打架。"""
+        """卡片清单（带**固定卡号** ``#N``）——``状态`` 与「批准/重试」用同一份。"""
         lines = [head]
-        for index, item in enumerate(queue, 1):
-            lines.append('%d. %s' % (index, (item.get('title') or '')[:40]))
+        for item in queue:
+            lines.append('#%s %s' % (item.get('card_no'), (item.get('title') or '')[:40]))
         return '\n'.join(lines)
 
-    def _run_execute(self, payload, mid, now, text):
-        """``执行``：批准一张等你点头的卡（编号与 ``状态`` 同源）。
+    @staticmethod
+    def _execute_scope(payload):
+        """把命令参数解析成 ``(scope, 卡号)``。
 
-        三种情况分开回答，不许糊成一句：
+        新词是两个动作两个宾语（2026-12-02）：``批准`` 只指待批卡、``重试`` 只指卡住的活，
+        参数是**卡号**（固定正整数）。这里只做"参数长什么样"的解析：
 
-        * 没有待批：直接说"没有等你批的卡"；
-        * 有待批但没指定第几张（且不止一张）：列编号，让他回「执行 2」；
-        * 指定了：越界就说现在只有几张，命中就批准（``approval_kind='command'``）。
+        * ``批准`` / ``重试``       → scope=None（作用域由命令词给）、卡号=None
+        * ``批准 12``               → (None, 12)
+        * 旧写法 ``执行`` / ``执行 12`` / ``执行 待批 12`` / ``执行 卡住 12``
+          → 为向后兼容保留：不带作用域时"有待批就指待批、没有才指卡住的"，带作用域则明确
+        * 带作用域但不带卡号（``执行 待批``）→ 只列那一个队列
         """
+        if payload is None:
+            return None, None
+        text = str(payload).strip()
+        if not text:
+            return None, None
+        first, _, rest = text.partition(' ')
+        first, rest = first.strip(), rest.strip()
+        if first in ('待批', '批准', '卡'):
+            return 'pending', (int(rest) if rest.isdigit() else None)
+        if first in ('卡住', 'blocked', '重试', '接着干'):
+            return 'blocked', (int(rest) if rest.isdigit() else None)
+        return None, (int(first) if first.isdigit() else None)
+
+    def _run_execute(self, payload, mid, now, text, scope_hint=None, chat_id=None):
+        """``执行``：批准一张待批的卡，或把一张卡住的活重派一次（编号与 ``状态`` 同源）。
+
+        两个队列的编号各自从 1 开始，所以**必须能区分**：以前只要有待批卡就永远走批准分支，
+        而六条失败文案都在承诺"回我「重试」，我再试一次"——主人照做时批掉的是别人的卡
+        （2026-11-30 圆桌 P1）。现在的规则：
+
+        * 只有一个队列有货 → 裸 ``执行`` 照旧办那一个（老行为不变）；
+        * 两个都有货 → 裸 ``执行`` 只列两段并给出精确写法，不替主人猜；
+        * 带作用域的写法（``执行 待批 2`` / ``执行 卡住 1``）永远照写；
+        * 带数字的老写法：有待批就指待批，没有才指卡住的（向后兼容）。
+        """
+        # 回执挂载点：有 inbox 行就挂那条消息；没有（CLI/测试直接调命令）就按会话发。
+        target_scope = ({'inbox_id': mid} if self.store.message_row(mid)
+                        else ({'chat_id': chat_id} if chat_id else {'inbox_id': mid}))
+        scope, wanted = self._execute_scope(payload)
+        if scope_hint is not None:
+            # 「批准」只批待批卡、「重试」只管卡住的活：宾语由命令词决定。
+            # 两种写法（中文作用域词 / 内部 canonical 名）都接受，避免调用点各传一套。
+            scope = {'待批': 'pending', '卡住': 'blocked'}.get(scope_hint, scope_hint)
         queue = self.store.approval_queue()
-        if not queue:
-            # 没有待批的卡 → 看有没有**卡住的活**（blocked）：那条路的出口也是「执行」。
-            # 不新造「继续」这个命令：命令词每多一个，说明书、测试、主人的记忆都要跟着长。
-            blocked = self.store.blocked_queue()
-            if not blocked:
-                self.store.announce(now, '现在没有等你批的卡，也没有卡住的活。',
-                                    inbox_id=mid, uuid='cmd:%s:exec:none' % mid)
+        blocked = self.store.blocked_queue()
+        by_no = {}
+        for item in queue:
+            by_no[int(item.get('card_no') or 0)] = ('pending', item)
+        for item in blocked:
+            by_no.setdefault(int(item.get('card_no') or 0), ('blocked', item))
+
+        def listing(head, items):
+            return self._pending_listing(items, head)
+
+        def card_of(no):
+            return by_no.get(int(no))
+
+        # ---- 带卡号：按**固定卡号**定位（不是列表序号，新卡进来也不会指错）----
+        if wanted is not None:
+            found = card_of(wanted)
+            if found is None:
+                self.store.announce(
+                    now,
+                    '没有卡号 #%d 的卡片（可能已经批过/作废了）。发「状态」看现在有哪些。' % wanted,
+                    **target_scope, uuid='cmd:%s:exec:missing:%d' % (mid, wanted))
                 return
-            if payload is None and len(blocked) > 1:
-                self.store.announce(now, self._pending_listing(
-                    blocked, '现在有 %d 张卡住的活，要指定第几张：' % len(blocked)) + '\n发「执行 2」这样。',
-                    inbox_id=mid, uuid='cmd:%s:exec:blocked:none' % mid)
+            found_scope, target = found
+            if scope is not None and found_scope != scope:
+                # 提示用的是**这张卡真正属于的队列**对应的词（不是刚才发错的那个词）
+                want = '批准' if found_scope == 'pending' else '重试'
+                actual = '等你批的卡' if found_scope == 'pending' else '卡住的活'
+                self.store.announce(
+                    now, '#%d 是%s（不是待批卡），要用「%s %d」。' % (wanted, actual, want, wanted),
+                    **target_scope, uuid='cmd:%s:exec:scope:%d' % (mid, wanted))
                 return
-            index = 1 if payload is None else int(payload)
-            if index < 1 or index > len(blocked):
-                self.store.announce(now, self._pending_listing(
-                    blocked, '现在只有 %d 张卡住的活，没有第 %d 张：' % (len(blocked), index)),
-                    inbox_id=mid, uuid='cmd:%s:exec:blocked:bad' % mid)
+            self._execute_card(found_scope, target, mid, now, text, wanted, target_scope=target_scope)
+            return
+
+        # ---- 不带卡号 ----
+        if scope is not None:
+            pool = queue if scope == 'pending' else blocked
+            label = '等你批的卡' if scope == 'pending' else '卡住的活'
+            if not pool:
+                self.store.announce(now, '现在没有%s。' % label, **target_scope,
+                                    uuid='cmd:%s:exec:none:%s' % (mid, scope))
                 return
-            target = blocked[index - 1]
-            result = self.store.redispatch_blocked(target['id'], now=now,
-                                                   max_attempts=self._max_attempts())
-            title = (target.get('title') or '')[:40]
-            if result.get('exhausted'):
-                body = '这张已经试满 %d 次还是卡住，我先把它标成没做成：%s' % (
-                    self._max_attempts(), title)
-            elif result.get('applied'):
-                body = '又派了一次：%s（第 %d 次）。' % (title, result.get('attempt') or 2)
-            else:
-                body = '这张已经不在卡住的状态了：%s' % title
-            self.store.announce(now, body, inbox_id=mid,
-                                uuid='cmd:%s:exec:blocked:%d' % (mid, index))
+            if len(pool) > 1:
+                verb = '批准' if scope == 'pending' else '重试'
+                self.store.announce(
+                    now,
+                    listing('有 %d 张%s，要指定卡号：' % (len(pool), label), pool)
+                    + '\n发「%s 卡号」这样。' % verb,
+                    **target_scope, uuid='cmd:%s:exec:pick:%s' % (mid, scope))
+                return
+            self._execute_card(scope, pool[0], mid, now, text,
+                               int(pool[0].get('card_no') or 0), target_scope=target_scope)
             return
-        if payload is None and len(queue) > 1:
-            self.store.announce(now, self._pending_listing(
-                queue, '现在有 %d 张等你批，要指定第几张：' % len(queue)) + '\n发「执行 2」这样。',
-                inbox_id=mid, uuid='cmd:%s:exec:none' % mid)
+
+        # 旧 `执行`（无作用域）：只有一个队列有货就直接办，否则两段都列出来。
+        total = len(queue) + len(blocked)
+        if total == 0:
+            self.store.announce(now, '现在没有等你批的卡，也没有卡住的活。', **target_scope,
+                                uuid='cmd:%s:exec:none' % mid)
             return
-        index = 1 if payload is None else int(payload)
-        if index < 1 or index > len(queue):
-            self.store.announce(now, self._pending_listing(
-                queue, '现在只有 %d 张等你批，没有第 %d 张：' % (len(queue), index)),
-                inbox_id=mid, uuid='cmd:%s:exec:bad' % mid)
+        if total > 1:
+            parts = []
+            if queue:
+                parts.append(listing('有 %d 张等你批（回「批准 卡号」）：' % len(queue), queue))
+            if blocked:
+                parts.append(listing('还有 %d 张卡住的活（回「重试 卡号」我再试）：' % len(blocked),
+                                     blocked))
+            self.store.announce(now, '\n'.join(parts), **target_scope,
+                                uuid='cmd:%s:exec:both' % mid)
             return
-        target = queue[index - 1]
-        result = self.store.approve_task(target['id'], approval_mid=mid, approval_kind='command',
-                                         hints_text=(text or '执行'), now=now)
-        title = (target.get('title') or '')[:40]
-        if result.get('applied'):
-            body = '已批准：%s（第 %d 张）。我把它推到"开始干"了。' % (title, index)
-        elif result.get('duplicate'):
-            body = '这条已经执行过了：%s' % title
+        if queue:
+            self._execute_card('pending', queue[0], mid, now, text,
+                               int(queue[0].get('card_no') or 0), target_scope=target_scope)
         else:
-            body = '这张已经不在等你批了：%s' % title
-        self.store.announce(now, body, inbox_id=mid, uuid='cmd:%s:exec:%d' % (mid, index))
+            self._execute_card('blocked', blocked[0], mid, now, text,
+                               int(blocked[0].get('card_no') or 0), target_scope=target_scope)
+
+    def _execute_card(self, scope, target, mid, now, text, card_no, target_scope=None):
+        """对**一张确定的卡**执行：批准（pending）或重派（blocked）。卡号只用于回执文案。"""
+        target_scope = dict(target_scope or {'inbox_id': mid})
+        title = (target.get('title') or '')[:40]
+        if scope == 'pending':
+            result = self.store.approve_task(target['id'], approval_mid=mid, approval_kind='command',
+                                             hints_text=(text or '批准'), now=now)
+            if result.get('applied'):
+                body = '已批准 #%d：%s。我把它推到"开始干"了。' % (card_no, title)
+            elif result.get('duplicate'):
+                body = '#%d 已经执行过了：%s' % (card_no, title)
+            else:
+                body = '#%d 已经不在等你批了：%s' % (card_no, title)
+            self.store.announce(now, body, **target_scope, uuid='cmd:%s:approve:%d' % (mid, card_no))
+            return
+        result = self.store.redispatch_blocked(target['id'], now=now,
+                                               max_attempts=self._max_attempts())
+        if result.get('exhausted'):
+            body = '#%d 已经试满 %d 次还是卡住，我先把它标成没做成：%s' % (
+                card_no, self._max_attempts(), title)
+        elif result.get('applied'):
+            # attempts 含首次派活：第 1 次重派时 attempts=2，文案说"重派第 1 次"更自然。
+            retries = max(1, int(result.get('attempt') or 2) - 1)
+            body = '又派了一次 #%d：%s（重派第 %d 次）。' % (card_no, title, retries)
+        else:
+            body = '#%d 已经不在卡住的状态了：%s' % (card_no, title)
+        self.store.announce(now, body, **target_scope, uuid='cmd:%s:retry:%d' % (mid, card_no))
 
     def run_command(self, verb, payload, chat_id, mid, now, text=None):
         """执行一条精确命令；回执走 ``store.announce``（出口仍然唯一）。
@@ -426,9 +536,19 @@ class Service:
                 if notice:
                     say(notice)
             elif verb == 'execute':
-                self._run_execute(payload, mid, now, text)
+                self._run_execute(payload, mid, now, text, chat_id=chat_id)
+            elif verb in ('approve', 'retry'):
+                # 2026-12-02 起：批准/重试 是**两个词两个宾语**（卡号是固定编号，不串队列）。
+                self._run_execute(payload, mid, now, text, chat_id=chat_id,
+                                  scope_hint='待批' if verb == 'approve' else '卡住')
             elif verb == 'status':
                 say(self.status_line(now))
+            elif verb == 'cancel':
+                say(self._cancel_card(payload, now, mid))
+            elif verb == 'progress':
+                say(self._card_progress(payload, now))
+            elif verb == 'knowledge_list':
+                say(self._knowledge_listing(payload))
             elif verb == 'list':
                 active = [entry for entry in teach_log.entries(self.home) if entry.get('status') == 'active']
                 if not active:
@@ -437,11 +557,26 @@ class Service:
                     say('现在生效的记忆条目：\n' + '\n'.join(
                         '%d. %s' % (index, entry['text']) for index, entry in enumerate(active, 1)))
             elif verb == 'revert':
-                entry = teach_log.forget_last(self.home)
-                if entry:
-                    say('已撤回：%s\n历史留着，以后想找还能找到。' % entry['text'])
+                entry = None
+                if payload:
+                    # 「忘掉 记忆条目名称」：按名称/编号定位（编号只在内部用，名称见回执）
+                    entry_id = teach_log.live_entry_id(self.home, str(payload).strip())
+                    if entry_id:
+                        entry = teach_log.disable(self.home, entry_id)
+                        entry = dict(entry or {}, id=entry_id) if entry is not None else None
+                        if entry is not None and 'text' not in entry:
+                            for item in teach_log.entries(self.home):
+                                if item.get('id') == entry_id:
+                                    entry = dict(item, **entry)
+                                    break
                 else:
-                    say('没有可撤回的记忆条目。')
+                    entry = teach_log.forget_last(self.home)
+                if entry and entry.get('text'):
+                    say('已忘掉：%s\n历史留着，以后想找还能找到。' % entry['text'])
+                elif payload:
+                    say('没找到名称是「%s」的记忆条目；发「记忆」看看现在有哪些。' % str(payload).strip())
+                else:
+                    say('没有可忘掉的记忆条目。')
             elif verb == 'remember':
                 result = teach_log.add_from_model(self.home, 'principle', payload, mid,
                                                   at_ms=int(now * 1000))
@@ -449,10 +584,118 @@ class Service:
                 if result.get('duplicate'):
                     say('这条已经记过了：%s' % entry['text'])
                 else:
-                    say('记下了（%s）：%s\n觉得不对，发「撤回」。' % (entry.get('id'), entry['text']))
+                    say('记下了（%s）：%s\n觉得不对，发「忘掉」。' % (entry.get('id'), entry['text']))
         except Exception as error:  # noqa: BLE001 - 一条命令失败不该拖垮 details 线程
             self.error('command', error)
             logging.warning('command failed verb=%s mid=%s: %s', verb, mid, error)
+            # 用户发了命令却一个字都收不到，等于"静默丢失"（2026-11-30 圆桌 P2）。
+            try:
+                say('这条命令我没办成（%s）；再发一次，或者发「帮助」看用法。'
+                    % type(error).__name__)
+            except Exception:  # noqa: BLE001 - 回执也失败就只能留日志
+                logging.warning('command failure notice failed verb=%s mid=%s', verb, mid)
+
+    def _cancel_card(self, payload, now, mid):
+        """`取消 <卡号>`：把一张卡/一件事结束掉（不删历史，账本记 cancelled）。"""
+        try:
+            number = int(str(payload).strip())
+        except (TypeError, ValueError):
+            return '「取消」后面要跟卡号，例如「取消 12」；不知道卡号就发「状态」。'
+        target = self.store.task_by_card_no(number)
+        if target is None:
+            return '没有卡号 #%d 的卡片。' % number
+        state = target.get('state')
+        title = (target.get('title') or '')[:40]
+        if state in ('done', 'failed', 'cancelled'):
+            return '#%d 已经结束了（当前：%s）：%s' % (number, state, title)
+        result = self.store.set_task_state(target['id'], 'cancelled', now,
+                                           open_question=None)
+        if result is None:
+            return '#%d 现在没法取消（当前：%s）：%s' % (number, state, title)
+        try:
+            self.store.note_task(target['id'], '本人取消（卡号 #%d）' % number, now)
+        except Exception:  # noqa: BLE001 - 备注失败不影响取消本身
+            pass
+        return '已取消 #%d：%s。它不会再被批/重试，历史留着。' % (number, title)
+
+    def _card_progress(self, payload, now):
+        """`进度 [卡号]`：一件事干到哪了（不查不存在的卡号，也不猜）。"""
+        want = None
+        if payload:
+            try:
+                want = int(str(payload).strip())
+            except (TypeError, ValueError):
+                return '「进度」后面只能跟卡号，例如「进度 12」。'
+            target = self.store.task_by_card_no(want)
+            if target is None:
+                return '没有卡号 #%d 的卡片。' % want
+            return self._render_progress([target], now)
+        active = [task for task in self.store.tasks()
+                  if task.get('state') in ('open', 'running', 'blocked')]
+        if not active:
+            return '现在没有在办的活。'
+        # 最近 5 张：按 updated_at 倒序（在动的排前面）
+        active.sort(key=lambda task: -(task.get('updated_at') or 0))
+        return self._render_progress(active[:5], now)
+
+    def _render_progress(self, tasks, now):
+        lines = []
+        for task in tasks:
+            number = (self.store.card_no_for(task['id'])
+                      if hasattr(self.store, 'card_no_for') else '?')
+            state = task.get('state')
+            title = (task.get('title') or '')[:36]
+            steps = task.get('steps') or []
+            last = steps[-1] if steps else None
+            tail = ''
+            if isinstance(last, dict):
+                note = (last.get('note') or last.get('outcome') or '').strip()
+                if note:
+                    tail = ' · 最近：' + note[:60]
+            question = (task.get('open_question') or '').strip()
+            if question:
+                tail += ' · 等你：' + question[:60]
+            if state == 'running':
+                age = int(max(0, now - (task.get('started_at') or task.get('updated_at') or now)))
+                tail += ' · 已跑 %d 分钟' % max(1, age // 60)
+            lines.append('#%s [%s] %s%s' % (number, state, title, tail))
+        return '在办的事：\n' + '\n'.join(lines)
+
+    #: 聊天里一次最多列这么多条（多了会刷屏，而且单页请求更快）。
+    KNOWLEDGE_LIST_MAX = 50
+    KNOWLEDGE_LIST_DEFAULT = 10
+
+    def _knowledge_listing(self, payload):
+        """`知识 [条数]`：列出共享库里已经入库的知识（带来源），一条一行。"""
+        from . import shared_teach
+        try:
+            wanted = int(str(payload).strip()) if payload else self.KNOWLEDGE_LIST_DEFAULT
+        except (TypeError, ValueError):
+            return '「知识」后面只能跟条数，例如「知识 20」。'
+        wanted = max(1, min(self.KNOWLEDGE_LIST_MAX, wanted))
+        result = shared_teach.list_teachings(self.home, limit=wanted)
+        state = result.get('state')
+        if state == 'disabled':
+            return ('共享库没开（本机 config.json 里没有 knowledge.enabled=true）；'
+                    '本机记忆请发「记忆」。')
+        if state != 'ok':
+            return ('暂时读不到共享库（%s）。稍后重试；本机记忆仍可发「记忆」看。'
+                    % (result.get('error_code') or state))
+        items = result.get('teachings') or []
+        if not items:
+            return '共享库现在还是空的。'
+        lines = ['共享库里最近的 %d 条（共取到 %d 条）：' % (len(items), len(items))]
+        for index, item in enumerate(items, 1):
+            source = item.get('source') if isinstance(item.get('source'), dict) else {}
+            origin = str(source.get('title') or source.get('ref') or '').strip()
+            text = ' '.join(str(item.get('text') or '').split())[:60]
+            lines.append('%d. [%s] %s%s' % (
+                index, item.get('kind') or '?', text,
+                ('　来源：《%s》' % origin) if origin else ''))
+        more = result.get('has_more')
+        lines.append('—— 还有更多：%s' % ('发「知识 %d」看更多' % min(self.KNOWLEDGE_LIST_MAX, len(items) * 3)
+                                          if more else '已经到底了'))
+        return '\n'.join(lines)
 
     def route_self_chat(self, message, now):
         """教材私聊里的一条消息怎么处理——**唯一入口**（details 在生成事件之前调用）。
@@ -599,8 +842,12 @@ class Service:
         self.store.set_meta('ask_again:%s' % task_id, now)
 
     def pending_cards(self):
-        return [task for task in self.store.tasks('open', limit=50)
-                if not task.get('approval_mid')]
+        """等主人批的卡。**编号与列表只有 `store.approval_queue` 一个来源**：
+
+        以前这里自己 `ORDER BY updated_at DESC` 还另做了一次 `approval_mid` 过滤，
+        于是 ``状态`` 列出的第 N 张和 ``执行 N`` 认的第 N 张可能不是同一张（圆桌 P0-2）。
+        """
+        return self.store.approval_queue(limit=50)
 
     def try_task_approval(self, message, now, chat_id):
         """主人对任务卡的答复：三态 + 两档判据 → 改账本 → 回群说一句。
@@ -881,8 +1128,78 @@ class Service:
             return None, '%s: %s' % (type(error).__name__, str(error)[:200])
         return None, None
 
+    #: 一次回传的文件上限（超过就不发：群里已经有路径了，人自己去取）。
+    FILE_SEND_LIMIT_BYTES = 20 * 1024 * 1024
+
+    def inbound_attachments(self, message, mid):
+        """把这条消息（或它引用的那条消息）里的图片/文件下到本机，返回 ``(staged, error)``。
+
+        三条边界：只在**该回的消息**上做（调用点已经保证）、失败不连累这条消息、
+        真的下了什么就报什么——提示词里会带上 ``attachments_error``，人能看到残缺。
+
+        引用消息也要看（2026-11-30 真机）：飞书里"发一个文件 → 引用它问一句"是最自然的用法，
+        而这两件事是**两条消息**，附件在前一条上。只解析触发消息时，模型看到的是一句
+        "这个 CSV 第二行是多少"，附件在哪它根本不知道。
+        """
+        try:
+            found = inbound_files.attachments_of(message)
+        except Exception as error:  # noqa: BLE001 - 解析失败按"没有附件"处理，但要留痕
+            logging.warning('attachment parse failed mid=%s %s', mid, error)
+            return [], ''
+        source_mid, source = mid, message
+        if not found:
+            parent_mid = message.get('parent_id')
+            if isinstance(parent_mid, str) and parent_mid.startswith('om_'):
+                try:
+                    parent = self.transport.get_message(parent_mid)
+                except Exception as error:  # noqa: BLE001 - 取不到引用的消息不影响回答
+                    logging.warning('quoted message fetch failed mid=%s parent=%s %s',
+                                    mid, parent_mid, error)
+                    parent = None
+                if isinstance(parent, dict) and not parent.get('deleted'):
+                    try:
+                        quoted = inbound_files.attachments_of(parent)
+                    except Exception:  # noqa: BLE001
+                        quoted = []
+                    if quoted:
+                        found, source_mid = quoted, parent_mid
+                        logging.info('quoted attachments mid=%s parent=%s count=%d',
+                                     mid, parent_mid, len(quoted))
+        if not found:
+            return [], ''
+        try:
+            staged, problem = inbound_files.download_all(self.transport, self.home, source_mid,
+                                                         found, directory_id=mid)
+        except Exception as error:  # noqa: BLE001 - 下载链路炸了也不能让消息不回
+            logging.warning('attachment download failed mid=%s %s', mid, error)
+            return [], '附件下载失败：%s' % type(error).__name__
+        if staged:
+            logging.info('attachments staged mid=%s count=%d bytes=%d',
+                         mid, len(staged), sum(item.get('bytes') or 0 for item in staged))
+        if staged and source_mid != mid:
+            for item in staged:
+                item['quoted'] = True
+        if problem:
+            logging.info('attachments partial mid=%s %s', mid, problem)
+        return staged, problem
+
+    def cleanup_inbound(self, now=None):
+        """清掉过期的入站附件目录（每小时最多一次）。失败只记日志。"""
+        now = time.time() if now is None else float(now)
+        if now - self._inbound_clean_at < 3600:
+            return 0
+        self._inbound_clean_at = now
+        try:
+            removed = inbound_files.cleanup(self.home, now=now)
+        except Exception as error:  # noqa: BLE001 - 清理是旁路
+            logging.warning('inbound cleanup failed: %s', error)
+            return 0
+        if removed:
+            logging.info('inbound cleanup removed %d message dir(s)', removed)
+        return removed
+
     def external_payload(self, message, mid, text=None, self_intent=None, task=None,
-                         chat_type=None):
+                         chat_type=None, attachments=None, attachments_error=None):
         """Everything an external session needs to answer, including the anchored context.
 
         ``chat_type`` 是"这条消息在群里还是私聊"（模型据此决定说话的口气，以及能不能不回）；
@@ -914,6 +1231,17 @@ class Service:
                     if isinstance(item, dict) and item.get('key')]
         if mentions:
             payload['mentions'] = mentions[:20]
+        if attachments:
+            # 已经下到本机的附件（路径是绝对路径，消费者只读得到、写不了）。
+            payload['attachments'] = [
+                # `quoted` 要带过去：提示词据此说"你引用的那条消息里"，不然模型会以为
+                # 附件是**这条**消息带的（真机 2026-11-30 第一次跑就是这样丢的标记）。
+                dict({'kind': item.get('kind'), 'name': item.get('name'),
+                      'path': item.get('path'), 'bytes': item.get('bytes')},
+                     **({'quoted': True} if item.get('quoted') else {}))
+                for item in attachments if item.get('path')]
+        if attachments_error:
+            payload['attachments_error'] = str(attachments_error)[:500]
         if self_intent:
             payload['self_intent'] = self_intent
         if task:
@@ -1086,22 +1414,64 @@ class Service:
         return now + min(backoff, base * max(1, 2 ** (failures - 1)))
 
     def p2p_readable(self):
-        """私聊正文读得到吗：缺 ``im:message.p2p_msg:get_as_user`` 就只能扫到 id、取不到正文。
+        """私聊正文读得到吗。
 
-        检索（``search:message``）和读正文是两套权限，所以"能搜到"不代表"能答"；
-        这条通道因此必须在权限缺失时明确不跑，而不是每来一条消息报一次 access denied。
-        结果按 5 分钟缓存：授权可以随时补，但不值得每一拍去问一次 ``auth status``。
+        两种身份的判据不同（同一事实，两套权限体系）：
+        * ``as_user``：需要 ``im:message.p2p_msg:get_as_user``（读用户自己的私聊正文）；
+        * ``as_bot``：``im:message`` 就够——bot 能读**已知 chat_id、它自己参与的**私聊历史
+          （``im +chat-messages-list --chat-id``）；它只是不能**枚举** p2p 会话
+          （平台隐私限制，2026-12-01 真机核对）。
+        结果按 5 分钟缓存：授权可以随时补，但不值得每一拍都去问一次。
         """
         now = time.time()
         if self._p2p_ok is not None and now - self._p2p_checked_at < 300:
             return self._p2p_ok
         try:
-            self._p2p_ok = teach_log.P2P_READ_SCOPE in self.transport.user_scopes()
+            # 身份差异由身份层决定（`p2p_history_scope`）：业务层不按身份写分支。
+            needed = getattr(self.transport, 'p2p_history_scope', teach_log.P2P_READ_SCOPE)
+            scopes, _error = self.scope_probe(now)
+            granted = scopes if scopes is not None else self.transport.user_scopes()
+            self._p2p_ok = needed in (granted or ())
         except Exception as error:  # noqa: BLE001 - 读不出授权就当读不到，别让通道误开
             logging.warning('self chat: 读不出授权范围（%s）', type(error).__name__)
             self._p2p_ok = False
         self._p2p_checked_at = now
         return self._p2p_ok
+
+    def _maybe_register_bot_teach_chat(self, message, chat_id, teach_chat, groups):
+        """as_bot 的"教材私聊"= owner 与 bot 的 DM：由**第一条来自 owner 的私聊消息**登记。
+
+        为什么不能像 as_user 那样自动认会话：``--types p2p`` 只有 user token 能列，bot 侧被平台
+        拒绝（"bot identity cannot list p2p chats"）。但 bot 收得到私聊事件、也读得了这个 chat
+        的历史，所以"会话 id 从事件里学"是唯一可行且不越权的做法。
+        """
+        try:
+            if teach_chat or not getattr(self.transport, 'teach_channel_from_events', False):
+                return
+            if teach_log.read_config(self.home):
+                return      # 显式配置（含 teach disable）一律尊重
+            if not isinstance(chat_id, str) or not chat_id or chat_id in groups:
+                return      # 只认私聊；群聊不是教材私聊
+            sender = message.get('sender') if isinstance(message.get('sender'), dict) else {}
+            owner_ids = set()
+            reader = getattr(self.transport, 'owner_open_ids', None)
+            if callable(reader):
+                owner_ids = set(reader() or ())
+            if not owner_ids or sender.get('id') not in owner_ids:
+                return
+            if not self.p2p_readable():
+                return
+            teach_log.write_config(self.home, teach_log.default_channel(chat_id, int(time.time() * 1000)))
+            # 会话换了/刚登记：把 self 扫描游标重置，**水位推到现在**（不是只清 active）。
+            # 只清 active 会保留旧会话时代的水位，`teach_scan` 一直报"落后 N 天"
+            # （2026-12-02 真机踩过：chat 换了但 watermark 还在 10 天前）。
+            try:
+                self.store.restart_scan('self', int(time.time() * 1000))
+            except Exception:  # noqa: BLE001 - 重置失败不该阻断登记
+                pass
+            logging.info('bot teach channel enabled from owner DM: %s', chat_id)
+        except Exception as error:  # noqa: BLE001 - 登记失败不该影响消息处理
+            logging.warning('bot teach channel registration failed: %s', str(error)[:160])
 
     def ensure_self_channel(self):
         """默认开通私聊通道：没写过 teach.json 就自己认出本人会话并登记上去。
@@ -1122,6 +1492,9 @@ class Service:
         if now - self._self_channel_try_at < 60:
             return
         self._self_channel_try_at = now
+        if getattr(self.transport, 'teach_channel_from_events', False):
+            # 教材私聊由入站私聊事件登记（见 `_maybe_register_bot_teach_chat`），这里不探测。
+            return
         if not self.p2p_readable():
             logging.warning('self chat channel stays off: token 缺 im:message.p2p_msg:get_as_user，'
                             '补齐后会自动开通（teach status 也会一直显示未开通）')
@@ -1189,6 +1562,27 @@ class Service:
                       if (chat_id is None and collector_capability is not None) else None)
         if reconciled is not None:
             result = reconciled
+        elif chat_id is not None and not getattr(self.transport, 'search_supported', True):
+            # as_bot 没有搜索接口：教材私聊按 chat_id 读窗口消息（推送型身份唯一能对账的方式）。
+            # 以前这里直接调 `search()` → 每拍都抛 protocol，水位永不前进，doctor 一直报
+            # "教材私聊的扫描落后 N 天"（2026-12-02 真机发现）。
+            messages, complete = self.transport.chat_messages(chat_id, scan['start_ms'],
+                                                              scan['end_ms'])
+            ids = []
+            for message in messages:
+                mid = message.get('message_id') if isinstance(message, dict) else None
+                if isinstance(mid, str) and mid and mid not in ids:
+                    ids.append(mid)
+            if not complete:
+                # 一页读不完：按 notice 分支处理（缩小窗口、丢游标、下一拍重试）。
+                self.store.ingest_partial_ids(scan_name, ids, time.time())
+                width = max(WINDOW_FLOOR_MS, width // 2)
+                self.store.set_meta(scan_name + '_window_ms', width)
+                self.store.set_meta(scan_name + '_window_successes', 0)
+                self.store.reset_scan(scan_name)
+                return {'notice': 'window_too_large', 'width': width, 'token': None,
+                        'end_ms': scan['end_ms']}
+            result = {'ids': ids, 'next_token': None, 'notice': None}
         else:
             result = self.transport.search(scan['start_ms'], scan['end_ms'], scan.get('page_token'),
                                            chat_id=chat_id)
@@ -1241,6 +1635,8 @@ class Service:
                 teach_chat = teach_log.enabled_chat(self.home)
                 self_chat = chat_id in self_chat_ids(self.config) or (teach_chat and chat_id == teach_chat)
                 groups = {g['chat_id'] for g in self.store.groups() if g.get('present')}
+                # as_bot：把 owner 的私聊会话登记成教材私聊（bot 无法枚举 p2p 会话，只能从事件学）。
+                self._maybe_register_bot_teach_chat(message, chat_id, teach_chat, groups)
                 if chat_id not in groups and not self_chat:
                     self.store.register_groups(self.transport.inventory(), time.time())
                     groups = {g['chat_id'] for g in self.store.groups() if g.get('present')}
@@ -1356,7 +1752,14 @@ class Service:
                 state = 'ignored' if reason else 'external_queued'
                 event = None
                 if reason is None:
-                    task_meta, task_error = self.task_context(message, mid, fields.get('text'),
+                    attachments, attachments_error = self.inbound_attachments(message, mid)
+                    text_for_model = fields.get('text')
+                    if attachments:
+                        # `message_text()` 对图片/文件消息给的占位符是"当前未读取附件内容"。
+                        # 既然已经下到本机了还带着这句话，模型会同时看到"没读到"和"这是真实文件"
+                        # 两个相反的事实（2026-11-30 review）。这里只说事实：附件在下面。
+                        text_for_model = inbound_files.replace_placeholder(text_for_model)
+                    task_meta, task_error = self.task_context(message, mid, text_for_model,
                                                              self_intent, time.time())
                     if task_error:
                         logging.warning('task ledger failed mid=%s %s', mid, task_error)
@@ -1365,10 +1768,12 @@ class Service:
                     # 却仍是一条群消息（v7 的 chat_type 就是这么被写成 p2p 的，群规矩整段失效）。
                     event = {'kind': 'message', 'dedupe_key': 'message:' + mid,
                              'payload': self.external_payload(message, mid,
-                                                             text=fields.get('text'),
+                                                             text=text_for_model,
                                                              self_intent=self_intent,
                                                              task=task_meta,
-                                                             chat_type='group' if chat_id in groups else 'p2p')}
+                                                             chat_type='group' if chat_id in groups else 'p2p',
+                                                             attachments=attachments,
+                                                             attachments_error=attachments_error)}
                 if self.store.complete_details(mid, job['attempt_id'], time.time(), fields,
                                                state=state, error=reason, event=event):
                     self.store.group_access(message['chat_id'], True, None, time.time())
@@ -1381,8 +1786,13 @@ class Service:
                     permanent = ((isinstance(error, TransportError) and not error.retryable
                                   and error.kind != 'authorization')
                                  or job.get('attempts', 0) >= 8)
-                    self.store.retry_message(job.get('message_id') or job.get('id'), job['attempt_id'],
-                                             time.time(), str(error), 60, permanent)
+                    try:
+                        self.store.retry_message(job.get('message_id') or job.get('id'),
+                                                 job['attempt_id'], time.time(), str(error),
+                                                 60, permanent)
+                    except Exception as retry_error:  # noqa: BLE001 - 二次失败只记日志，绝不让线程死
+                        logging.warning('details retry bookkeeping failed mid=%s %s', job.get('message_id'),
+                                        retry_error)
                 self.stop.wait(2)
 
     def sender(self):
@@ -1403,7 +1813,8 @@ class Service:
                                            time.time(), 'Bridge held', 30)
                     continue
                 handler = {'reply': self.send_reply_row, 'say': self.send_say_row,
-                           'retract': self.send_retract_row}.get(outgoing['kind'])
+                           'retract': self.send_retract_row,
+                           'file': self.send_file_row}.get(outgoing['kind'])
                 if handler is None:
                     self.store.fail_outbox(outgoing['row_id'], outgoing['attempt_id'],
                                            time.time(), 'Unsupported outbox kind', 0, True)
@@ -1415,8 +1826,33 @@ class Service:
                 self.error('sender', error)
                 if outgoing:
                     permanent = isinstance(error, TransportError) and not error.retryable and error.kind != 'authorization'
-                    self.store.fail_outbox(outgoing['row_id'], outgoing['attempt_id'], time.time(), str(error), 60, permanent)
+                    try:
+                        self.store.fail_outbox(outgoing['row_id'], outgoing['attempt_id'],
+                                               time.time(), str(error), 60, permanent)
+                    except Exception as bookkeeping_error:  # noqa: BLE001
+                        logging.warning('sender bookkeeping failed row=%s %s', outgoing.get('row_id'),
+                                        bookkeeping_error)
+                    # 发不出去且已经交给人工时必须**告诉本人**一次：2026-12-02 真机事故是
+                    # 命令回执被平台拒收（uuid 超长）后静静躺在 needs_attention，主人半小时
+                    # 只看到"没反应"。按行去重，不会刷屏。
+                    self._notify_lost_message(outgoing, error)
                 self.stop.wait(2)
+
+    def _notify_lost_message(self, outgoing, error):
+        """一行出站内容彻底发不出去（进 needs_attention）时，给本人私聊说一声。"""
+        try:
+            row = self.store.get_outbox(outgoing['row_id'])
+            if not row or row.get('state') != 'needs_attention':
+                return
+            reason = str(error)[:120]
+            kind = '回执' if outgoing.get('kind') == 'say' else '回复'
+            self.notify_owner(
+                '有一条%s没能发出去（%s）：%s。发「帮助」看能做什么，或稍后重试。'
+                % (kind, outgoing.get('kind'), reason),
+                key='outbox-lost:%s' % outgoing.get('uuid'))
+        except Exception as failure:  # noqa: BLE001 - 通知失败不能影响发送线程
+            logging.warning('lost-message notice failed row=%s %s',
+                            outgoing.get('row_id'), failure)
 
     def send_reply_row(self, outgoing):
         """kind='reply'：终回复。发出去后还要回读校验，校验通过才置 inbox completed。"""
@@ -1445,7 +1881,9 @@ class Service:
             if original['chat_id'] not in self.replyable_chats():
                 self.store.fail_outbox(row_id, attempt, time.time(), 'Group no longer in confirmed inventory', 0, True)
                 return
-            reply_id = self.transport.reply(fresh, outgoing['body'], outgoing['uuid'], before_send=self.send_guard(outgoing))
+            reply_id = self.transport.reply(
+                fresh, outgoing['body'], self.store.safe_outbox_uuid(outgoing['uuid']),
+                before_send=self.send_guard(outgoing))
             if not self.store.outbox_sent(row_id, attempt, time.time(), reply_id):
                 logging.error('outbox_sent rejected row=%s attempt=%s', row_id, attempt)
             logging.info('reply sent %s -> %s', inbox_id, reply_id)
@@ -1454,12 +1892,159 @@ class Service:
         # as_user 校验本人 open_id；as_bot 校验 app_id——身份层给，不在这里分支。
         reason = verify_reply_reason(reply, original, outgoing['body'], self.transport.self_sender_id())
         if reason:
+            # 回读是**只读复核**：正文/线程/@ 的不一致可能只是飞书那边的短暂同步延迟
+            # （2026-12-01 真机：4 条回复当时判"mismatch"，十几小时后重新读回**完全一致**）。
+            # 这类原因重读几次不会造成重复消息，所以先按可重试处理，到 verify_attempts 上限
+            # （8 次）才交给人工；撤回/错会话/身份不符是真终态，直接判死。
+            transient = reason.startswith(('Reply readback mismatch',
+                                          'Reply mentions mismatch',
+                                          'Reply thread mismatch'))
             # 原因分种类写进 error：正文被改 / @ 的对象不对 / 挂错了消息，运维一眼能分开。
-            self.store.fail_outbox(row_id, attempt, time.time(), reason, 0, True)
+            # 重试间隔 1 秒 × 最多 8 次 ≈ 8 秒内自行收敛；真对不上的才交给人工。
+            self.store.fail_outbox(row_id, attempt, time.time(), reason,
+                                   1 if transient else 0, not transient)
             return
         if not self.store.outbox_verified(row_id, attempt, time.time()):
             logging.error('outbox_verified rejected row=%s attempt=%s', row_id, attempt)
         logging.info('reply verified %s -> %s', inbox_id, outgoing['reply_id'])
+
+    def _artifact_roots(self):
+        """允许外发的根：``<home>/work`` + 配置里的 ``worker.work_root``。
+
+        为什么必须两个：Windows（cmd-interop）上 ``worker.work_root`` **必须**配到
+        ``/mnt/<盘符>/…``（否则 cmd.exe 拒绝以 UNC 为 cwd），那时产物根本不在
+        ``<home>/work`` 下面。只认 home 会让 Windows 上"所有文件都被拒发"——
+        这正是"平台不同、语义必须相同"要挡住的那类差异。
+        """
+        roots = [str(self.home / 'work')]
+        block = self.config.get('worker') if isinstance(self.config, dict) else None
+        configured = (block or {}).get('work_root') if isinstance(block, dict) else None
+        if isinstance(configured, str) and configured.strip():
+            candidate = os.path.expanduser(configured.strip())
+            if os.path.isabs(candidate):
+                roots.append(candidate)
+                # cmd-interop 上配置可能写成 Windows 形态（`C:\work\demo`），而干活的
+                # workbench 会把它换算成 `/mnt/c/work/demo` 再建目录。两种写法指的是同一个
+                # 目录，所以两个形态都认——否则"生产者按 /mnt 写、消费者按 C:\ 判"会全部拒发。
+                from . import workbench as workbench_module
+                mapped = str(workbench_module._interop_posix_path(candidate))
+                if os.path.isabs(mapped) and mapped != candidate:
+                    roots.append(mapped)
+            else:
+                # 相对路径在 service 与干活端进程里会按**各自的 cwd** 展开，两边不一致时
+                # 结果是"全部拒发"。宁可不认这个根，也不能让它悄悄改变含义。
+                logging.warning('worker.work_root 不是绝对路径，忽略：%r', configured)
+        safe = []
+        for root in roots:
+            real = os.path.realpath(root)
+            if real in (os.sep, os.path.realpath(str(self.home))):
+                logging.warning('拒绝把 %s 当作附件允许根（太宽）', real)
+                continue
+            safe.append(real)
+        return safe
+
+    def _artifact_problem(self, attach):
+        """发送前的附件校验：返回空串=可以发，否则是"为什么不发"。
+
+        为什么必须在这里再校验一次（dsh-im 的产物 provenance）：库里存的是**路径**，
+        而真正发送发生在另一个时刻/另一个进程。路径可以在中间被换掉、被删掉、被换成链接。
+        只认三件事：在本机 work 根下的普通文件、大小对得上、摘要对得上。
+        """
+        path = attach.get('path')
+        try:
+            resolved = os.path.realpath(str(path))
+        except OSError as error:
+            return '附件路径无效：%s' % error
+        roots = self._artifact_roots()
+        inside = False
+        target_key = _path_key(resolved)
+        for root in roots:
+            try:
+                if (os.path.commonpath([_path_key(root), target_key])
+                        == _path_key(root)):
+                    inside = True
+                    break
+            except ValueError:  # 不同盘符（Windows）会抛：那就肯定不在这个根下
+                continue
+        if not inside:
+            return '附件不在允许的工作根下（%s），拒绝外发' % ' / '.join(roots)
+        if os.path.islink(str(path)):
+            return '附件是符号链接，拒绝外发'
+        try:
+            info = os.stat(resolved)
+        except OSError:
+            return '附件已经不在了'
+        if not os.path.isfile(resolved):
+            return '附件不是普通文件'
+        expected = attach.get('bytes')
+        if not isinstance(expected, int) or expected <= 0:
+            return '附件登记里没有大小，拒绝外发（没法校验）'
+        if info.st_size != expected:
+            return '附件大小与登记时不一致（%d → %d）' % (expected, info.st_size)
+        if info.st_size > self.FILE_SEND_LIMIT_BYTES:
+            return '附件超过回传上限（%.1f MB）' % (info.st_size / (1024.0 * 1024.0))
+        digest = attach.get('sha256')
+        if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+            return '附件登记里没有有效摘要，拒绝外发（没法校验）'
+        if digest:
+            actual = hashlib.sha256()
+            try:
+                with open(resolved, 'rb') as stream:
+                    for chunk in iter(lambda: stream.read(1 << 20), b''):
+                        actual.update(chunk)
+            except OSError as error:
+                return '附件读不出来：%s' % error
+            if actual.hexdigest() != digest:
+                return '附件内容与登记时不一致（摘要不符）'
+        return ''
+
+    def _apologize_missing_file(self, outgoing, attach, problem):
+        """文件没发出去时补一句（同一 inbox 挂一句 say）。失败只记日志，不再递归排队。"""
+        try:
+            scope = outgoing.get('inbox_id')
+            body = ('有个文件没能发上来（%s）：%s。文件还在本机，路径见上面那句汇总。'
+                    % (attach.get('name') or '未命名', problem))
+            if scope:
+                self.store.announce(time.time(), body, inbox_id=scope,
+                                    uuid='file-skip:%s' % outgoing['uuid'])
+        except Exception as error:  # noqa: BLE001 - 补话失败不能连累 sender 主循环
+            logging.warning('file apology failed row=%s %s', outgoing.get('row_id'), error)
+
+    def send_file_row(self, outgoing):
+        """kind='file'：把本机文件发成飞书文件消息。
+
+        与回读校验的分工：文件消息读回来只能证明"有那么一条文件消息"，证明不了字节，
+        所以**发送前**做摘要/大小校验（`_artifact_problem`），发送后只记回执。
+        """
+        row_id, attempt = outgoing['row_id'], outgoing['attempt_id']
+        try:
+            attach = json.loads(outgoing.get('attach') or '{}')
+        except ValueError:
+            attach = {}
+        if not isinstance(attach, dict):
+            attach = {}
+        problem = self._artifact_problem(attach)
+        if problem:
+            # 明确失败、**不重试**：文件变了/没了就不许发；群里已经有路径，人可以自己去取。
+            self.store.fail_outbox(row_id, attempt, time.time(), problem, 0, True)
+            logging.warning('file row refused row=%s %s', row_id, problem)
+            # 摘要那句已经承诺过"另外 N 个文件我单独发在群里"：少发了就必须说一声，
+            # 否则群里那份承诺永远不兑现，而且没人知道（2026-11-30 review P2-7）。
+            self._apologize_missing_file(outgoing, attach, problem)
+            return
+        # 必须先过 send_guard：它校验租约并写 first_send_at。少了这一步，`fail_outbox` 就
+        # 分不出"还没发出去（可重试）"和"可能已经发出去了（不许重试）"，一次网络超时会让
+        # 这一行每 60 秒重试一次、永不收敛，而 claim_outbox 的前驱门禁还会把同一消息后面
+        # 的行（摘要、进度、第二条回复）全堵死。
+        self.send_guard(outgoing)()
+        message_id = self.transport.send_file(
+            outgoing['chat_id'], attach['path'],
+            dedupe_key=self.store.safe_outbox_uuid(outgoing['uuid']))
+        if not self.store.outbox_file_sent(row_id, attempt, time.time(), message_id):
+            logging.error('outbox_file_sent rejected row=%s attempt=%s', row_id, attempt)
+            return
+        logging.info('file sent row=%s bytes=%s name=%s',
+                     row_id, attach.get('bytes'), attach.get('name'))
 
     def send_say_row(self, outgoing):
         """kind='say'：补充说明。有来源消息就回到那条下面，没有就发到会话里。
@@ -1476,8 +2061,10 @@ class Service:
                                        'Say source message vanished from inbox', 0, True)
                 return
             original = json.loads(job['raw_json'])
-            message_id = self.transport.reply(original, outgoing['body'], outgoing['uuid'],
-                                              before_send=self.send_guard(outgoing))
+            message_id = self.transport.reply(
+                original, outgoing['body'],
+                self.store.safe_outbox_uuid(outgoing['uuid']),
+                before_send=self.send_guard(outgoing))
         else:
             if not chat_id:
                 self.store.fail_outbox(row_id, attempt, time.time(),
@@ -1485,8 +2072,9 @@ class Service:
                 return
             # 主动消息没有 reply 的发射前钩子：自己校验租约并打 dispatch 标记。
             self.send_guard(outgoing)()
-            message_id = self.transport.send_text(chat_id, outgoing['body'],
-                                                  dedupe_uuid=outgoing['uuid'])
+            message_id = self.transport.send_text(
+                chat_id, outgoing['body'],
+                dedupe_uuid=self.store.safe_outbox_uuid(outgoing['uuid']))
         if not self.store.outbox_marked(row_id, attempt, time.time(), message_id):
             logging.error('outbox_marked rejected row=%s attempt=%s', row_id, attempt)
         logging.info('say sent row=%s -> %s', row_id, message_id)
@@ -1550,11 +2138,13 @@ class Service:
         if not chat_id:
             # 没写过配置 = 默认开通，所以"没开"必须带原因（缺权限 / 还没认出来 / 明确关掉）。
             config = teach_log.read_config(self.home)
-            try:
-                scopes = self.transport.user_scopes()
-            except Exception:  # noqa: BLE001 - 读不到授权时只影响"为什么没开"，不该让状态接口挂掉
-                scopes = None
-            reason = teach_log.channel_reason(config, scopes, self.self_channel_waited_s())
+            # 授权判定与能力快照共用同一次探测（`scope_probe`），不各起一次子进程。
+            if getattr(self.transport, 'teach_channel_from_events', False):
+                # bot 的私聊通道靠"owner 先发一条私聊"登记；这不是缺权限，别报 no_p2p_scope。
+                reason = 'waiting_first_dm'
+            else:
+                scopes = self.scope_probe()[0]
+                reason = teach_log.channel_reason(config, scopes, self.self_channel_waited_s())
             status = {'enabled': False, 'reason': reason}
             if reason in ('detecting', 'no_p2p_scope'):
                 status['default_on'] = True
@@ -1563,6 +2153,161 @@ class Service:
         # 不报 scan.active：一个窗口搜完它就是 0，那是正常节奏不是故障（健康看落后多少秒）。
         return {'enabled': True,
                 'watermark_lag_s': self.collector_watermark_lag('self', epoch, time.time())}
+
+    # --- 能力快照（bridge/capabilities.py 是唯一判定处，这里只负责探测与缓存）----
+    #: 授权探测的缓存秒数：``auth status --json`` 是一次子进程，不值得每个心跳都问一遍。
+    CAPABILITY_PROBE_SECONDS = 300
+    #: 探测**失败**时缩短到 60 秒，让"CLI 一时起不来"能在下一分钟自己恢复。
+    #: "已经实测通过"的能力证据在这么久内不再重新下载/重测（1 小时）。
+    EVIDENCE_TTL_SECONDS = 3600
+    CAPABILITY_PROBE_ERROR_SECONDS = 60
+
+    #: bot 证据探测的取样窗口（天）：最近这么久内的消息/回复可以当"权限确实有"的证据。
+    BOT_PROBE_WINDOW_DAYS = 30
+    #: bot 证据探测最多看几条消息（够找到一条带资源的就行，别把整库扫一遍）。
+    BOT_PROBE_SAMPLE = 50
+
+    def _bot_scope_probe(self, now):
+        """bot 模式的能力证据：用**只读真实调用**得出"应用权限确实有"。
+
+        为什么不能像 user 那样读 scope 清单：lark-cli 的 `auth status` 对 bot 只回
+        ``status: ready``（没有 scope 列表），`auth check` 又只查用户 token。于是 bot 模式
+        以前只能判 ``degraded``（不知道）——而 `capabilities.can()` 只认 `verified`，
+        结果是"同一台机器换成 bot 身份，附件回传/入站附件被静默判不能"。
+
+        证据规则（全部只读，失败即不记）：
+        * `inventory()` 成功 → 有 ``im:chat:readonly``；
+        * 读一条最近收到的消息成功 → 有 ``im:message``；
+        * 从一条带附件的消息**真下载一次** → 有 ``im:resource``（上传与下载是同一个权限）；
+        * 最近确有 ``reply_verified`` 的回复 → 有 ``im:message:send_as_bot``。
+        """
+        granted, missing = set(), set()
+        evidence = {}
+
+        def note_denied(scope, failure):
+            """只有平台**明确拒绝**（authorization）才算"测过且没有"；网络错误只算没测到。"""
+            if isinstance(failure, TransportError) and getattr(failure, 'kind', '') == 'authorization':
+                missing.add(scope)
+                return 'denied'
+            return type(failure).__name__
+
+        reader = getattr(self.transport, 'inventory', None)
+        if callable(reader):
+            try:
+                chats = reader()
+                if isinstance(chats, list):
+                    granted.add('im:chat:readonly')
+                    evidence['chats'] = len(chats)
+            except Exception as failure:  # noqa: BLE001 - 探测失败只影响判定，不影响主流程
+                evidence['chats'] = note_denied('im:chat:readonly', failure)
+        try:
+            samples = self.store.probe_recent_messages(now, days=self.BOT_PROBE_WINDOW_DAYS,
+                                                      limit=self.BOT_PROBE_SAMPLE)
+        except Exception as failure:  # noqa: BLE001
+            samples = []
+            evidence['samples'] = type(failure).__name__
+        message_id = samples[0]['id'] if samples else None
+        if message_id:
+            try:
+                self.transport.get_message(message_id)
+                granted.add('im:message')
+                evidence['read_message'] = 'ok'
+            except Exception as failure:  # noqa: BLE001
+                evidence['read_message'] = note_denied('im:message', failure)
+        if 'im:resource' not in granted:
+            from . import inbound as inbound_module
+            # 已验证过的能力在 EVIDENCE_TTL 内不重复真下载：探测每 300s 一次，
+            # 每次下载一个历史附件是长期 IO/配额成本（2026-12-01 圆桌 P2）。
+            prior = getattr(self, '_evidence_verified', {})
+            known_at = prior.get('im:resource')
+            if known_at and now - known_at < self.EVIDENCE_TTL_SECONDS:
+                granted.add('im:resource')
+                evidence['download'] = 'cached'
+                samples = []
+            for sample in samples:
+                try:
+                    payload = json.loads(sample.get('raw_json') or '{}')
+                except ValueError:
+                    continue
+                found = inbound_module.attachments_of(payload)
+                if not found:
+                    continue
+                item = found[0]
+                probe_dir = tempfile.mkdtemp(prefix='capability-probe-')
+                try:
+                    self.transport.download_resource(sample['id'], item['key'], item['kind'],
+                                                     Path(probe_dir), 'probe')
+                    granted.add('im:resource')
+                    evidence['download'] = item['kind']
+                    evidence.setdefault('verified_at', {})['im:resource'] = now
+                except Exception as failure:  # noqa: BLE001
+                    evidence['download'] = note_denied('im:resource', failure)
+                finally:
+                    shutil.rmtree(probe_dir, ignore_errors=True)
+                break
+        try:
+            if self.store.has_recent_sent_reply(now, days=self.BOT_PROBE_WINDOW_DAYS):
+                granted.add('im:message:send_as_bot')
+                evidence['sent_reply'] = True
+        except Exception as failure:  # noqa: BLE001
+            evidence['sent_reply'] = type(failure).__name__
+        verified = dict(getattr(self, '_evidence_verified', {}))
+        verified.update(evidence.get('verified_at') or {})
+        if 'im:resource' in granted and 'im:resource' not in verified:
+            verified['im:resource'] = now
+        self._evidence_verified = verified
+        self._scopes_evidence = evidence
+        self._scopes_missing = missing
+        return granted or None
+
+    def scope_probe(self, now=None):
+        """实测到的授权集合（带缓存）：``(scopes, error)``，读不到时 ``scopes=None``。
+
+        同一份探测同时服务能力快照与教材通道判定——以前两处各起一次子进程，
+        "缺哪个 scope"就有两个答案。
+        """
+        now = time.time() if now is None else now
+        ttl = self.CAPABILITY_PROBE_ERROR_SECONDS if self._scopes_error else self.CAPABILITY_PROBE_SECONDS
+        if self._scopes_at and now - self._scopes_at < ttl:
+            return self._scopes, self._scopes_error
+        from .identity import identity_mode
+        try:
+            # identity-branch: 两种身份的**权限体系**不同（用户 token scope vs 应用权限），
+            # 探测方式必然不同；业务语义（能不能回复/发文件）仍由同一张能力表判定。
+            if identity_mode(self.config) == 'bot':
+                # bot 没有 scope 清单可读：用只读调用换证据（见 `_bot_scope_probe`）。
+                scopes, error = self._bot_scope_probe(now), ''
+                if not scopes:
+                    error = 'bot-permission-probe-inconclusive'
+            else:
+                reader = getattr(self.transport, 'granted_scopes', None)
+                if not callable(reader):
+                    reader = getattr(self.transport, 'user_scopes', None)
+                if not callable(reader):
+                    self._scopes, self._scopes_error, self._scopes_at = (
+                        None, 'identity-has-no-scope-probe', now)
+                    return self._scopes, self._scopes_error
+                scopes, error = reader(), ''
+        except Exception as failure:  # noqa: BLE001 - 探测失败只降级，不能让心跳线程挂掉
+            scopes, error = None, type(failure).__name__
+        if not hasattr(self, '_scopes_missing') or scopes is None:
+            self._scopes_missing = set()
+        self._scopes, self._scopes_error, self._scopes_at = scopes, error, now
+        return scopes, error
+
+    def capability_snapshot(self, now=None):
+        """本机能力快照（写进 ``status.json.capabilities``，`doctor` 直接读它）。
+
+        判定全在 ``bridge/capabilities.py``：这里不做任何"大概能行"的判断，只把探测结果
+        交出去。探测失败记成 ``degraded/probe-failed`` 而不是 ``verified``——宁可说不知道。
+        """
+        from . import capabilities as capability_model
+        now = time.time() if now is None else now
+        scopes, error = self.scope_probe(now)
+        from .identity import identity_mode
+        return capability_model.snapshot(scopes=scopes, mode=identity_mode(self.config),
+                                         now=now, probe_error=error,
+                                         missing=getattr(self, '_scopes_missing', set()))
 
     def _pending_approval_status(self):
         """等批的卡有几张、最久等了多久：status/doctor 要能看见"活卡在等人"。"""
@@ -1601,9 +2346,38 @@ class Service:
                       dropped_during_hold=self.store.meta('hold_dropped_current') or 0,
                       dropped_total=self.store.meta('hold_dropped_total') or 0,
                       pending_approval=self._pending_approval_status(),
+                      capabilities=self.capability_snapshot(),
                       control_channel='polling' if self_chat_ids(self.config) else 'unconfigured',
                       teach_channel=self.teach_channel_status())
         atomic_json(self.home / 'status.json', health)
+
+    def notify_owner(self, body, key):
+        """给本人私聊说一句：去重 + 每小时上限 + **绝不抛错**。
+
+        与 ``feishu-bridge notify`` 同一套闸门（``bridge/notify.py`` 是唯一实现），
+        区别只是发送用服务进程已经在用的 transport（不再起一个 CLI）。
+        """
+        try:
+            from . import notify as notify_module
+            state = notify_module.read_state(self.home)
+            decision, reason = notify_module.decide(state, key, cap=notify_module.MAX_PER_HOUR)
+            if decision != 'send':
+                logging.info('owner notify skipped (%s): %s', decision, reason)
+                return False
+            owner = self.config.get('target_open_id')
+            if not owner:
+                return False
+            text = render_reply(body, self.config.get('signature'),
+                                owner=owner_name_at(self.home),
+                                self_open_id=self.config.get('target_open_id'))
+            result = self.transport.send_dm(owner, text)
+            chat_id = result.get('chat_id') if isinstance(result, dict) else None
+            atomic_json(notify_module.state_path(self.home),
+                        notify_module.record(state, key, chat_id=chat_id))
+            return True
+        except Exception as error:  # noqa: BLE001 - 通知是旁路，失败只记日志
+            logging.warning('owner notify failed key=%s %s', key, error)
+            return False
 
     def fire_reminders(self):
         """把到点的提醒发出去：一次一条，抢到才发。
@@ -1634,6 +2408,14 @@ class Service:
                                            error='%s: %s' % (type(error).__name__, str(error)[:300]))
                 logging.warning('reminder %s send failed (attempt %d): %s', claimed['id'],
                                 attempts, error)
+                if not retry:
+                    # 到点提醒连发三次都失败 → 本人**什么也收不到**，这正是被禁止的静默丢失。
+                    # 用私聊兜底说一声（走 notify 的去重与小时上限）。
+                    text = (claimed.get('text') or '').strip()
+                    self.notify_owner(
+                        '有一条提醒没能发出去（%s）：%s。要我再提醒你就说一声。'
+                        % (claimed.get('fire_at') or '原定时间', text[:120]),
+                        'remind-failed:%s' % claimed['id'])
                 continue
             self.store.finish_reminder(claimed['id'], 'sent', fired_at_ms=now_ms)
             logging.info('reminder %s sent as %s', claimed['id'], mid)
@@ -1675,10 +2457,19 @@ class Service:
                     if not self.held():
                         self.store.expire_external(time.time(), self.external_reply_timeout())
                         self.store.emit_attention_events(time.time())
-                        self.store.recover_tasks(time.time(), self.external_reply_timeout())
+                        # 停滞窗口不能借用"回话超时"：一条 >10 分钟的编码活跑着时 updated_at
+                        # 没人刷，会被这里判死并翻回 open，跑完的结论就再也没地方落（圆桌 P0）。
+                        # 干活端现在每 60 秒刷一次心跳；这里再给一个足够宽的窗口兜底。
+                        recovered = self.store.recover_tasks(
+                            time.time(), max(self.external_reply_timeout(), 1800))
+                        if recovered:
+                            # 只记日志不够：至少让状态文件里能看到"这一拍恢复了几个任务"。
+                            logging.warning('recover_tasks: %d 个停滞任务已重新排队（已清 approval_mid）',
+                                            recovered)
                         self.expire_task_cards(time.time())
                         # 挂起期间不响：恢复后这一批会带着"晚了多少分钟"补发（见 remind.body_for）。
                         self.fire_reminders()
+                        self.cleanup_inbound()
                 except Exception:
                     logging.exception('external event sweep failed; service continues')
                 try:

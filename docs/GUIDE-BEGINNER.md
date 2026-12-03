@@ -596,7 +596,9 @@ feishu-bridge commands               # 打印命令表
       `running_release == installed_release`、`update_pending=false`、`sending_enabled=true`
 - [ ] `feishu-bridge doctor --assert; echo rc=$?` → `rc=0`
 - [ ] `feishu-bridge consumer status` → `dsh-main` 和 `dsh-worker` 都是 `live`
-- [ ] `tail -n 50 "<桥目录>/identity-sidecar.stdout.log"` → 能看到 `websocket long connection started`
+- [ ] `tail -n 50 "<桥目录>/identity-sidecar.stdout.log"` → 能看到 `websocket long connection started`，
+      **且之后有 `forwarded om_…`**（只有 ready 不算收到事件，2026-11-21 真机踩过）
+- [ ] `python3 tools/bot-acceptance.py --home "<桥目录>"` → 五条全 PASS（身份块/能力实测/sidecar/网关/长连接证据）
 - [ ] `ls -l ~/.feishu-app-secret ~/.lark-cli/config.json` → 都是 `0600`
 
 **飞书里（3 条）**

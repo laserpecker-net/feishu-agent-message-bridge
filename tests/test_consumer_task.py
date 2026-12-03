@@ -312,8 +312,12 @@ class PromptLedgerTests(unittest.TestCase):
         # 输出字段契约必须和消费者侧认可的键名/状态一致。
         for field in ('id', 'state', 'note', 'artifacts', 'open_question'):
             self.assertIn(field, prompt)
-        for state in consumer_safety.TASK_STATES:
+        # 提示词只列**模型能写**的状态（open/cancelled 是主人侧的入口与权限，模型写回 open
+        # 会让已批准的活变回待批 → 圆桌 P0）。
+        for state in consumer_safety.TASK_UPDATE_STATES:
             self.assertIn(state, prompt)
+        for owner_only in ('open', 'cancelled'):
+            self.assertNotIn("'%s'" % owner_only, prompt)
         self.assertIn('只有确实还有下一步才写 running；交付完写 done；等本人拍板写 blocked '
                       '并在 open_question 里写出你要问什么', prompt)
         self.assertIn('如果这条消息不属于任何任务，不要输出 task 字段', prompt)

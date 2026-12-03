@@ -48,6 +48,17 @@ FORBIDDEN = [
     ('真的 auth key', re.compile(r'tskey-auth-[A-Za-z0-9]{8,}')),
     ('疑似令牌', re.compile(r'\b(?:ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})')),
 
+    # ---- 共享教材（KS，2026-11-27）----
+    # 文档/知识库 token 与租户域名、租户 key 都是内部标识：它们能定位到具体企业/具体文档。
+    # 官方站点（open./www./accounts./applink.）是文档与排障日志里必须写的，放行；
+    # 租户自有域名形如 <tenant>.feishu.cn——这一种才是要拦的。
+    ('飞书文档 token', re.compile(r'doccn[A-Za-z0-9]{10,}')),
+    ('飞书知识库 token', re.compile(r'wikcn[A-Za-z0-9]{10,}')),
+    ('租户自有域名', re.compile(r'(?<![A-Za-z0-9.-])(?!(?:open|www|accounts|applink)\.)'
+                                        r'[A-Za-z0-9][A-Za-z0-9-]*\.feishu\.cn')),
+    ('tenant_key 数值', re.compile(r'tenant[_-]?key["\']?\s*[:=：]\s*["\']?\d{8,}')),
+    ('tenant_key 令牌', re.compile(r'tenant[_-]?key["\']?\s*[:=：]\s*["\']?[0-9a-z]{16}')),
+
 ]
 
 # 文档里作为**说明**出现的保留/示例值，不构成泄露
@@ -69,8 +80,13 @@ LOCAL_ONLY_MUST_BE_IGNORED = [
     'reviews/',                    # 本地评审产物
     'acceptance/',                 # 本地验收记录
     'var/',                        # 运行期状态
+    'var/candidates/',             # 知识挖掘候选（本机聊天提炼物 + 证据 id）
     '.env',                        # 本机凭据
     'config.json',                 # 本机 bridge 配置（target_open_id 等）
+    '*.dump',                      # KS 库全量备份（pg_dump -Fc，含共享教材正文与 owner_open_id）
+    'knowledge-state.json',        # 共享教材客户端降级状态（计数/时间戳，本机运行历史）
+    'knowledge-pending.jsonl',     # 待重放的 usage 计量（本机事件 + 教材 id）
+    'ks.sqlite3',                  # 历史占位：KS v1 用 PG，真出现就是误拷的旧快照
 ]
 
 
@@ -148,3 +164,32 @@ class WindowsScriptsKeepBom(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class NoSecretShapesInTrackedFiles(unittest.TestCase):
+    """进 git 的东西里不许出现"真密钥"形态（占位符如 tskey-auth-DEMO 不算）。"""
+
+    REAL_SHAPES = (
+        re.compile(r'tskey-(?:auth|api)-[A-Za-z0-9]{16,}'),
+        re.compile(r'ksenroll-[0-9a-f]{20,}'),
+        re.compile(r'sk-[A-Za-z0-9]{20,}'),
+    )
+
+    def test_tracked_files_contain_no_real_key_shapes(self):
+        tracked = subprocess.run(['git', 'ls-files'], cwd=REPO_ROOT, capture_output=True, text=True,
+                                 check=True).stdout.splitlines()
+        offenders = []
+        for relative in tracked:
+            path = REPO_ROOT / relative
+            try:
+                text = path.read_text(encoding='utf-8', errors='ignore')
+            except OSError:
+                continue
+            for shape in self.REAL_SHAPES:
+                for match in shape.finditer(text):
+                    value = match.group(0)
+                    # 占位符允许：全大写字母段 / 带 DEMO/TEST/SECRET/EXAMPLE 字样
+                    if any(tag in value.upper() for tag in ('DEMO', 'TEST', 'SECRET', 'EXAMPLE', 'XXX')):
+                        continue
+                    offenders.append('%s: %s' % (relative, value[:12] + '…'))
+        self.assertEqual(offenders, [], '被 git 跟踪的文件里出现真密钥形态：\n' + '\n'.join(offenders))

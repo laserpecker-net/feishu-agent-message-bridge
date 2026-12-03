@@ -1,20 +1,16 @@
 """精确命令表：**飞书里能对桥说的话，只有这张表里列出的那几个词**。
 
-为什么要有这张表（2026-11-17 主人拍板）：
+每个命令都像 Linux 命令一样有一条**中文 usage**（``用法`` 字段）：
+``[]`` 是可选参数、``<>`` 是必填参数。说明书、GUIDE、终端 ``feishu-bridge commands``
+全部从这一张表生成——**命令词只在这里定义一次**（主干是 ``COMMANDS``，旧写法在 ``aliases``）。
 
-* 说明书里的每一句都是**命令**，必须一个字不差；「停一下」「继续」这类口语说法
-  **不算**——它们不是命令，是聊天。命令与聊天的边界必须是一条直线，不能由模型去猜。
-* 所以判定是**确定性字符串匹配**（:func:`match`），不经过任何模型推断；
-  说明书正文（:mod:`bridge.help`）也从这张表生成，杜绝「说明书写了 A、代码只认 B」。
+为什么是确定性字符串匹配（``match``）而不是让模型猜：命令与聊天的边界必须是一条直线。
+「停一下」这类口语**不是命令**，只回一句引导语，绝不执行（2026-11-17 主人拍板）。
 
-三个入口只在这里定义一次：
-
-1. :data:`COMMANDS` —— 命令原文与它做什么（说明书逐字引用它）；
-2. :func:`match` —— 一条消息是不是命令、是哪一条；
-3. :func:`looks_like_command` —— 不是精确命令、但明显在喊它（用来回一句"命令要精确"）。
-
-``下班`` / ``上班`` 的判定复用 :mod:`bridge.hold`（挂起逻辑只有那一份实现），
-这里只负责把「同一个开关的两种说法」收进同一张表。
+2026-12-02 圆桌（3 个视角）后改名，目的是"字面看得懂"：
+``执行`` 拆成 ``批准``/``重试``（一词两义会串队列）、``记住：``→``记下``（冒号会吞掉自然说法）、
+``撤回``→``忘掉``（与 IM"撤回消息"撞词）、``清单``→``记忆``（与任务清单混）、``help``→``帮助``。
+**旧词全部保留为别名**（肌肉记忆/旧文档零成本），但判定逻辑只有这一份。
 """
 
 import re
@@ -24,117 +20,245 @@ from . import hold
 #: 提到某人时飞书塞进正文的占位符。
 _MENTION = re.compile(r'@_user_\d+')
 
-#: 命令原文 → 一条命令的四件事。**键就是主人要逐字发的那个词**，说明书照抄它。
+#: 句末标点容错：用户自然会打问号/感叹号（含全角）。只剥**一个**，不改变正文。
+_SPEAKABLE_END = '。！!.？?～~'
+
+#: 命令原文 → 一条命令的六件事。**键就是主人要逐字发的那个词**。
 #:
-#: ``what`` / ``when`` / ``example`` 是给说明书用的：主人要的是"什么时候用、长什么样"，
-#: 不是功能复述。写这三行时一律用日常词，别把系统词塞进来（说明书有禁用词门禁）。
+#: ``usage`` 是中文版 Linux usage（命令 + 两个空格 + 占位符；``[]`` 可选、``<>`` 必填）；``what``/``when``/``example``
+#: 是给说明书用的日常话；``aliases`` 是旧写法（只做**机械等价**：同一动作的旧词，
+#: 不做语义近似——「停一下」「记一下」这类永远不算命令）。
 COMMANDS = {
-    'help': {
+    '帮助': {
         'verb': 'help',
+        'usage': '帮助',
         'what': '再看一遍这份说明书。',
         'when': '忘了某个命令怎么用，或者想确认我现在按什么规矩办事。',
-        'example': '`help`',
-    },
-    '执行': {
-        'verb': 'execute',
-        'what': '批准那张等你点头的卡，把它推到「开始干」。',
-        'when': '你收到卡片、看完觉得没问题，又不想打字回「做」时。',
-        'example': '`执行`（只有一张待批）；`执行 2`（两张以上，挑第 2 张）',
+        'example': '`帮助`',
+        'aliases': ('help', 'HELP', '说明书'),
     },
     '状态': {
         'verb': 'status',
-        'what': '报一下我在不在跑、有没有下班、哪几张卡等你批（带编号）。',
+        'usage': '状态',
+        'what': '报一下我在不在跑、有没有下班、哪几张卡等你批（带卡号）。',
         'when': '你不确定我是不是还活着，或者想不起来有几件事卡在你这里时。',
         'example': '`状态`',
+        'aliases': (),
+    },
+    '批准': {
+        'verb': 'approve',
+        'usage': '批准  [任务卡片编号]',
+        'what': '批准等你点头的卡，把它推到「开始干」；卡号就是 `状态` 里 `#` 后面那个数，不写 = 只有一张时直接批。',
+        'when': '你收到卡片、看完觉得没问题，又不想打字回「做」时。',
+        'example': '`批准`（只有一张）；`批准 12`（状态里 `#12` 那张）',
+        'aliases': ('执行',),
+    },
+    '重试': {
+        'verb': 'retry',
+        'usage': '重试  [任务卡片编号]',
+        'what': '把一张卡住的活再派一次；卡号同 `状态` 里的 `#N`，不写 = 只有一张时直接重试。',
+        'when': '卡片上说"卡住了/要重试"，你把挡着的东西处理好之后。',
+        'example': '`重试`（只有一张）；`重试 7`（状态里 `#7` 那张卡住的活）',
+        'aliases': (),
+    },
+    '记下': {
+        'verb': 'remember',
+        'usage': '记下  <需要记忆的内容>',
+        'what': '记一条长期规矩（尖括号里是内容，空格后面直接写）。',
+        'when': '你希望我以后都按这个来，比如汇报口径、称呼、忌讳。',
+        'example': '`记下 汇报先给结论`',
+        'aliases': ('记住',),
+    },
+    '忘掉': {
+        'verb': 'revert',
+        'usage': '忘掉  [记忆条目名称]',
+        'what': '忘掉最近记的一条；给了名称就忘掉那一条（历史留着不删）。',
+        'when': '你发现我记错了，或者那条规矩不再适用。',
+        'example': '`忘掉`（最近一条）；`忘掉 汇报先给结论`（按名称）',
+        'aliases': ('撤回',),
+    },
+    '知识': {
+        'verb': 'knowledge_list',
+        'usage': '知识  [条数]',
+        'what': '列出已经入库（公司共享库）的知识，带来源；默认最新 10 条，最多 50 条。',
+        'when': '你想确认"这条到底进没进库"、或者看看最近都存了什么时。',
+        'example': '`知识`（最新 10 条）；`知识 30`（最新 30 条）',
+        'aliases': (),
+    },
+    '取消': {
+        'verb': 'cancel',
+        'usage': '取消  <任务卡片编号>',
+        'what': '放弃一张卡：待批的不批了，卡住的也不再重试（历史留在那里，不删）。',
+        'when': '这件事不做了、或者是你误发的；40 分钟后它会自己作废，不必等。',
+        'example': '`取消 12`',
+        'aliases': (),
+    },
+    '进度': {
+        'verb': 'progress',
+        'usage': '进度  [任务卡片编号]',
+        'what': '看一件事干到哪了：状态、最后一句回执、有没有在等你。不带卡号时列最近 5 张在干的活。',
+        'when': '长活跑了一阵没动静，想确认它还在动而不是卡死时。',
+        'example': '`进度`（最近在干的 5 张）；`进度 12`（只看 #12）',
+        'aliases': (),
+    },
+    '记忆': {
+        'verb': 'list',
+        'usage': '记忆',
+        'what': '列出现在生效的记忆条目。',
+        'when': '你想知道我到底记住了哪些规矩。',
+        'example': '`记忆`',
+        'aliases': ('清单',),
     },
     '上班': {
         'verb': 'release',
+        'usage': '上班',
         'what': '恢复接待：重新开始收消息、回话。',
         'when': '你下班前发过「下班」，现在回来了。',
         'example': '`上班`',
+        'aliases': (),
     },
     '下班': {
         'verb': 'hold',
+        'usage': '下班',
         'what': '停止收消息、不再回话；这段时间群里的事我不补。',
         'when': '你要去开会、下班、休假，不想我在这期间插话时。',
         'example': '`下班`',
-    },
-    '记住：': {
-        'verb': 'remember',
-        'what': '记一条，冒号后面接要说的话。',
-        'when': '你希望我以后都按这个来，比如汇报口径、称呼、忌讳。',
-        'example': '`记住：汇报先给结论`',
-    },
-    '撤回': {
-        'verb': 'revert',
-        'what': '撤回最近记的一条（历史留着不删）。',
-        'when': '你发现我记错了，或者那条规矩不再适用。',
-        'example': '`撤回`',
-    },
-    '清单': {
-        'verb': 'list',
-        'what': '列出现在生效的记忆条目。',
-        'when': '你想知道我到底记住了哪些规矩。',
-        'example': '`清单`',
+        'aliases': (),
     },
 }
 
-#: 带参数的命令（后面必须跟内容，否则不算命令）。
-PREFIX_COMMANDS = ('记住：', '记住:')
+#: 带**必填载荷**的命令前缀（载荷 = 空格/冒号后面的内容，不能为空）。
+PREFIX_COMMANDS = ('记下', '记住')
 
-#: 说明书里按这个顺序列命令。
-ADVERTISED = ('help', '执行', '状态', '上班', '下班', '记住：', '撤回', '清单')
+#: 说明书里按这个顺序列命令：先高频，最后帮助（Linux 的 help 也放最后）。
+ADVERTISED = ('状态', '批准', '重试', '取消', '进度', '记下', '忘掉', '记忆', '知识', '上班', '下班', '帮助')
 
-#: 看得出在喊它、但不是精确命令的说法。只用来回一句引导语，**绝不执行**。
+#: 「批准」「重试」之外的旧写法里允许的作用域词（``执行 待批 2`` 这类向后兼容）。
+_EXECUTE_SCOPES = ('待批', '批准', '卡', '卡住', 'blocked', '重试', '接着干')
+
+#: 看得出在喊它、但不是精确命令的说法（只回引导语，绝不执行）。
+#: 这里**不允许**出现任何"决定词"（做/不做/取消…）：那是审批答复，同词两义会因节流窗口产生两种结局。
 NEAR_MISS = frozenset((
     'stop', 'pause', 'resume', 'on', 'off',
-    '停一下', '停下', '暂停', '停', '继续', '恢复', '取消', '停下来',
+    '停一下', '停下', '暂停', '停', '继续', '恢复', '停下来',
     '下班了', '上班了', '下班吧', '上班吧', '下班了吗',
-    '帮助', '说明书', '怎么用', '状态呢', '状态如何', '现在什么状态',
-    '清单呢', '撤回一下', '撤回刚才那条', '记一下', '记住', '记住一下',
+    '帮助一下', '说明', '怎么用', '状态呢', '状态如何', '现在什么状态',
+    '记忆呢', '清单呢', '忘记', '忘掉一下', '撤回一下', '撤回刚才那条',
+    '记一下', '记下一下', '记住一下', '记住了',
 ))
-
-#: 不是命令时的统一引导语：只报**精确**命令，不给近似说法留口子。
-GUIDE = ('没听懂。命令要精确，一个字不差：\n'
-         '执行 / 状态 / 上班 / 下班 / 清单 / 撤回 / help\n'
-         '批第几张写「执行 2」；记东西用「记住：……」')
 
 
 def _clean(text):
-    """去掉 @ 占位符与首尾空白；句末只允许一个句号或感叹号。"""
+    """去掉 @ 占位符与首尾空白；句末只允许**一个**标点（含全角问号/感叹号）。"""
     value = _MENTION.sub('', text or '').strip()
-    value = value.strip()
-    for punctuation in ('。', '！', '.', '!'):
-        if value.endswith(punctuation):
-            value = value[:-1].strip()
-            break
+    if value and value[-1] in _SPEAKABLE_END:
+        value = value[:-1].strip()
     return value
+
+
+def _alias_index():
+    """旧写法 → 主词（``aliases`` 与主词都在同一张表里，不另起判定逻辑）。"""
+    index = {}
+    for word, entry in COMMANDS.items():
+        for alias in entry.get('aliases') or ():
+            index[alias] = word
+    return index
+
+
+def _remember_payload(value):
+    """``记下 <内容>`` / ``记下<内容>`` / 旧 ``记住：<内容>`` → 内容（空则 None）。"""
+    for word in PREFIX_COMMANDS:
+        if not value.startswith(word):
+            continue
+        rest = value[len(word):]
+        if rest.startswith((':', '：')):
+            rest = rest[1:]
+        rest = rest.strip()
+        return rest or None
+    return None
+
+
+def _approval_payload(value, word):
+    """``批准 2`` / ``批准`` / 旧 ``执行 待批 2`` → ``(动词, 参数)``。
+
+    新词各有唯一宾语：``批准`` 只指待批卡、``重试`` 只指卡住的活（编号不会串队列）。
+    旧 ``执行`` 保持原有兼容语义（待批优先），因为它只是别名、不参与广告。
+    """
+    rest = value[len(word):].strip()
+    if word == '执行':
+        if not rest:
+            return ('execute', None)
+        if rest.isdigit():
+            return ('execute', rest)
+    if not rest:
+        return ('approve' if word == '批准' else 'retry', None)
+    if rest.isdigit():
+        return ('approve' if word == '批准' else 'retry', rest)
+    head, _, tail = rest.partition(' ')
+    head, tail = head.strip(), tail.strip()
+    if head in _EXECUTE_SCOPES:
+        if tail and not tail.isdigit():
+            return None
+        scope = '待批' if head in ('待批', '批准', '卡') else '卡住'
+        return ('execute', '%s %s' % (scope, tail) if tail else scope)
+    return None
 
 
 def match(text):
     """是命令就返回 ``(动词, 参数)``，否则 ``None``。
 
-    只认精确词：去掉 @ 占位符、首尾空白与**一个**句末标点之后，必须与表里逐字相等。
-    ``记住：`` 与 ``执行`` 是唯一可能带参数的：前者冒号后必须有内容，后者后面可跟一个编号。
+    判定顺序（每一步都是确定性字符串比较）：
+    1. 带必填载荷的 ``记下 …`` / ``记住：…``；
+    2. ``批准`` / ``重试``（可带编号；旧 ``执行`` 另有一条向后兼容路径）；
+    3. 主词或别名**逐字相等**（``状态`` / ``记忆`` / ``忘掉`` / ``清单`` / ``help`` …）。
     """
     value = _clean(text)
     if not value:
         return None
-    for word in PREFIX_COMMANDS:
-        if value.startswith(word):
-            payload = value[len(word):].strip()
-            return ('remember', payload) if payload else None
-    # 「执行」：只认"执行"或"执行 <数字>"，别的写法（执行了 / 执行一下 / 执行 2 张）不算命令。
-    if value.startswith('执行'):
-        rest = value[len('执行'):].strip()
-        if not rest:
-            return ('execute', None)
-        return ('execute', rest) if rest.isdigit() else None
+    payload = _remember_payload(value)
+    if payload is not None:
+        return ('remember', payload)
+    for word in ('批准', '重试'):
+        if value == word or value.startswith(word + ' '):
+            return _approval_payload(value, word)
+    # 旧写法「执行 …」：只做**等价的向后兼容**，不再广告（新词见「批准」「重试」）。
+    if value == '执行' or value.startswith('执行 '):
+        return _approval_payload(value, '执行')
+    # 「取消 <卡号>」：必填卡号；「进度 [卡号]」：可选。
+    if value == '取消':
+        return None
+    if value.startswith('取消 '):
+        rest = value[len('取消'):].strip()
+        return ('cancel', rest) if rest.isdigit() else None
+    if value == '进度':
+        return ('progress', None)
+    if value.startswith('进度 '):
+        rest = value[len('进度'):].strip()
+        return ('progress', rest) if rest.isdigit() else None
+    # 「知识 <条数>」：可选参数（不给就最新 10 条）。
+    if value == '知识':
+        return ('knowledge_list', None)
+    if value.startswith('知识 '):
+        rest = value[len('知识'):].strip()
+        if rest.isdigit():
+            return ('knowledge_list', rest)
+        return None
+    # 「忘掉 <名称>」：可选参数（LM 语义：给名称就按名称，不给就是最近一条）。
+    for word in ('忘掉', '撤回'):
+        if value == word:
+            return ('revert', None)
+        if value.startswith(word + ' '):
+            name = value[len(word):].strip()
+            return ('revert', name) if name else ('revert', None)
     lowered = value.lower()
-    entry = COMMANDS.get(value) or COMMANDS.get(lowered)
-    if entry is not None and entry['verb'] != 'remember':
-        # 「上班」「下班」也在这张表里（verb 是 release / hold）：命令只有这两个词，
-        # 不再有「挂起/恢复/on/off」这类同义词（2026-11-18 主人拍板：命令必须精确）。
+    word = value if value in COMMANDS else _alias_index().get(value)
+    if word is None:
+        word = _alias_index().get(lowered) or (lowered if lowered in COMMANDS else None)
+    if word is not None:
+        entry = COMMANDS[word]
+        if entry['verb'] == 'remember':
+            # 「记住」不带内容 → 不算命令（否则"记住"两个字会吞掉一句闲聊）。
+            return None
         return (entry['verb'], None)
     return None
 
@@ -147,28 +271,38 @@ def looks_like_command(text):
     lowered = value.lower()
     if lowered in NEAR_MISS or value in NEAR_MISS:
         return True
-    # 命令词打头但后面跟了别的东西（如「下班了」「记住」没写内容）。
-    for word in ('下班', '上班', '状态', '清单', '撤回', '记住', 'help', '执行'):
+    prefixes = ('下班', '上班', '状态', '记忆', '忘掉', '记下', '记住', '帮助', 'help', '执行',
+                '批准', '重试', '清单', '撤回')
+    for word in prefixes:
         if (value.startswith(word) or lowered.startswith(word)) and len(value) <= 24:
             return True
     return False
 
 
 def guide():
-    """不精确时的回答（终端与飞书同一份）。"""
-    return GUIDE
+    """不精确时的回答（终端与飞书同一份，**从 ADVERTISED 生成**）。"""
+    words = []
+    for word in ADVERTISED:
+        words.append(COMMANDS[word]['usage'])
+    return ('没听懂。命令要精确，一个字不差（用法：[]=可选，<>=必填）：\n'
+            + ' / '.join(words)
+            + '\n比如「批准 2」批第 2 张卡；记东西用「记下 汇报先给结论」')
+
+
+#: 兼容旧名字（有些调用方/测试直接引用 GUIDE）。
+GUIDE = guide()
 
 
 def table_lines():
-    """说明书里的命令表：每条命令四行，**逐字照** :data:`COMMANDS`。
+    """说明书里的命令表：每条命令**以 usage 开头**，再写做什么/什么时候用/示例。
 
-    四行是主人 2026-11-18 拍板的格式：光说"做什么"不够，还要"什么时候用"和"示例"，
-    否则命令表和词典没区别。命令行 ``feishu-bridge commands`` 也用这一份。
+    2026-12-02 改版（主人要求）：每个命令像 Linux 命令一样有一条中文 usage，
+    ``[]`` 可选、``<>`` 必填；说明书、终端 ``feishu-bridge commands`` 都用这一份。
     """
     lines = []
     for word in ADVERTISED:
         entry = COMMANDS[word]
-        lines.append('- ' + word)
+        lines.append('- ' + entry['usage'])
         lines.append('  做什么：' + entry['what'])
         lines.append('  什么时候用：' + entry['when'])
         lines.append('  示例：' + entry['example'])

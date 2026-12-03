@@ -1,0 +1,147 @@
+# -*- coding: utf-8 -*-
+"""一键安装包（双击就装）：打包器本身要有判据——入口、密钥权限、zip 里的可执行位。"""
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_builder():
+    spec = importlib.util.spec_from_file_location('onboard_bundle', ROOT / 'tools' / 'make-onboard-bundle.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class OnboardBundleTests(unittest.TestCase):
+    def setUp(self):
+        self.builder = load_builder()
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.authkey = base / 'authkey'
+        self.token = base / 'enroll.token'
+        self.secret = base / 'bot-app-secret'
+        self.authkey.write_text('tskey-auth-DEMO\n')
+        self.token.write_text('ksenroll-DEMO\n')
+        self.secret.write_text('secret\n')
+        for path in (self.authkey, self.token, self.secret):
+            path.chmod(0o600)
+        self.out = base / 'bundles'
+
+    def build(self, **overrides):
+        params = dict(label='colleague-01', name='某人', ks_host='ks.example.ts.net',
+                      authkey_file=self.authkey, enroll_token_file=self.token,
+                      out_dir=self.out, identity_mode='bot', bot_app_id='cli_demo',
+                      bot_open_id='ou_x', owner_open_id='ou_x',
+                      bot_app_secret_file=self.secret)
+        params.update(overrides)
+        return self.builder.build_bundle(**params)
+
+    def test_bundle_has_both_entries_and_the_config(self):
+        result = self.build()
+        archive = Path(result['archive'])
+        self.assertTrue(archive.exists())
+        names = zipfile.ZipFile(archive).namelist()
+        joined = '\n'.join(names)
+        self.assertIn('开始安装.command', joined)
+        self.assertIn('开始安装.cmd', joined)
+        self.assertIn('start-install.ps1', joined)
+        self.assertIn('onboard.json', joined)
+        self.assertIn('install.py', joined)
+        config = result['config']
+        self.assertEqual(config['label'], 'colleague-01')
+        self.assertEqual(config['enroll_url'], 'http://ks.example.ts.net:8478')
+        self.assertEqual(config['tailnet_tag'], 'tag:feishu-kb-client')
+
+    def test_command_entry_is_executable_inside_the_zip(self):
+        result = self.build()
+        with zipfile.ZipFile(result['archive']) as zf:
+            info = next(item for item in zf.infolist() if item.filename.endswith('开始安装.command'))
+        mode = (info.external_attr >> 16) & 0o777
+        self.assertEqual(mode, 0o755, '解压后没有 +x 就双击没反应')
+
+    def test_secrets_are_600_in_the_staging_copy(self):
+        # 直接调用内部写文件函数，确认权限纪律（zip 里的权限另有用例）
+        folder = Path(self.temp.name) / 'secret-check'
+        folder.mkdir()
+        target = self.builder.write_secret(folder / 'authkey', self.authkey)
+        self.assertEqual(Path(target).stat().st_mode & 0o777, 0o600)
+
+    def test_windows_entry_supports_dry_run(self):
+        self.assertIn('param([switch]$DryRun)', self.builder.WIN_PS1)
+        self.assertIn('[dry-run]', self.builder.WIN_PS1)
+
+    def test_mac_entry_passes_tailnet_and_enroll_flags(self):
+        for flag in ('--tailnet-join', '--tailnet-authkey-file', '--tailnet-ks-host',
+                     '--enroll', '--enroll-token-file', '--tailnet-tag'):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, self.builder.MAC_ENTRY)
+
+
+class BundleSecretHygieneTests(unittest.TestCase):
+    """一键包里含密钥：产物与输入**都不许**落在仓库里（代码约束，不只靠 .gitignore）。"""
+
+    def setUp(self):
+        self.builder = load_builder()
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.authkey = base / 'authkey'
+        self.token = base / 'enroll.token'
+        self.authkey.write_text('tskey-auth-DEMO\n')
+        self.token.write_text('ksenroll-DEMO\n')
+        self.authkey.chmod(0o600)
+        self.token.chmod(0o600)
+
+    def test_output_inside_the_repository_is_refused(self):
+        with self.assertRaises(RuntimeError) as caught:
+            self.builder.build_bundle(label='x', name='', ks_host='ks.example.ts.net',
+                                      authkey_file=self.authkey,
+                                      enroll_token_file=self.token,
+                                      out_dir=ROOT / 'var' / 'bundles')
+        self.assertIn('仓库外', str(caught.exception))
+
+    def test_secret_input_inside_the_repository_is_refused(self):
+        inside = ROOT / 'var' / 'fake.authkey'
+        inside.parent.mkdir(parents=True, exist_ok=True)
+        inside.write_text('tskey-auth-DEMO\n')
+        inside.chmod(0o600)
+        try:
+            with self.assertRaises(RuntimeError) as caught:
+                self.builder.build_bundle(label='x', name='', ks_host='ks.example.ts.net',
+                                          authkey_file=inside,
+                                          enroll_token_file=self.token,
+                                          out_dir=Path(self.temp.name) / 'out')
+            self.assertIn('仓库外', str(caught.exception))
+        finally:
+            inside.unlink(missing_ok=True)
+
+    def test_gitignore_covers_the_secret_shapes(self):
+        text = (ROOT / '.gitignore').read_text(encoding='utf-8')
+        for pattern in ('*.authkey', '*.enroll.token', 'feishu-onboard-*.zip', 'miner.env'):
+            with self.subTest(pattern=pattern):
+                self.assertIn(pattern, text)
+
+
+class PublicRepoDocTests(unittest.TestCase):
+    """公开仓库的口径要在文档里说清楚（AGENT-INSTALL + docs/public-repo）。"""
+
+    def test_agent_install_doc_lists_the_five_checks_and_secret_rules(self):
+        text = (ROOT / 'AGENT-INSTALL.md').read_text(encoding='utf-8')
+        for needle in ('tailnet status', 'healthz', 'knowledge list', 'doctor --assert',
+                       'bot-acceptance', '不要 commit', '不要用 sudo'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)
+
+    def test_public_repo_doc_names_where_each_secret_lives(self):
+        text = (ROOT / 'docs' / 'public-repo.md').read_text(encoding='utf-8')
+        for needle in ('tailscale-api-token', 'authkey', 'enroll', 'miner.env',
+                       'test_repo_hygiene'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)

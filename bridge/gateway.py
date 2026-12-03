@@ -25,7 +25,7 @@ import secrets
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from . import memory
+from . import claim
 from .events_view import event_view, parse_payload
 from .store import Store, reply_uuid
 
@@ -394,23 +394,11 @@ class Gateway:
                                'consumer %s is not registered; run events register first' % consumer)
         except ValueError as error:
             raise GatewayError(400, 'bad_request', str(error))
-        # 与 CLI 的 claim 同一套语义：每条事件按自己的正文检索教材（不共用一块全量），
-        # 并把"这一轮注入了哪几条"落到事件行上（归因要用 claim 那一刻的事实）。
-        views = []
-        for event in claimed:
-            block = self._teachings_for(event)
-            if block.get('enabled'):
-                self.store.set_event_used_ids(event['id'], block.get('used_ids') or [])
-            views.append(event_view(event, with_token=True, teachings=block))
+        # 教材注入的唯一实现在 bridge/claim.py（与 CLI 的 `events claim` 是同一段代码）：
+        # 每条事件按自己的正文检索，并把"这一轮注入了哪几条"落到事件行上。
+        views = claim.attach_teachings(self.store, self.home, claimed, now)
         return 200, {'ok': True, 'consumer': consumer, 'now': now, 'count': len(claimed),
                      'events': views}
-
-    def _teachings_for(self, event):
-        payload = parse_payload(event['payload'])
-        text = payload.get('text') if isinstance(payload, dict) else ''
-        if not isinstance(text, str):
-            text = ''
-        return memory.retrieve(self.home, text)
 
     def _ack(self, event_id, payload):
         consumer = _str_field(payload, 'consumer')

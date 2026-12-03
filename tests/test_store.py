@@ -330,17 +330,34 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(claimed), 30)
         self.assertEqual(len(set(claimed)), 30)
 
-    def test_claim_never_stamps_dispatch_and_predispatch_failures_stay_retryable(self):
+    def test_predispatch_failures_are_bounded_and_never_become_unknown(self):
+        """没派发过的失败可以重试，但**有上限**；到顶升 needs_attention，绝不当成 outcome_unknown。
+
+        为什么要有上限（2026-11-30 圆桌 P1）：``retry_wait`` 属于阻塞集，无上限时一句 say 的
+        持续失败会永久饿死同一条消息的终回复。也不能升成 ``outcome_unknown``——那是"可能已发出"，
+        而这里根本没派发过。
+        """
         self.outgoing()
         now = 14
-        for _ in range(60):
+        cap = Store.MAX_SEND_ATTEMPTS
+        for _ in range(cap - 1):
             job = self.store.claim_outbox(now, 10)
+            self.assertIsNotNone(job)
             self.assertIsNone(job['first_send_at'])
-            self.assertTrue(self.store.fail_outbox(_row(self.store, 'm1'), job['attempt_id'], now + 1, 'offline', 0))
+            self.assertTrue(self.store.fail_outbox(_row(self.store, 'm1'), job['attempt_id'],
+                                                   now + 1, 'offline', 0))
             now += 60
-        self.store.recover(now + 1000000)
-        self.assertEqual(self.store.get_outbox_by_inbox('m1')['state'], 'retry_wait')
-        self.assertNotEqual(self.store.get_message('m1')['state'], 'needs_attention')
+        self.assertEqual(self.store.get_outbox_by_inbox('m1')['state'], 'retry_wait',
+                         '上限内仍然可重试')
+        job = self.store.claim_outbox(now, 10)
+        self.assertIsNotNone(job)
+        self.assertTrue(self.store.fail_outbox(_row(self.store, 'm1'), job['attempt_id'],
+                                               now + 1, 'offline', 0))
+        row = self.store.get_outbox_by_inbox('m1')
+        self.assertEqual(row['state'], 'needs_attention', '到顶必须交给人工，不能无限重试')
+        self.assertNotEqual(row['state'], 'outcome_unknown', '没派发过就不是"结果未知"')
+        # 终回复放弃时必须让**人**看见（inbox 升 needs_attention 是对的；这里只钉住"不是静默丢"）
+        self.assertEqual(self.store.get_message('m1')['state'], 'needs_attention')
 
     def test_dispatch_mark_fences_and_only_then_starts_uncertain_window(self):
         self.outgoing()
@@ -1043,3 +1060,37 @@ class MigrationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class OutboxUuidTests(unittest.TestCase):
+    """飞书 `uuid` 上限 50 字符（2026-12-02 真机：54 被拒 → 命令回执静默丢失）。"""
+
+    def test_long_or_odd_uuids_are_normalised_stably(self):
+        from bridge.store import Store
+        long_key = 'cmd:om_x100b7fcbbd54c0a8df7885dbb9d5499:knowledge_list'   # 54
+        safe = Store.safe_outbox_uuid(long_key)
+        self.assertEqual(len(safe), 40)
+        self.assertEqual(safe, Store.safe_outbox_uuid(long_key))
+        self.assertEqual(Store.safe_outbox_uuid('a b c'), Store.safe_outbox_uuid('a b c'))
+
+    def test_short_valid_uuids_are_kept_as_is(self):
+        from bridge.store import Store
+        for value in ('ack:om_x1', 'help:om_x:1', 'd33e23ec675c400a2cee02f772f46b6332eab037'):
+            with self.subTest(value=value):
+                self.assertEqual(Store.safe_outbox_uuid(value), value)
+
+    def test_announce_with_too_long_a_uuid_still_stores_a_sendable_one(self):
+        import tempfile
+        from pathlib import Path
+        from bridge.store import Store
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(str(Path(folder) / 'state.sqlite3'))
+            try:
+                result = store.announce(
+                    1796200000.0, '知识回执', chat_id='oc_x',
+                    uuid='cmd:om_x100b7fcbbd54c0a8df7885dbb9d5499:knowledge_list')
+                row_id = result['row_id']
+                row = store.get_outbox(row_id)
+                self.assertLessEqual(len(row['uuid']), Store.MAX_OUTBOX_UUID)
+            finally:
+                store.close()

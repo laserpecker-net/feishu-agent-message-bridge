@@ -1,0 +1,36 @@
+[Unit]
+Description=Feishu personal message bridge (@UNIT_NAME@, WSL2 system scope)
+After=network-online.target
+Wants=network-online.target
+# 单用户桥：崩溃就重试，不躺下等人（由 Windows 侧 holder 保证发行版不被回收）
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+ExecStart=@HOME@/.feishu-personal-agent/bin/feishu-bridge foreground
+Restart=always
+RestartSec=5
+WorkingDirectory=@HOME@/.feishu-personal-agent
+Environment=HOME=@HOME@
+Environment=USER=@USER@
+Environment=LANG=en_US.UTF-8
+Environment=PATH=@HOME@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
+# 不写 __pycache__：release 目录必须保持只读可复算（CONTRACTS §release）。
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
+StandardOutput=append:@HOME@/.feishu-personal-agent/bridge.stdout.log
+StandardError=append:@HOME@/.feishu-personal-agent/bridge.stderr.log
+
+# 加固：不新增特权 / 私有 tmp / 系统目录只读 / 收窄内核面
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -187,7 +187,8 @@ class TeachLogTests(unittest.TestCase):
             self.add(text='准则 %d' % index, mid='om_%d' % index)
         with self.assertRaises(ValueError) as caught:
             self.add(text='第 201 条', mid='om_over')
-        self.assertIn('撤回 t-0005', str(caught.exception))
+        # 只教命令词，不让主人背条目号（条目号是内部 id，回执里才会出现）
+        self.assertIn('「忘掉」', str(caught.exception))
 
     def test_read_config_missing_is_disabled_and_corrupt_is_flagged(self):
         self.assertEqual(teach.read_config(self.home), {})

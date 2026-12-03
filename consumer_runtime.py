@@ -39,7 +39,9 @@ skills/feishu-bridge-consumer-remote.
 """
 
 import argparse
+import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -60,16 +62,49 @@ from consumer_safety import capabilities_report, finalize_reply, require_posix_r
 POLL_SECONDS = 5
 LEASE_SECONDS = 600
 # The Agent adapter must enforce its own timeout and cancel child processes.
+#: **基线**预算（不是硬上限）：真正用多少秒由 :func:`answer_budget` 按事件剩余窗口算。
 AGENT_TIMEOUT_SECONDS = 240
+#: 自适应预算的上下限。窗口宽裕时最多给 420 秒——240 秒硬砍会把"查了三个文档还没说完"的
+#: 回答直接扔掉（dsh-im 的做法也是先把预算按真实窗口放宽，再谈超时后补发）。
+ANSWER_MIN_SECONDS = 120.0
+ANSWER_MAX_SECONDS = 420.0
+#: 超时后最多再换几次窗口（"延迟交付"）。总尝试 = 1 + 这个数。
+#: 3 次 × 约 7 分钟 ≈ 20 分钟；再多就不值得了——那时候本人更该看到"没答上"而不是无限等。
+MAX_TIMEOUT_RETRIES = 2
+#: 同一条回复提交连续失败多少次就放弃（journal 会一直排在最前，否则会饿死整台消费者）。
+MAX_SUBMIT_FAILURES = 3
+
+#: 提交阶段**回复本身**要留的命令预算（list/status 各一次 + reply）。其余动作（教材/提醒/
+#: 卡片/派活）是可选的收尾，时间不够时按下面的 `_skip_optional_actions` 跳过——不能拿它们
+#: 去抬高开跑门槛，否则"窗口只剩 250 秒"会被直接判来不及（2026-11-30 圆桌 P1）。
+SUBMIT_RESERVE_COMMANDS = 3
+
+#: 提交阶段的**可选**动作：时间不够就先保回复，这些另找机会（也会在回执里说一声）。
+OPTIONAL_ACTION_KEYS = ('teach', 'teach_revert', 'remind', 'remind_cancel',
+                        'task_card', 'direct_work')
+
+#: 回话端的静默看门狗（秒）：连续这么久没有任何进展事件就判它卡住，0 = 关。
+#: 与干活端的 `workbench.STALL_SECONDS` 是同一套语义，只是回话预算小、阈值也小。
+ANSWER_IDLE_SECONDS = 180.0
 COMMAND_TIMEOUT_SECONDS = 20
 WORKSPACE_ENV = 'FEISHU_CONSUMER_WORKSPACE'
 #: 收到之后多久还没答完，就先应一声（快问快答不打扰：15 秒内答完就一句话都不多发）。
 SLOW_ACK_SECONDS = 15.0
-#: 再久一点报一次进度（**只报一次**，不刷屏）：人至少知道它卡在哪，而不是一片安静。
-SLOW_PROGRESS_SECONDS = 180.0
+#: 再多久报第一句进度。**60 秒**而不是 180：回话预算只有 240 秒（`AGENT_TIMEOUT_SECONDS`），
+#: 180 秒才出声等于整段路程只有一声，人还是以为它挂了（2026-11-19 真机四分钟安静那次就是）。
+SLOW_PROGRESS_SECONDS = 60.0
+#: 之后每隔多久续报一句（同一条消息上"原地刷新"只有在能改消息的渠道才有；这里是纯文本，
+#: 只能再发一句，所以靠"少而准"：一句里带已经过去多久、卡在哪一步）。
+SLOW_HEARTBEAT_SECONDS = 60.0
+#: **一共最多说几条**（含"收到"那一句）。上限存在的理由和 `bridge/notify.py` 一样：
+#: 宁可少说一条，也不能把群刷成进度条。条数必须与预算匹配：15 + (N-1)×60 ≥
+#: `ANSWER_MAX_SECONDS` 附近，否则长预算的后半段又变成一片安静（测试钉住这条不等式）。
+SLOW_MAX_NOTICES = 7
 #: 两句都走 outbox（唯一出口），文案是人话（禁系统词，见 bridge/report.speakable 同一份表）。
 SLOW_ACK_TEXT = '收到，我先看一下，稍等'
 SLOW_PROGRESS_TEXT = '还在看，卡在「%s」，有结果我马上回'
+#: 续报：把"已经过去多久"说出来，人才能判断是慢还是卡死。
+SLOW_HEARTBEAT_TEXT = '还在看（%d 分钟），卡在「%s」，有结果我马上回'
 SLOW_PROGRESS_FALLBACK = '等模型回话'
 
 
@@ -83,30 +118,40 @@ def _bridge_workbench():
 
 
 class SlowNotice:
-    """答得慢的时候：先应一声，再报一次进度。
+    """答得慢的时候：先应一声，报一句进度，然后**按静默续报**（dsh-im 的静默心跳）。
 
     为什么要有它：2026-11-19 真机，主人 17:26 发消息、17:30 才收到回复，中间群里四分钟
     一片安静——他以为桥挂了。事实是它在真查东西。**沉默和死亡在群里长得一模一样。**
 
-    两条边界（都是为了"别吵"）：
+    三条边界（前三者都是为了"别吵"）：
 
     * 15 秒内答完 → 一个多余的字都不发（快问快答不能被"收到"污染）；
-    * 只报一次进度，不循环刷屏；reply 已经进 outbox 之后绝不再补话。
+    * 每条提醒之间的等待都是"静默计时"：一有动静（``finished()``）立刻退出，不追赶补发；
+    * **总条数有上限**（``SLOW_MAX_NOTICES``，含"收到"那句），到顶就安静等结果；
+    * reply 已经进 outbox 之后绝不再补话。
+
+    能改消息的渠道可以"原地刷新"同一条进度；这里是纯文本，只能续发。所以续报里带上
+    "已经过去多久"——人靠这个判断"是慢还是卡死"，比再发一句"还在看"有用。
     """
 
     def __init__(self, call, name, event, *, ack_seconds=None, progress_seconds=None,
-                 text_ack=None, text_progress=None):
+                 heartbeat_seconds=None, max_notices=None,
+                 text_ack=None, text_progress=None, text_heartbeat=None):
         self.call = call
         self.name = name
         self.event = event
         self.ack_seconds = SLOW_ACK_SECONDS if ack_seconds is None else ack_seconds
         self.progress_seconds = SLOW_PROGRESS_SECONDS if progress_seconds is None else progress_seconds
+        self.heartbeat_seconds = SLOW_HEARTBEAT_SECONDS if heartbeat_seconds is None else heartbeat_seconds
+        self.max_notices = SLOW_MAX_NOTICES if max_notices is None else max_notices
         self.text_ack = SLOW_ACK_TEXT if text_ack is None else text_ack
         self.text_progress = SLOW_PROGRESS_TEXT if text_progress is None else text_progress
+        self.text_heartbeat = SLOW_HEARTBEAT_TEXT if text_heartbeat is None else text_heartbeat
         payload = event.get('payload') if isinstance(event.get('payload'), dict) else {}
         self.inbox_id = payload.get('message_id')
         self._done = threading.Event()
         self._thread = None
+        self._started = time.monotonic()
 
     # ---- 生命周期 -------------------------------------------------------
     def start(self):
@@ -136,11 +181,30 @@ class SlowNotice:
             return
         if not self._say('ack:%s' % self.inbox_id, self.text_ack):
             return
+        sent = 1  # 已经说出去几条（含"收到"）
         if not self._wait(max(0.0, self.progress_seconds - self.ack_seconds)):
             return
+        if not self._say('progress:%s' % self.inbox_id, self.text_progress % self._step()):
+            return
+        sent += 1
+        index = 0
+        while sent < self.max_notices:
+            if not self._wait(self.heartbeat_seconds):
+                return
+            index += 1
+            if not self._say('heartbeat:%s:%d' % (self.inbox_id, index),
+                             self.text_heartbeat % (self._minutes(), self._step())):
+                return
+            sent += 1
+
+    def _step(self):
+        """进度里的"卡在哪一步"：读工作台黑板；取不到就用一句人话兜底。"""
         workbench = _bridge_workbench()
-        step = workbench.last_step_text(SLOW_PROGRESS_FALLBACK) if workbench else SLOW_PROGRESS_FALLBACK
-        self._say('progress:%s' % self.inbox_id, self.text_progress % step)
+        return workbench.last_step_text(SLOW_PROGRESS_FALLBACK) if workbench else SLOW_PROGRESS_FALLBACK
+
+    def _minutes(self):
+        """已经过去多少分钟（至少 1：第一声续报不该说"0 分钟"）。"""
+        return max(1, int(round((time.monotonic() - self._started) / 60.0)))
 
     def _say(self, external_uuid, text):
         """发一条 `say`（走 outbox）。发不出去只返回 False，绝不抛给主流程。"""
@@ -285,15 +349,36 @@ def command(binary, home, args, body=None):
 
 
 def current_event(call, name, event):
-    """Never use an old claim token after another consumer has reclaimed it."""
+    """Never use an old claim token after another consumer has reclaimed it.
+
+    先看最近 200 条（一次调用、常见情况都在这），**扫不到再按 id 精确定位**：
+    积压超过 200 条时，刚领到的那条可能排在窗口外，只按列表判断会把它误判成
+    "别人的/丢了租约"→ 已生成的答案被丢弃并重新生成，还不发任何通知（2026-11-30 圆桌 P1）。
+    """
+    def matches(row):
+        if not (row.get('id') == event['id'] and row.get('consumer') == name and
+                row.get('claim_token') == event['claim_token']):
+            return None
+        if row.get('state') == 'done':
+            return row
+        if row.get('state') == 'leased' and row.get('lease_until', 0) > time.time():
+            return row
+        return None
+
     listing = call(['list', '--consumer', name, '--limit', '200'])
     for row in listing.get('events', []):
-        if (row.get('id') == event['id'] and row.get('consumer') == name and
-                row.get('claim_token') == event['claim_token']):
-            if row.get('state') == 'done':
-                return row
-            if row.get('state') == 'leased' and row.get('lease_until', 0) > time.time():
-                return row
+        found = matches(row)
+        if found is not None:
+            return found
+    # 窗口外：按 id 精确问一次（旧 bridge 不认 --event 时这一步会报错，按"没找到"处理）
+    try:
+        precise = call(['list', '--consumer', name, '--event', str(event['id'])])
+    except Exception:  # noqa: BLE001 - 老 CLI 没这个参数：退回"只用窗口"的老行为
+        return None
+    for row in precise.get('events', []):
+        found = matches(row)
+        if found is not None:
+            return found
     return None  # Bounded lookup fails closed.
 
 
@@ -304,6 +389,34 @@ def attempt_path(state, event):
             any(char not in '0123456789abcdef' for char in token)):
         raise ValueError('Invalid event identity')
     return state / str(event_id) / token / 'attempt.json'
+
+
+def answer_budget(remaining):
+    """这次回话能用多少秒：窗口剩余减掉三条命令的预算，再夹在 ``[MIN, MAX]`` 之间。
+
+    为什么不再用固定的 240 秒（借 dsh-im 的"预算跟着真实窗口走"）：
+    * 窗口宽裕时（默认 600 秒），240 秒会**主动**把还来得及答完的活砍掉；
+    * 窗口紧张时（消息在队列里等了很久），固定的 240 秒又会撑到窗口外，交不出回复。
+    同一段代码两头都不对——所以预算必须是"剩余窗口的函数"，不是一个常数。
+    """
+    room = float(remaining) - SUBMIT_RESERVE_COMMANDS * COMMAND_TIMEOUT_SECONDS
+    return max(ANSWER_MIN_SECONDS, min(ANSWER_MAX_SECONDS, room))
+
+
+def _ask(generate, payload, event, stop_event, budget):
+    """把预算交给适配器；**老签名的适配器照旧能用**（它是给别人抄的模板，不能一刀切）。
+
+    为什么用签名探测而不是 try/except TypeError：适配器内部抛的 TypeError 会被误当成
+    "它不支持新参数"而静默降级——那种 bug 极其难查。
+    """
+    try:
+        parameters = inspect.signature(generate).parameters
+    except (TypeError, ValueError):  # 内建/包装对象没有签名：按老签名调
+        return generate(payload, event, stop_event)
+    if 'timeout' in parameters:
+        return generate(payload, event, stop_event, timeout=budget,
+                        idle_timeout=ANSWER_IDLE_SECONDS)
+    return generate(payload, event, stop_event)
 
 
 def remaining_seconds(call, event, current):
@@ -318,8 +431,22 @@ def remaining_seconds(call, event, current):
     if (isinstance(timeout, bool) or not isinstance(timeout, int) or
             not 60 <= timeout <= 86400):
         raise ValueError('Invalid external reply timeout')
-    return min(float(event['created_at']) + timeout,
-               float(current['lease_until'])) - time.time()
+    window = float(event['created_at']) + timeout
+    # 事件已经 `done`（回复已提交、只是 journal 没写 receipt）时 `lease_until` 是 NULL；
+    # 以前直接 float(None) → TypeError 逃出主循环 → 进程崩溃重启循环，一条新消息都不再处理
+    # （2026-12-01 圆桌 P0）。
+    lease_value = current.get('lease_until')
+    if not isinstance(lease_value, (int, float)):
+        return 0.0
+    lease = float(lease_value)
+    left = min(window, lease) - time.time()
+    if left > 0:
+        return left
+    # 窗口已经过去，但**这条事件是重试**（刚领到的新租约）：把租约剩余时间当新窗口。
+    # 这就是"延迟交付"：答案晚一点到，总比从来没有强（2026-12-01）。
+    # 不这样做的话，重试第一秒就会算出负数 → 立刻 InsufficientTime → 白重试一次。
+    retry_left = lease - time.time()
+    return retry_left if retry_left > 0 else left
 
 
 def escalation_body(ask, answer, payload):
@@ -419,6 +546,9 @@ def action_receipts(record):
     """
     lines = []
     dropped = record.get('dropped') or []
+    if record.get('actions_skipped'):
+        # 时间不够时跳过的可选动作也要说出来：宁可少做，不可假装做了。
+        lines.append('· 这次时间不够，教材／提醒／卡片这几步收尾没做（正文照发）。')
     if 'teach' in dropped:
         lines.append('· 没记上：判断出的记忆类型或正文不合规 —— 这句没生效。')
     elif record.get('teach'):
@@ -426,7 +556,7 @@ def action_receipts(record):
         entry_id = teach_result.get('id')
         if teach_result.get('ok') and entry_id:
             name = teach_result.get('name') or entry_id
-            lines.append('· 记在「%s」· %s ｜ 觉得不对，照平时那样 @ 我，说「撤回 %s」'
+            lines.append('· 记在「%s」· %s ｜ 觉得不对，照平时那样 @ 我，说「忘掉 %s」'
                          % (teach_result.get('label') or '记忆', name, name))
         else:
             lines.append('· 没记上：%s —— 这句没生效，要重试就把这句话再发一遍。'
@@ -526,6 +656,46 @@ def draft_card(call, event, card):
         return {'ok': False, 'error': '%s: %s' % (type(error).__name__, str(error)[:200])}
 
 
+def _timeout_counter_path(state, event_id):
+    return Path(state) / 'timeouts' / ('%s.json' % int(event_id))
+
+
+def _bump_timeout_count(state, event_id):
+    """按 event id 累加"超时次数"（跨 claim_token 稳定）。返回累加后的值。"""
+    path = _timeout_counter_path(state, event_id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        current = int(json.loads(path.read_text()).get('count') or 0)
+    except (OSError, ValueError, TypeError):
+        current = 0
+    current += 1
+    atomic_json(path, {'event_id': int(event_id), 'count': current})
+    return current
+
+
+def _is_timeout(error):
+    """这个异常是不是"时间不够"（`consumer_safety.AgentTimeout`）？
+
+    只认类型、不匹配字符串：适配器可能包一层，但类型会跟着走。
+    """
+    try:
+        from consumer_safety import AgentTimeout
+    except Exception:  # noqa: BLE001 - 老副本没有这个类型：退回字符串判据
+        text = ('%s' % (error,)).lower()
+        return 'timed out' in text or 'stalled' in text
+    return isinstance(error, AgentTimeout)
+
+
+def _late_notice(call, event, attempt):
+    """超时重试时说一句"还在想"（私聊本人，走 notify 的去重与小时上限）。"""
+    try:
+        call(['notify', '--dedupe-key', 'late:%s:%d' % (event['id'], attempt)],
+             body='这条比平时想得久，我换个窗口接着想（第 %d 次重试）；想好了直接回你，不用再问。'
+                  % attempt)
+    except Exception:  # noqa: BLE001 - 进度通知失败不能影响重试
+        pass
+
+
 def notice_failure(call, event, reason):
     """答不上来时提醒本人；这类通知是尽力而为，失败不能影响 fail 本身。"""
     payload = event.get('payload') if isinstance(event.get('payload'), dict) else {}
@@ -603,8 +773,10 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
         if stop_event.is_set():
             return  # Keep this live claim for restart; do not mark it abandoned.
         remaining = remaining_seconds(call, event, current)
-        if (current['state'] != 'leased' or remaining <= AGENT_TIMEOUT_SECONDS +
-                3 * COMMAND_TIMEOUT_SECONDS):
+        budget = answer_budget(remaining)
+        # 门槛用**最小**预算算：只要还能给到 ANSWER_MIN_SECONDS，就值得试一把（答一句比不回强）。
+        if (current['state'] != 'leased'
+                or remaining <= ANSWER_MIN_SECONDS + SUBMIT_RESERVE_COMMANDS * COMMAND_TIMEOUT_SECONDS):
             call(['fail', '--consumer', name, '--event', str(event['id']),
                   '--claim-token', event['claim_token'], '--error', 'InsufficientTime'])
             record['abandoned'] = True
@@ -617,14 +789,54 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
         try:
             # 只有群消息可以"不回"：私聊对本人沉默等于失联（见 finalize_reply 的 allow_skip）。
             allow_skip = payload.get('chat_type') == 'group'
-            reply = finalize_reply(generate(payload, event, stop_event), allow_skip=allow_skip)
+            reply = finalize_reply(_ask(generate, payload, event, stop_event, budget),
+                                   allow_skip=allow_skip)
+            # 教材只从"主人的私聊判读"这一条入口学：其他来源（群里、别人、转发）一律丢弃。
+            # 写教材是**长期行为污染**，比多发一句话危险得多（圆桌 P0-1）。
+            if payload.get('self_intent') != 'infer':
+                # 注意循环变量别叫 name：`name` 是本进程的消费者名，被覆盖后
+                # `current_event(call, name, …)` 会认不出自己的租约（真被这个坑咬过一次）。
+                for field in ('teach', 'teach_revert'):
+                    if reply.get(field) is not None:
+                        reply[field] = None
+                        reply.setdefault('dropped', []).append(field)
             if isinstance(payload, dict) and payload.get('self_intent') == 'infer':
                 # 教材私聊里这条回复本身就是给本人看的：再发一条私聊求助只是同一件事说两遍。
                 # 要问的话，模型直接写在正文里（见 agent_prompt 的判读段）。
                 reply['ask_owner'] = None
-        except Exception:
+        except Exception as error:
             if stop_event.is_set():
                 return  # Adapter cancellation is not an Agent failure.
+            if _is_timeout(error):
+                # **延迟交付**：时间不够 ≠ 答不了。换一个新窗口再想一次（最多 MAX_TIMEOUT_RETRIES 次），
+                # 每次重试都是新租约 → `remaining_seconds` 按租约给新窗口（见上）。
+                # 不给本人发"没能答上"——他只会收到一条"还在想"的进度，然后要么等到答案、
+                # 要么在重试用尽时收到一次明确的失败说明。
+                # 计数必须**按 event id** 存：journal 目录名含 claim_token，重试会换新目录，
+                # 记在 record 里永远从 0 数到 1，`MAX_TIMEOUT_RETRIES` 与"losing"分支都不可达
+                # （2026-12-01 圆桌 P1）。
+                timeouts = _bump_timeout_count(state, event['id'])
+                record['timeouts'] = timeouts
+                atomic_json(path, record)
+                exhausted = timeouts > MAX_TIMEOUT_RETRIES
+                if exhausted:
+                    logging.warning('event %s timed out %d times; giving up', event['id'], timeouts)
+                    if current_event(call, name, event) is not None:
+                        call(['fail', '--consumer', name, '--event', str(event['id']),
+                              '--claim-token', event['claim_token'],
+                              '--error', 'AgentTimeout', '--permanent'])
+                    notice_failure(call, event, 'AgentTimeout')
+                    record['abandoned'] = True
+                    atomic_json(path, record)
+                    return
+                logging.info('event %s timed out (attempt %d/%d); retrying with a fresh window',
+                             event['id'], timeouts, MAX_TIMEOUT_RETRIES + 1)
+                _late_notice(call, event, timeouts)
+                if current_event(call, name, event) is not None:
+                    call(['fail', '--consumer', name, '--event', str(event['id']),
+                          '--claim-token', event['claim_token'],
+                          '--error', 'AgentTimeout', '--retry-delay', '2'])
+                return
             if current_event(call, name, event) is not None:
                 call(['fail', '--consumer', name, '--event', str(event['id']),
                       '--claim-token', event['claim_token'], '--error', 'AgentFailed'])
@@ -654,9 +866,37 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
         record['abandoned'] = True
         atomic_json(path, record)
         return
+    if current['state'] == 'done':
+        # 事件已经 done：说明桥那边**已经接受过**这条回复，只是 journal 的 receipt 没落盘。
+        # 不要算窗口（lease_until 是 NULL）、也不要补做可选动作（会重复记教材/提醒）；
+        # 但可以**幂等补提交一次**拿到 duplicate 回执，证明"确实已经在队列里"。
+        record.pop('submit_error', None)
+        if record.get('receipt') is None and record.get('answer'):
+            try:
+                retry = call(reply_arguments(name, event, record.get('task')),
+                             body=record['answer'])
+                record['receipt'] = retry if isinstance(retry, dict) else {'ok': True}
+            except Exception as error:  # noqa: BLE001 - 补提交失败就只记 recovered
+                record['receipt'] = {'ok': True, 'recovered': True,
+                                     'note': type(error).__name__}
+        elif record.get('receipt') is None:
+            record['receipt'] = {'ok': True, 'recovered': True}
+        atomic_json(path, record)
+        return
     if current['state'] == 'leased' and remaining_seconds(call, event, current) <= COMMAND_TIMEOUT_SECONDS:
         # Keep the answer; a late reply must fail closed, and no new token is borrowed.
         return
+    # 可选动作按实际条数预留：剩的时间不够就跑回复，别让"教材/提醒"把答复挤掉。
+    optional = [key for key in OPTIONAL_ACTION_KEYS if record.get(key)]
+    # 只有真的有可选动作时才多问一次窗口（否则每轮多一次 CLI 调用，纯浪费）
+    remaining_now = remaining_seconds(call, event, current) if optional else None
+    if optional and remaining_now <= (len(optional) + 1) * COMMAND_TIMEOUT_SECONDS:
+        record['actions_skipped'] = len(optional)
+        if not record.get('actions_skipped_noted'):
+            record['actions_skipped_noted'] = True
+            record.setdefault('dropped', []).append('side_actions')
+        atomic_json(path, record)
+    skip_actions = bool(record.get('actions_skipped'))
     if record.get('skip'):
         # 「这条不用回」的收尾和回复一样只有一条实现：bridge 那边把事件 done、消息记 ignored，
         # 一个消息都不发。跳过不产生回执，也不需要署名。
@@ -665,36 +905,41 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
             results = call(['skip', '--consumer', name, '--event', str(event['id']),
                             '--claim-token', event['claim_token'],
                             '--reason', record['skip']])
-            record['skip_result'] = results
-            atomic_json(path, record)
+            if results.get('ok') is True:
+                record['skip_result'] = results      # 只缓存成功
+                atomic_json(path, record)
         if results.get('ok') is not True:
-            raise RuntimeError('Bridge did not accept the skip')
+            # 失败不要缓存（以前连 {'ok': False} 一起落盘 → 之后每次都直接 raise，skip 永久卡死）
+            notice_failure(call, event, 'SkipRejected')
+            record['abandoned'] = True
+            atomic_json(path, record)
+            return
         record['receipt'] = results
         atomic_json(path, record)
         return
     # 先把动作做完、拿到条目号，再发回复：回执里的"记在哪、怎么撤"只有写盘之后才知道。
     # 反过来（先回后写）就只能在正文里承诺"记下了"，而写失败时那句已经发出去了。
     # 两个动作各自幂等（记按来源消息 id、撤按条目 id 或 last），崩在中途重放不会做两遍。
-    if record.get('teach_revert') and 'revert_result' not in record:
+    if record.get('teach_revert') and 'revert_result' not in record and not skip_actions:
         record['revert_result'] = revert_teaching(call, event, record['teach_revert'])
         atomic_json(path, record)
-    if record.get('remind_cancel') and 'cancel_result' not in record:
+    if record.get('remind_cancel') and 'cancel_result' not in record and not skip_actions:
         record['cancel_result'] = cancel_reminder(call, event, record['remind_cancel'])
         atomic_json(path, record)
-    if record.get('teach') and 'teach_result' not in record:
+    if record.get('teach') and 'teach_result' not in record and not skip_actions:
         record['teach_result'] = add_teaching(call, event, record['teach'])
         atomic_json(path, record)
     # 回执单独传，不拼进正文：bridge 负责把署名放在正文和回执之间（落款不能夹在附注中间）。
     # 走文件而不是 argv：正文因为同样的理由只从 stdin/文件读，回执里有教材名称，也不该进 ps。
-    if record.get('remind') and 'remind_result' not in record:
+    if record.get('remind') and 'remind_result' not in record and not skip_actions:
         record['remind_result'] = set_reminder(call, event, record['remind'])
         atomic_json(path, record)
-    if record.get('direct_work') and 'direct_work_result' not in record:
+    if record.get('direct_work') and 'direct_work_result' not in record and not skip_actions:
         # 主人自己下的写活：免批准但必须走干活端。派失败不抛错（回复照发，回执里说明），
         # 否则一件"没派出去"的活会把已经写好的答复也拖下水。
         record['direct_work_result'] = dispatch_direct(call, event, record['direct_work'])
         atomic_json(path, record)
-    if record.get('task_card') and 'task_card_result' not in record:
+    if record.get('task_card') and 'task_card_result' not in record and not skip_actions:
         # 和教材/提醒同理：起草结果要出现在回执里（"卡已发你私聊"），所以必须在发回复之前做完。
         # 起草失败不抛错（draft_card 自己咽下），回复照发——卡片是请求批准，不是回复本身。
         record['task_card_result'] = draft_card(call, event, record['task_card'])
@@ -705,8 +950,35 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
         receipt_path = attempt_path(state, event).with_suffix('.receipt')
         receipt_path.write_text('\n'.join(receipts) + '\n')
         argv += ['--receipt-file', str(receipt_path)]
-    receipt = call(argv, body=record['answer'])
+    try:
+        receipt = call(argv, body=record['answer'])
+    except Exception as error:  # noqa: BLE001 - 提交失败必须让人知道，不能只留一行循环日志
+        # **不标 abandoned**：提交结果未知时要保留答案与租约等重试（journal 里的 answer 还在）。
+        # 通知走 notify 的去重（同一事件只发一次），所以重试不会刷屏。
+        try:
+            notice_failure(call, event, 'ReplySubmitFailed')
+        except Exception:  # noqa: BLE001
+            pass
+        failures = int(record.get('submit_failures') or 0) + 1
+        record['submit_failures'] = failures
+        record['submit_error'] = type(error).__name__
+        atomic_json(path, record)
+        if failures >= MAX_SUBMIT_FAILURES:
+            # 一直提交不上去：交给人工并**放弃这条**，否则主循环永远先处理它 → 后续消息全饿死。
+            try:
+                notice_failure(call, event, 'ReplySubmitFailed')
+            except Exception:  # noqa: BLE001
+                pass
+            record['abandoned'] = True
+            atomic_json(path, record)
+            logging.error('event %s 提交连续失败 %d 次，已放弃', event['id'], failures)
+            return
+        raise
     if receipt.get('ok') is not True:
+        try:
+            notice_failure(call, event, 'ReplyRejected')
+        except Exception:  # noqa: BLE001
+            pass
         raise RuntimeError('Bridge did not accept the reply')
     if notice is not None:
         # 回复已经进队列：从现在起不再补"收到/还在看"，否则人先看到回执、又看到一句迟到的话。

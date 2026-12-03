@@ -15,6 +15,14 @@ from bridge.store import TASKS_V11_COLUMNS, Store
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def load_v12_tool():
+    spec = importlib.util.spec_from_file_location(
+        'migrate_outbox_v12', ROOT / 'tools' / 'migrate-outbox-v12.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def load_v11_tool():
     spec = importlib.util.spec_from_file_location(
         'migrate_tasks_v11', ROOT / 'tools' / 'migrate-tasks-v11.py')
@@ -172,6 +180,8 @@ class TasksV11MigrationCases(unittest.TestCase):
         """迁移之后的库能正常记卡片，且批准派活时任务书来自卡片。"""
         self.seed_v10()
         self.assertEqual(self.tool.main(['--db', str(self.path)]), 0)
+        # v11 之后还有 v12（产物回传改 outbox）：只迁一步的库会被下界门禁挡住。
+        self.assertEqual(load_v12_tool().main(['--db', str(self.path)]), 0)
         store = Store(self.path)
         try:
             task = store.draft_task('oc_a', '写个说明文件', 200, origin_mid='om_src',

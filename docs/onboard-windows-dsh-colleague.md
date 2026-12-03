@@ -112,9 +112,12 @@ Get-PSDrive C | Select-Object Used, Free               # 至少留 5 GB
 
 1. <https://open.feishu.cn/app> → **创建企业自建应用** → 记 `App ID`（`cli_...`）与 `App Secret`。
    飞书中国版品牌 `feishu`；Lark 国际版 `lark`（选错全 4xx）。
-2. **权限管理** → 添加 6 个 scope：前 5 个是 `bridge/transport.py` 强校验的（少一条就
+2. **权限管理** → 添加 7 个 scope：前 5 个是 `bridge/transport.py` 强校验的（少一条就
    `authenticated=false`）；第 6 个 `im:message.p2p_msg:get_as_user` 是**私聊正文**权限，
-   缺了私聊通道会默认关着（服务日志一条 warning，`teach status` 会说明缺哪条）：
+   缺了私聊通道会默认关着（服务日志一条 warning，`teach status` 会说明缺哪条）；
+   第 7 个 `im:resource` 是**附件**权限（收别人的图/文件、把产物发回去都要它）——
+   缺了不会启动失败，但 `doctor` 的 `capabilities` 会说 `upload_file/inbound_attachment`
+   是 `permission-required`，群里表现为"只给路径、不发文件"：
 
    ```text
    im:chat:read
@@ -122,6 +125,7 @@ Get-PSDrive C | Select-Object Used, Free               # 至少留 5 GB
    im:message.group_msg:get_as_user
    im:message.p2p_msg:get_as_user
    im:message.send_as_user
+   im:resource
    search:message
    ```
 
@@ -257,12 +261,12 @@ lark-cli whoami             # identity / onBehalfOf.userName 是本人
 
 # ② 登录 + 最小 scope（WSL 没浏览器：把打印的 URL 复制到 Windows 浏览器完成；
 #    不写 --scope 会申请所有业务域权限——bridge 只需要这 5 个，最小权限即可）
-lark-cli auth login --scope "im:chat:read im:message im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:message.send_as_user search:message"
+lark-cli auth login --scope "im:chat:read im:message im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:message.send_as_user im:resource search:message"
 # 无 TTY/agent 环境卡住时：--no-wait --json 拿 device_code → 用户授权 → --device-code <code>
 
 # ③ 验证
 lark-cli auth status --json     # identities.user.openId=ou_...、available=true、tokenStatus=valid
-lark-cli auth check --scope "im:chat:read im:message im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:message.send_as_user search:message" --json
+lark-cli auth check --scope "im:chat:read im:message im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:message.send_as_user im:resource search:message" --json
 #  期望 {"ok":true,"missing":null}
 
 # ④ 记下 open_id（bridge 的 target_open_id 必须与它完全一致，每 60s 校验一次）

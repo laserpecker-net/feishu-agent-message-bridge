@@ -92,6 +92,65 @@ class FakeBridge:
         raise AssertionError('unexpected bridge command: %r' % (argv,))
 
 
+class AdaptiveBudgetTests(unittest.TestCase):
+    """回话预算跟着事件剩余窗口走（借 dsh-im：预算不是常数，是剩余窗口的函数）。
+
+    以前写死 240 秒：窗口宽裕时主动砍掉还来得及答完的活，窗口紧张时又会撑到窗口外。
+    """
+
+    def test_budget_is_clamped_between_floor_and_ceiling(self):
+        budget = consumer_runtime.answer_budget
+        reserve = consumer_runtime.SUBMIT_RESERVE_COMMANDS * consumer_runtime.COMMAND_TIMEOUT_SECONDS
+        self.assertEqual(budget(1200), consumer_runtime.ANSWER_MAX_SECONDS)   # 上限封顶
+        self.assertEqual(budget(400 + reserve), 400)                         # 扣掉"回复本身"的提交预留
+        self.assertEqual(budget(100), consumer_runtime.ANSWER_MIN_SECONDS)   # 下限兜底
+        # 预留只算 list/status/reply：可选动作（教材/提醒/卡片）另外由
+        # `_skip_optional_actions` 在时间不够时跳过，不能拿它们抬高开跑门槛。
+        self.assertEqual(consumer_runtime.SUBMIT_RESERVE_COMMANDS, 3)
+        self.assertIn('teach', consumer_runtime.OPTIONAL_ACTION_KEYS)
+
+    def _run(self, bridge, generate):
+        with tempfile.TemporaryDirectory() as directory:
+            consumer_runtime.process(bridge, 'dsh-main', Path(directory),
+                                     dict(bridge.event), generate, threading.Event())
+        return [argv[0] for argv, _ in bridge.calls]
+
+    def test_a_kwarg_aware_adapter_receives_the_budget_and_the_idle_watchdog(self):
+        bridge = FakeBridge()
+        seen = {}
+
+        def generate(payload, event, stop, *, timeout=None, idle_timeout=None):
+            seen['timeout'], seen['idle'] = timeout, idle_timeout
+            return json.dumps({'answer': '好'})
+
+        orders = self._run(bridge, generate)
+        self.assertIn('reply', orders)
+        self.assertAlmostEqual(seen['timeout'], consumer_runtime.ANSWER_MAX_SECONDS, delta=1.0)
+        self.assertEqual(seen['idle'], consumer_runtime.ANSWER_IDLE_SECONDS)
+
+    def test_a_short_window_shrinks_the_budget_instead_of_overflowing_it(self):
+        bridge = FakeBridge()
+        bridge.event['created_at'] = time.time() - 350   # 600 秒窗口只剩 250 秒
+        bridge.event['lease_until'] = time.time() + 250
+        seen = {}
+
+        def generate(payload, event, stop, *, timeout=None, idle_timeout=None):
+            seen['timeout'] = timeout
+            return json.dumps({'answer': '好'})
+
+        orders = self._run(bridge, generate)
+        self.assertIn('reply', orders)
+        # 250 秒剩余 − 3×20 秒（回复本身的提交预留）= 190
+        self.assertAlmostEqual(seen['timeout'], 190, delta=1.5)
+
+    def test_an_old_three_argument_adapter_still_works(self):
+        """模板/第三方适配器是三条参数：不许因为新参数把它们弄炸（也不许静默降级出错）。"""
+        bridge = FakeBridge()
+        orders = self._run(bridge, lambda payload, event, stop: json.dumps({'answer': '好'}))
+        self.assertIn('reply', orders)
+        self.assertNotIn('fail', orders)
+
+
 class EscalationTests(unittest.TestCase):
     def run_process(self, agent_reply, bridge=None):
         bridge = bridge or FakeBridge()
@@ -163,8 +222,10 @@ class EscalationTests(unittest.TestCase):
 
     def test_timeout_notifies_instead_of_dying_silently(self):
         bridge = FakeBridge()
-        bridge.event['created_at'] = time.time() - 400  # 窗口只剩 200s < 240s 预算
-        bridge.event['lease_until'] = time.time() + 200
+        # 门槛是 ANSWER_MIN_SECONDS + 3×命令预算（120 + 60 = 180 秒）：剩下的不够试一把，
+        # 就该明说"来不及"，而不是硬跑一半再失败（2026-11-30 预算改成自适应之后）。
+        bridge.event['created_at'] = time.time() - 500  # 窗口只剩 100s
+        bridge.event['lease_until'] = time.time() + 100
         with tempfile.TemporaryDirectory() as directory:
             consumer_runtime.process(bridge, 'dsh-main', Path(directory), dict(bridge.event),
                                      lambda payload, event, stop: '{}', threading.Event())
@@ -299,13 +360,13 @@ class ModelTeachingTests(unittest.TestCase):
         # 回执四要素里的两项（记在哪、怎么撤）由 bridge 追加，模型正文不许自己编条目号。
         body = self.reply_body(bridge)
         self.assertIn('· 记在「风格」· 称呼宝哥', body)
-        self.assertIn('说「撤回 称呼宝哥」', body)
+        self.assertIn('说「忘掉 称呼宝哥」', body)
         # 回执必须走 --receipt-file：bridge 要把它排在署名后面，落款不能夹在附注中间。
         argv = self.reply_argv(bridge)
         self.assertIn('--receipt-file', argv)
         (sent, _body), = [(list(a), b) for a, b in bridge.calls if a[0] == 'reply']
         self.assertNotIn('· 记在', _body)
-        self.assertNotIn('忘掉', body)
+        self.assertNotIn('忘掉', _body)   # 命令词只在附注里，模型正文不许自己编
 
     def test_a_bad_teach_field_does_not_block_the_reply(self):
         bridge = self.run_process(json.dumps({

@@ -289,10 +289,17 @@ registry 那一行是这次改造的"安全闸"：**允许重构，不允许改�
 1. **既有三个入口仍是默认路径**。`agentkit-consumer.py` 与它们并行，切换需要人工决定
    （按 §4 顺序），并且每步都要跑对应的 `tests/test_*_consumer.py` 回归。这是有意的：
    在跑着真实飞书流量的机器上，默认路径不该被一次提交改掉。
-2. **续跑机制已就绪，但三个真实 CLI 都没有续跑参数**：codex 用 `--ephemeral`、dsh/cursor
-   的 argv 里都没有 `--resume`（这点是**事实**，全仓也没有任何 resume 断言）。所以今天
-   只有 `fake` 走得到这条路径；机制的价值是"下一个带 `--resume` 的 agent 直接可用"，
-   以及"请求里给了 `resume_key` 但 adapter 不支持时必须如实申报 `ignored`"。
+2. **续跑机制已就绪，但只有 dsh 真有续跑参数**（2026-11-30 更正这条旧结论）：
+   `dsh --profile headless --help` 在 **0.2.2-rc.4** 上明确有
+   `--session-id <id>  adopt the persisted Session with this id; an unknown id is an error`，
+   判据可复跑：`dsh headless --help | grep -- --session-id`。旧的"dsh 也没有 `--resume`"
+   是按参数名 `--resume` 找的——名字不一样，能力一直在。
+   `codex` 仍是 `--ephemeral`（不可续），`cursor` 未确认。所以：
+   * `bridge/workbench.py` 的交接单里那条 `dsh headless --session-id <id> --json -`
+     **今天真的能跑**（人接手时可直接续上同一会话），不是摆设；
+   * 但 `agentkit` 的 `resume_key` 路径仍然只有 `fake` 走到 —— 它找的是 `--resume` 这个参数名，
+     要接 dsh 得改参数名映射（属于另一个决定：要不要让消费者**自动**续跑同一会话，
+     那会改变"每条消息一个新会话"的既有语义，必须单独论证）。
 3. **Windows 仍是"代码路径已验证，真机未跑"**。注入式测试覆盖了标志与命令顺序，但
    `taskkill /T` 对真实 GUI 子进程的效果、`icacls` 收紧是否生效、线程读取器在高吞吐下的
    表现，只有在 Windows 上 `python3 -m agentkit selftest` 跑一次才算数。我没有 Windows
@@ -398,7 +405,9 @@ $ cursor-agent --version   # 2026.10.22-27dcf5f
   但 `codex` / `dsh` 两个适配器**仍然只有假 CLI 回放**，没有真实模型轮。
 - **Windows 真机零运行**：§8.2 的每一行都是"代码层可判定"，不是"跑过"。
 - `attempt.json` 式 journal 映射仍未做（§7.4）。
-- 三个真实 CLI 都没有 `--resume`，续跑路径只有 `fake` 走到（§7.2）。
+- ~~三个真实 CLI 都没有 `--resume`~~ → **2026-11-30 更正**：`dsh` 0.2.2-rc.4 有
+  `headless --session-id <id>`（真的能续同一会话）；`codex` 用 `--ephemeral` 不可续；
+  `cursor` 未确认。`agentkit` 的 `resume_key` 仍只走 `fake`，因为它按 `--resume` 找参数（§7.2）。
 
 ## 9. 发布 / 注册 / 生效 / 真实环境测试（2026-11-01，已在本机真机完成）
 

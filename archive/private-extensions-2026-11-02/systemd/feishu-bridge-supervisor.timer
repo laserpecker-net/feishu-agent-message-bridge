@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the Feishu bridge self-healing supervisor every 2 minutes
+
+[Timer]
+# 开机 120s 后第一次（给服务启动留时间），之后每 2 分钟一次。
+# 不用 OnCalendar，避免系统时间跳变导致漏跑或连跑。
+OnBootSec=120s
+OnUnitActiveSec=2min
+AccuracySec=10s
+Unit=feishu-bridge-supervisor.service
+
+[Install]
+WantedBy=timers.target

@@ -27,6 +27,10 @@ CARD_LABEL_PLAN = '我打算：'
 CARD_LABEL_TOUCHES = '会动到：'
 CARD_LABEL_DONE = '做完你会看到：'
 
+#: 卡片上印卡号的那一行（2026-12-02）：看到卡就知道几号，不用先发「状态」。
+#: 形式固定，和「批准/重试」的用法、以及回执里说的"卡号"是同一个词。
+CARD_NUMBER_TEMPLATE = '（这是 #{no}；回「做」或直接发「批准 {no}」都行）'
+
 #: 卡片里唯一要主人做的一件事：**写死，模型不能改也不能删**。
 #: 2026-11-17 主人反馈「卡片看不懂、不知道要去干嘛」：所以全卡只允许这一句祈使句，
 #: 而且必须存在——其余都是背景，读不读都不影响他能不能批。
@@ -145,7 +149,7 @@ def _card_lines(summary, why_me, steps, touches, done_when):
     return [[summary], [why_me], plan, [touched], [CARD_LABEL_DONE + done_when]]
 
 
-def _compose(sections, trimmed):
+def _compose(sections, trimmed, number_line=''):
     """拼成正文。空行位置固定——这是给人读的卡片，不是给机器解析的报表。"""
     def block(index):
         lines = list(sections[index])
@@ -160,12 +164,13 @@ def _compose(sections, trimmed):
         block(2) + '\n' + block(3),
         '',
         CARD_ACTION_LINE,
+        *([number_line] if number_line else []),
         '',
         block(4),
     ])
 
 
-def render_card(*, summary, why_me, steps, touches, done_when):
+def render_card(*, summary, why_me, steps, touches, done_when, card_no=None):
     """渲染一条任务卡正文：六段固定顺序、总长 ≤ :data:`CARD_LIMIT`。
 
     超长时**剪当前最长的那一行**（剪完重新判断），被剪过的段追加 :data:`TRUNCATED`。
@@ -177,8 +182,10 @@ def render_card(*, summary, why_me, steps, touches, done_when):
     """
     sections = _card_lines(summary, why_me, steps, touches, done_when)
     trimmed = [False] * len(sections)
+    number_line = (CARD_NUMBER_TEMPLATE.format(no=int(card_no))
+                   if isinstance(card_no, int) and card_no >= 1 else '')
     while True:
-        text = _compose(sections, trimmed)
+        text = _compose(sections, trimmed, number_line=number_line)
         if len(text) <= CARD_LIMIT:
             return text
         best = None
@@ -266,7 +273,7 @@ def has_decision_word(text):
 def resolve_kind(*, quoted, pending_count):
     """审计用的 ``approval_kind``：``quoted`` / ``unique_pending`` / ``None``（不成立）。
 
-    ``command``（私聊发「执行」）不经过这里：它由 ``Service._run_execute`` 直接调 ``approve_task``。
+    ``command``（私聊发「批准」）不经过这里：它由 ``Service._run_execute`` 直接调 ``approve_task``。
 
     为什么允许"没引用"：生产数据（2026-11-17）——私聊里 68 张卡 0 次被引用回复，
     只认引用等于批准永远不发生。唯一性代替引用：**只有一张待批**时「做」没有歧义；

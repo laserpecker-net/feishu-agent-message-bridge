@@ -116,12 +116,15 @@ class TasksV9MigrationCases(unittest.TestCase):
         # 上界拒绝：S2 那版代码只认到 v9，打开 v10 库必须直接报错而不是带着缺列跑。
         store = Store(self.path)
         store.close()
+        current = Store.SCHEMA_VERSION
         original = Store.SCHEMA_VERSION
         try:
             Store.SCHEMA_VERSION = 9          # 旧 release（S2）的视角
             with self.assertRaises(RuntimeError) as caught:
                 Store(self.path)
-            self.assertIn('Unsupported state schema version 11', str(caught.exception))
+            # 期望的是**当前**版本号（每加一次 schema 都要改这里一次，别写死数字）
+            self.assertIn('Unsupported state schema version %d' % current,
+                          str(caught.exception))
         finally:
             Store.SCHEMA_VERSION = original
 

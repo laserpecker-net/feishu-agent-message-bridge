@@ -117,6 +117,61 @@ class WorkerCase(unittest.TestCase):
             "SELECT state FROM events WHERE kind='work'").fetchall()
         self.assertEqual([row['state'] for row in events], ['done'], '结论落账后事件要 ack 掉')
 
+    def test_skipped_symlinks_are_reported_not_silently_dropped(self):
+        """少报要让人知道：清单跳过链接，群里那句也得说一句（否则等于悄悄改了事实）。"""
+        task_id = self.approved_task()
+        self.fake.result = WorkResult(ok=True, kind='done', text='干完了', session_id='sess-1',
+                                      duration_seconds=1.0, output_bytes=10,
+                                      artifacts=[{'path': 'out/表.csv', 'bytes': 8}],
+                                      artifacts_skipped=2, handoff=None, work_dir=str(self.home))
+        summary = self.worker.tick()
+        self.assertEqual(summary['result'], 'done')
+        bodies = [row['body'] for row in self.store.connection.execute(
+            'SELECT body FROM outbox')]
+        self.assertTrue(any('2 个符号链接' in body for body in bodies),
+                        '跳过的链接数量必须出现在群里那句里：%r' % bodies)
+        self.assertEqual(self.store.get_task(task_id)['state'], 'done')
+
+    # -- 绑定闸门（dsh-im 的 Binding Gate）------------------------------------
+    class CancellingWorkbench(FakeWorkbench):
+        """跑着跑着活被作废了：模拟主人在活跑完之前 `task state <id> cancelled`。"""
+
+        def __init__(self, store, task_id, **kwargs):
+            super().__init__(**kwargs)
+            self.store, self.keep_task_id = store, task_id
+
+        def run(self, prompt, *, task_id, requirement, session_id=None, stop=None):
+            self.store.set_task_state(self.keep_task_id, 'cancelled', time.time())
+            return super().run(prompt, task_id=task_id, requirement=requirement,
+                               session_id=session_id, stop=stop)
+
+    def test_conclusion_is_not_posted_when_the_task_was_cancelled_mid_run(self):
+        """投递前再判一次归属：收件人没了就不许往群里说，但**必须留痕**。"""
+        task_id = self.approved_task()
+        self.fake = self.CancellingWorkbench(self.store, task_id,
+                                             writes={'out/表.csv': 'a,b\n1,2\n'})
+        summary = self.worker.tick()
+        self.assertEqual(summary.get('gated'), 'task-cancelled')
+        rows = self.store.connection.execute('SELECT COUNT(*) AS n FROM outbox').fetchone()
+        self.assertEqual(rows['n'], 0, '已作废的活不许再往群里报"跑完了"')
+        task = self.store.get_task(task_id)
+        self.assertEqual(task['state'], 'cancelled', '闸门只挡投递，不许把状态翻回去')
+        self.assertTrue(any('没有投递' in json.dumps(step, ensure_ascii=False)
+                            for step in task['steps']),
+                        '悄悄什么都不做是不可接受的：账本里要能查到为什么没发')
+        self.assertTrue((self.home / 'work' / task_id / 'result-a1.json').is_file(),
+                        '结论本身要留在 result.json，人可以自己去看')
+        events = self.store.connection.execute(
+            "SELECT state FROM events WHERE kind='work'").fetchall()
+        self.assertEqual([row['state'] for row in events], ['done'], '事件仍要收尾，不能挂着')
+
+    def test_the_gate_reports_a_missing_task(self):
+        self.assertEqual(self.worker._binding_gap('tsk_nope'), 'task-missing')
+
+    def test_a_running_task_passes_the_gate(self):
+        task_id = self.approved_task()
+        self.assertEqual(self.worker._binding_gap(task_id), '')
+
     def test_the_space_directory_is_private(self):
         task_id = self.approved_task()
         self.worker.tick()
@@ -263,3 +318,146 @@ class NoGitDependencyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ProgressNoticeTests(unittest.TestCase):
+    """长活期间要和主人保持可见：定期一条 say，条数有上限，重派幂等。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.store = Store(self.home / 'state.sqlite3')
+        self.addCleanup(self.store.close)
+        self.store.register_consumer('dsh-worker', 'dsh', time.time(), role='worker')
+        self.task = self.store.draft_task('oc_group', '重构报表脚本', 100, origin_mid='om_1')
+        self.store.approve_task(self.task['id'], approval_mid='om_ok', approval_kind='quoted',
+                                hints_text='做', now=101)
+        self.store.set_task_state(self.task['id'], 'running', 102)
+
+    def test_it_publishes_bounded_progress_says(self):
+        clock = [1000.0]
+        task = self.store.get_task(self.task['id'])
+        notice = worker_module._ProgressNotice(self.store, 'dsh-worker', task,
+                                        now=lambda: clock[0], interval=0.02, limit=3).start()
+        try:
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                rows = self.store.connection.execute(
+                    "SELECT body,uuid FROM outbox WHERE kind='say'").fetchall()
+                if len(rows) >= 3:
+                    break
+                time.sleep(0.01)
+            clock[0] += 200
+            time.sleep(0.1)
+        finally:
+            notice.stop()
+        rows = self.store.connection.execute(
+            "SELECT body,uuid FROM outbox WHERE kind='say' ORDER BY row_id").fetchall()
+        self.assertEqual(len(rows), 3, '上限 3 条，不许刷屏')
+        self.assertTrue(all('还在干' in row['body'] for row in rows), [r['body'] for r in rows])
+        self.assertTrue(all('重构报表脚本' in row['body'] for row in rows))
+        self.assertEqual(len({row['uuid'] for row in rows}), 3, 'uuid 带序号，互不相同')
+        self.assertTrue(all(str(row['uuid']).startswith('work-progress:%s:' % self.task['id'])
+                            for row in rows))
+
+    def test_progress_failure_does_not_raise(self):
+        task = self.store.get_task(self.task['id'])
+        notice = worker_module._ProgressNotice(self.store, 'missing-consumer', task,
+                                        now=time.time, interval=0.01, limit=1).start()
+        try:
+            time.sleep(0.1)
+        finally:
+            notice.stop()   # 内部吞掉异常：这里只要不抛
+
+
+class LeaseRenewalTests(unittest.TestCase):
+    """跑活期间续租：租约到期被回收再领 = 同一件活两个进程同时写。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / 'state.sqlite3')
+        self.addCleanup(self.store.close)
+        self.store.register_consumer('dsh-worker', 'dsh', time.time(), role='worker')
+        self.task = self.store.draft_task('oc_group', '长活', 100, origin_mid='om_1')
+        # 批准即派活（work 事件与状态改动同一个事务）
+        self.store.approve_task(self.task['id'], approval_mid='om_ok', approval_kind='quoted',
+                                hints_text='做', now=101)
+        events = self.store.claim_events('dsh-worker', 104, limit=1, lease_seconds=100,
+                                        kind='work')
+        self.assertEqual(len(events), 1, '批准之后必须有一条可领的 work 事件')
+        self.event = events[0]
+
+    def lease(self):
+        return self.store.connection.execute(
+            'SELECT lease_until FROM events WHERE id=?', (self.event['id'],)).fetchone()[0]
+
+    def test_a_live_lease_can_be_extended(self):
+        before = self.lease()
+        ok = self.store.renew_event('dsh-worker', self.event['id'], 150, 600,
+                                    claim_token=self.event['claim_token'])
+        self.assertTrue(ok)
+        self.assertAlmostEqual(self.lease(), 750, delta=1)
+
+    def test_an_expired_lease_cannot_be_extended(self):
+        self.assertFalse(self.store.renew_event('dsh-worker', self.event['id'], 500, 600,
+                                                claim_token=self.event['claim_token']))
+
+    def test_another_claim_token_cannot_extend(self):
+        self.assertFalse(self.store.renew_event('dsh-worker', self.event['id'], 150, 600,
+                                                claim_token='b' * 32))
+
+    def test_the_heartbeat_extends_and_notices_loss(self):
+        clock = [150.0]
+        beat = worker_module._LeaseHeartbeat(self.store, 'dsh-worker', self.event,
+                                             now=lambda: clock[0], interval=0.02, lease=600).start()
+        try:
+            deadline = time.time() + 3
+            while time.time() < deadline and self.lease() <= 200:
+                clock[0] += 1
+                time.sleep(0.01)
+            self.assertGreater(self.lease(), 200, '续租线程必须真的把租约往后推')
+        finally:
+            beat.stop()
+        self.assertFalse(beat.lost)
+
+
+class RunDirPruneTests(unittest.TestCase):
+    """运行目录不能无限长：留最近 N 个 + 删太老的。"""
+
+    def test_it_keeps_the_newest_and_drops_the_rest(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            'dsh_consumer_t', Path(__file__).resolve().parents[1] / 'dsh-consumer.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base = time.time() - 100
+            for index in range(6):
+                run = root / ('run-%02d' % index)
+                run.mkdir()
+                (run / 'stdout.ndjson').write_text('x')
+                os.utime(run, (base + index, base + index))   # 都很新，只按"数量"淘汰
+            removed = module._prune_runs(root, keep=2, days=3650)
+            left = sorted(path.name for path in root.iterdir())
+        self.assertEqual(removed, 4)
+        self.assertEqual(left, ['run-04', 'run-05'], '按 mtime 留最新的')
+
+    def test_old_runs_are_removed_even_under_the_count(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            'dsh_consumer_t2', Path(__file__).resolve().parents[1] / 'dsh-consumer.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = root / 'run-old'
+            old.mkdir()
+            os.utime(old, (1000, 1000))
+            fresh = root / 'run-new'
+            fresh.mkdir()
+            module._prune_runs(root, keep=100, days=1)
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists())

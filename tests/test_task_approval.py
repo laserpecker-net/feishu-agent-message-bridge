@@ -547,3 +547,60 @@ class CardPromptCases(unittest.TestCase):
         prompt = self.build('p2p')
         self.assertNotIn('task_card', prompt)
         self.assertNotIn('什么时候起草任务卡', prompt)
+
+
+class CardNumberLineTests(unittest.TestCase):
+    """卡片上印卡号（2026-12-02）：看到卡就知道几号，不用先发「状态」。"""
+
+    def test_card_shows_the_number_and_the_command(self):
+        from bridge import approval
+        card = approval.render_card(summary='整理三月销售明细', why_me='要动数据',
+                                    steps=['导出表格'], touches=['只读'], done_when='一份汇总',
+                                    card_no=12)
+        self.assertIn('（这是 #12；回「做」或直接发「批准 12」都行）', card)
+        # 动作行仍然存在且只有一句（卡片契约不变）
+        self.assertIn(approval.CARD_ACTION_LINE, card)
+
+    def test_a_card_without_a_number_has_no_number_line(self):
+        from bridge import approval
+        card = approval.render_card(summary='整理三月销售明细', why_me='要动数据',
+                                    steps=['导出表格'], touches=['只读'], done_when='一份汇总')
+        self.assertNotIn('这是 #', card)
+
+    def test_drafting_prints_the_number_on_the_card_and_records_it(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from bridge import cli
+        from bridge.store import Store
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / 'config.json').write_text(json.dumps({'target_open_id': 'ou_owner',
+                                                          'sending_enabled': True}))
+            store = Store(str(home / 'state.sqlite3'))
+            class Args:
+                chat = 'oc_a'
+                origin_mid = 'om_origin'
+                title = None
+                body_file = None
+                question_event = None
+                signature = None
+            import io, sys as _sys
+            payload = {'summary': '整理三月销售明细', 'why_me': '要动数据',
+                       'steps': ['导出表格'], 'touches': ['只读'], 'done_when': '一份汇总'}
+            old_stdin = _sys.stdin
+            _sys.stdin = io.StringIO(json.dumps(payload))
+            try:
+                with unittest.mock.patch('bridge.cli._send_owner_notice',
+                                         return_value={'ok': True, 'sent': True,
+                                                       'message_id': 'om_card_1',
+                                                       'chat_id': 'oc_a'}):
+                    code = cli._task_draft(home, store, Args(), 1796200000.0)
+            finally:
+                _sys.stdin = old_stdin
+            self.assertEqual(code, 0)
+            task = store.tasks()[0]
+            number = store.card_no_for(task['id'])
+            self.assertIn('#%d' % number, task['card'], '卡片正文里要印卡号')
+            self.assertIn('批准 %d' % number, task['card'])
+            store.close()

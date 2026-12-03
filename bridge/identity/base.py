@@ -67,6 +67,22 @@ class Identity(ABC):
         """群发 / 私聊。``kind='dm'`` 时 ``chat_id`` 理解成 open_id。"""
         raise NotImplementedError
 
+    # -- 附件（可选能力：不支持就如实返回 None/抛 NotImplementedError）--------
+    def download_resource(self, message_id, file_key, kind, directory, name):
+        """把消息里的一个资源下到 ``directory/name``，返回落盘的绝对路径。
+
+        返回 ``None`` = **这个身份没有下载能力**（与 ``collect()`` 同一个约定：能力用返回值
+        表达，不让业务层判断模式）。抛异常 = 有这能力但这次失败了。
+        """
+        return None
+
+    def send_file(self, chat_id, path, dedupe_key=None):
+        """把本机文件发成一个飞书文件消息，返回 message_id（拿不到就 None）。
+
+        入参路径必须已被调用方校验过（普通文件、在允许的根下）；这一层只管发。
+        """
+        raise NotImplementedError
+
     # -- 身份 ---------------------------------------------------------------
     def whoami(self) -> dict:
         raise NotImplementedError

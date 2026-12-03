@@ -70,6 +70,22 @@ CREATE TRIGGER IF NOT EXISTS outbox_immutable
 """
 
 
+#: **当前**的 outbox 形状（v12，2026-11-30）：在 v8 基础上给产物回传加两样东西——
+#: ``kind`` 多一个 ``'file'``（一个附件一行，交付单位独立，不会把"文字成功、文件失败"混成一条），
+#: ``attach`` 存附件的 JSON（``{path, name, bytes, sha256}``）。
+#:
+#: 为什么一个新 kind 而不是复用 ``say``：``say`` 的终态是 ``outbox_marked()``（不校验可见性），
+#: 而附件要走"发出去 → 记录回执 → 失败单独重试"这一套，和文字不是同一种东西。
+#: 附件的路径只在本机有意义，所以库里存绝对路径 + 大小 + 摘要，**发送前必须重新校验**
+#: （见 ``Service.send_file_row``：必须在 work 根下、必须是普通文件、大小与摘要要对得上）。
+OUTBOX_V12_DDL = OUTBOX_V8_DDL.replace(
+    "kind TEXT NOT NULL CHECK (kind IN ('reply','say','retract')),",
+    "kind TEXT NOT NULL CHECK (kind IN ('reply','say','retract','file')),").replace(
+    "    reply_id TEXT, sent_at REAL, verified_at REAL, retracted_at REAL, error TEXT",
+    "    reply_id TEXT, sent_at REAL, verified_at REAL, retracted_at REAL, error TEXT,\n"
+    "    attach TEXT")
+
+
 def _split_statements(script):
     """把 DDL 拆成单条语句（``executescript`` 会自动 COMMIT，迁移路径上不能用它）。"""
     statements, buf = [], []
@@ -144,6 +160,62 @@ def migrate_outbox_to_v8(db):
     return {'rows': rows, 'states': states}
 
 
+def migrate_outbox_to_v12(db):
+    """v11 → v12：重建 ``outbox``，允许 ``kind='file'`` 并加 ``attach`` 列。
+
+    为什么必须**重建**而不是 ALTER：``kind`` 上有 ``CHECK`` 约束，SQLite 改不了 CHECK，
+    只能换表。步骤照 ``migrate_outbox_to_v8``（那条路真机跑过）：删触发器/索引 → 改名 →
+    按新 DDL 建 → 逐列拷贝（``attach`` 置空）→ 断言行数与状态分布 → 删旧表。
+
+    **这条迁移不可逆**：旧 release 读到 ``user_version=12`` 会直接拒绝启动（下界门禁），
+    所以迁移脚本必须先停服务、先备份，且升级后不能简单 rollback。
+    """
+    columns = [row[1] for row in db.execute('PRAGMA table_info(outbox)')]
+    if not columns:
+        for statement in _split_statements(OUTBOX_V12_DDL):
+            db.execute(statement)
+        db.execute('PRAGMA user_version=12')
+        return {'rows': 0, 'states': {}, 'rebuilt': True}
+    if 'attach' in columns:
+        db.execute('PRAGMA user_version=12')
+        return {'rows': db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0],
+                'states': {}, 'rebuilt': False}
+    rows = db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0]
+    states = dict(db.execute('SELECT state,COUNT(*) FROM outbox GROUP BY state').fetchall())
+    # 用位置下标而不是列名：迁移脚本传进来的是**原生 sqlite3 连接**（没有 row_factory），
+    # 列名取值在那里会 TypeError——v8 那段也全是位置下标，同一个理由。
+    uuids = [row[0] for row in db.execute('SELECT uuid FROM outbox').fetchall()]
+    db.execute('DROP TRIGGER IF EXISTS outbox_keep_rows')
+    db.execute('DROP TRIGGER IF EXISTS outbox_immutable')
+    db.execute('DROP INDEX IF EXISTS outbox_seq')
+    db.execute('DROP INDEX IF EXISTS outbox_due')
+    db.execute('ALTER TABLE outbox RENAME TO outbox_v11')
+    for statement in _split_statements(OUTBOX_V12_DDL):
+        db.execute(statement)
+    # **row_id 必须原样带走**：迁移脚本按 row_id 给"停服时还在途"的行收尾（park-inflight），
+    # 重建后 id 一旦重排，收尾就打到别的行上——那可能让一条已经发出去的消息被重新认领重发。
+    db.execute(
+        'INSERT INTO outbox (row_id,inbox_id,chat_id,seq,kind,body,body_hash,target_mid,uuid,'
+        'created_at,state,next_due,attempts,verify_attempts,attempt_id,lease_until,'
+        'first_send_at,reply_id,sent_at,verified_at,retracted_at,error,attach) '
+        'SELECT row_id,inbox_id,chat_id,seq,kind,body,body_hash,target_mid,uuid,created_at,state,'
+        'next_due,attempts,verify_attempts,attempt_id,lease_until,first_send_at,reply_id,'
+        'sent_at,verified_at,retracted_at,error,NULL FROM outbox_v11 ORDER BY row_id')
+    if db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0] != rows:
+        raise RuntimeError('迁移前后 outbox 行数不一致')
+    if dict(db.execute('SELECT state,COUNT(*) FROM outbox GROUP BY state').fetchall()) != states:
+        raise RuntimeError('迁移前后 outbox 状态分布不一致')
+    migrated = {row[0] for row in db.execute('SELECT uuid FROM outbox').fetchall()}
+    if set(uuids) != migrated:
+        raise RuntimeError('迁移后有用例行丢了 uuid')
+    db.execute('DROP TABLE outbox_v11')
+    # 迁移那一刻正在被认领的行（attempt_id/lease 属于旧进程）：清掉租约，让服务重新领。
+    db.execute("UPDATE outbox SET attempt_id=NULL,lease_until=NULL "
+               "WHERE state IN ('queued','send_started','verifying','retry_wait')")
+    db.execute('PRAGMA user_version=12')
+    return {'rows': rows, 'states': states, 'rebuilt': True}
+
+
 #: v9 给 tasks 加的 8 列（设计 §5.2）。全新库的建表语句里也写着同样 8 列——
 #: **两处写、一处测**：``tests/test_tasks_v9_migration.py`` 的 schema 一致性用例
 #: 把「全新安装」与「v8 迁移」两条路的 ``PRAGMA table_info(tasks)`` 钉成同一个答案。
@@ -201,10 +273,18 @@ ROLE_EVENT_KINDS = {
 #: 链：v7 →(outbox v8)→ v8 →(tasks v9)→ v9 →(consumers v10)→ v10 →(tasks v11)→ v11。
 _MIGRATION_CHAIN = {
     7: ('tools/migrate-outbox-v8.py',
-        '（迁到 v8 之后依次跑 python3 tools/migrate-tasks-v9.py、python3 tools/migrate-work-v10.py）'),
-    8: ('tools/migrate-tasks-v9.py', '（迁到 v9 之后跑 python3 tools/migrate-work-v10.py）'),
-    9: ('tools/migrate-work-v10.py', ''),
-    10: ('tools/migrate-tasks-v11.py', ''),
+        '（迁到 v8 之后依次跑 python3 tools/migrate-tasks-v9.py、tools/migrate-work-v10.py、'
+        'tools/migrate-tasks-v11.py、tools/migrate-outbox-v12.py）'),
+    8: ('tools/migrate-tasks-v9.py',
+        '（迁到 v9 之后跑 tools/migrate-work-v10.py、tools/migrate-tasks-v11.py、'
+        'tools/migrate-outbox-v12.py）'),
+    9: ('tools/migrate-work-v10.py',
+        '（迁到 v10 之后跑 tools/migrate-tasks-v11.py、tools/migrate-outbox-v12.py）'),
+    10: ('tools/migrate-tasks-v11.py',
+         '（迁到 v11 之后跑 python3 tools/migrate-outbox-v12.py）'),
+    11: ('tools/migrate-outbox-v12.py',
+         '（迁移会重建 outbox，脚本自动 VACUUM INTO 备份；先停服务；迁完**不能**回滚到旧 release，'
+         '旧代码读到 v12 会拒绝启动）'),
 }
 
 
@@ -264,9 +344,9 @@ class Store:
     TASK_ACTIVE_STATES = ('open', 'running', 'blocked')
     #: 批准的两档（设计 §7 + 2026-11-17 真机数据）：引用回复，或「只有一张待批」时的
     #: 唯一性批准。第三档不存在——没有唯一性又没引用的「做」是歧义的，不许猜。
-    #: 批准是靠哪一档进来的：引用那张卡 / 唯一待批 / 显式命令「执行」。
+    #: 批准是靠哪一档进来的：引用那张卡 / 唯一待批 / 显式命令「批准」。
     #: 审计要能回答「他是怎么批的」，所以这条记在 tasks.approval_kind 单独一列。
-    #: 批准是靠哪一档进来的：引用那张卡 / 唯一待批 / 显式命令「执行」 / **主人自己下的写活**
+    #: 批准是靠哪一档进来的：引用那张卡 / 唯一待批 / 显式命令「批准」 / **主人自己下的写活**
     #: （``owner_direct``：本人下令不必再点头，但必须走干活端——工作树隔离 + 账本 + 审计，
     #: 这是 2026-11-19 事故后补的口子：主人自己的写活曾被回话端直接干，改完仓库还没有任何痕迹）。
     APPROVAL_KINDS = ('quoted', 'unique_pending', 'command', 'owner_direct')
@@ -274,7 +354,7 @@ class Store:
     EVENT_STATES = ('pending', 'leased', 'done', 'dead')
     #: 当前 schema 版本。加迁移时这里和 ``PRAGMA user_version`` 必须一起改：
     #: 忘了改这里，新库写的版本号会被自己的门禁拒掉（v6 就差点这样）。
-    SCHEMA_VERSION = 11
+    SCHEMA_VERSION = 12
     CONSUMER_KINDS = ('dsh', 'codex', 'other')
     #: 消费者角色（S3a）：回话端 / 干活端。可取的事件类型见模块级 ``ROLE_EVENT_KINDS``。
     CONSUMER_ROLES = ('replier', 'worker')
@@ -303,7 +383,7 @@ class Store:
             if version > self.SCHEMA_VERSION:
                 self.close()
                 raise RuntimeError('Unsupported state schema version %s' % version)
-            if version in (7, 8, 9, 10):
+            if version in (7, 8, 9, 10, 11):
                 # 下界拒绝：v7 没有 outbox 的 row_id/inbox_id，v8 没有 tasks 的 hints 等列，
                 # v9 没有 consumers.role——继续跑会在第一条查询/INSERT 上炸成 "no such column"
                 # 或把「没迁移」伪装成「代码有 bug」。v1..v6 不挡：它们在版本链里就地升级
@@ -386,6 +466,13 @@ class Store:
                     message_id TEXT PRIMARY KEY,
                     task_id TEXT NOT NULL REFERENCES tasks(id)
                 );
+                -- 2026-12-02：**卡号与任务一一对应**的唯一事实。卡号=正整数、只增、永不复用；
+                -- 放在真表里而不是用 tasks.rowid，是因为 rowid 会被 VACUUM 重排（隐式 rowid 表），
+                -- 一旦重排，"#12 是哪张卡"就变了——正是主人说的"混乱不堪"。
+                CREATE TABLE IF NOT EXISTS cards (
+                    task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+                    card_no INTEGER NOT NULL UNIQUE
+                );
                 CREATE TABLE IF NOT EXISTS reminders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     fire_at_ms INTEGER NOT NULL,
@@ -415,7 +502,8 @@ class Store:
                 # 只有全新库在这里建；老库的 outbox 在版本链里由 migrate_outbox_to_v8 换掉——
                 # 先跑这里会在 v7 形状的旧表上建索引，报 "no such column: inbox_id"。
                 if version == 0:
-                    for statement in _split_statements(OUTBOX_V8_DDL):
+                    # 全新库直接建成**当前**形状（v12）；v8 那份 DDL 只留给历史迁移脚本。
+                    for statement in _split_statements(OUTBOX_V12_DDL):
                         self.connection.execute(statement)
                 if version < 3:
                     event_columns = {row['name'] for row in self.connection.execute('PRAGMA table_info(events)')}
@@ -474,6 +562,13 @@ class Store:
                     # v10→v11：tasks 加 card（卡片正文）。v7..v10 库在门禁处已经被拦下，
                     # 能到这一步的只有全新库与 v1..v6 老库。
                     migrate_tasks_to_v11(self.connection)
+                if version < 12:
+                    # v11→v12：outbox 允许 kind='file' 并加 attach 列（产物回传）。
+                    # 全新库已是 v12，这里按"列在不在"幂等；v11 库被门禁拦下要求先跑迁移脚本。
+                    migrate_outbox_to_v12(self.connection)
+                # 卡号回填（幂等，不需要提 schema 版本）：v12 之前建的卡没有 cards 行，
+                # 按 creation 顺序一次性补号；之后每个新任务在建卡时分配（见 `_assign_card_no`）。
+                self._backfill_card_numbers(self.connection)
                 self.connection.commit()
             except BaseException:
                 self.connection.rollback()
@@ -661,6 +756,20 @@ class Store:
         with self._transaction() as db:
             db.execute('UPDATE scans SET active=0,start_ms=NULL,end_ms=NULL,page_token=NULL WHERE name=?', (name,))
 
+    def restart_scan(self, name, watermark_ms):
+        """重置某条扫描并**把水位推到 watermark_ms**（换会话/首次登记用）。
+
+        只 `reset_scan` 会保留旧水位：换了教材私聊会话后，`teach_scan` 仍按旧会话时代的水位算
+        落后量，doctor 会一直报"落后 N 天"（2026-12-02 真机踩过）。
+        """
+        watermark_ms = int(watermark_ms)
+        with self._transaction() as db:
+            db.execute('''INSERT INTO scans(name,watermark_ms,active,start_ms,end_ms,page_token)
+                          VALUES (?,?,0,NULL,NULL,NULL)
+                          ON CONFLICT(name) DO UPDATE SET watermark_ms=excluded.watermark_ms,
+                              active=0,start_ms=NULL,end_ms=NULL,page_token=NULL''',
+                       (name, watermark_ms))
+
     # --- 挂起开关（bridge.hold）------------------------------------------------
     # 挂起 = 不参与。下面两个方法只做两件事：进入挂起时作废未完成的工作；退出挂起时
     # 把时间下界前移，让关闭窗口在后续回溯里不可能被重新采集。
@@ -671,11 +780,15 @@ class Store:
                                 'retry_wait', 'needs_attention', 'outcome_unknown')
 
     #: 同一条消息的多条出站记录按 ``seq`` 发；**前一条在阻塞集里，后一条不发**。
+    #: 发送动作的最大尝试次数。到顶就升级成 ``needs_attention``（它是**放行**状态），
+    #: 否则 ``retry_wait`` 属于阻塞集，会永久挡住同一条消息后面所有行（2026-11-30 圆桌 P1）。
+    MAX_SEND_ATTEMPTS = 8
+
     #: 放行集 = 到没到终态，不是「成功还是失败」——``needs_attention``/``outcome_unknown``
     #: 也要放行，否则一次校验失败会把这条消息的后续几句永久饿死（HY4 第 1 轮阻断 3）。
     OUTBOX_BLOCKING_STATES = ('queued', 'retry_wait', 'send_started', 'verify_pending', 'verifying')
-    OUTBOX_RELEASING_STATES = ('reply_verified', 'sent', 'retracted', 'dead', 'dropped',
-                               'needs_attention', 'outcome_unknown')
+    # （以前这里还有个 ``OUTBOX_RELEASING_STATES``：全仓零引用，2026-12-01 按 §0 删掉——
+    #  留着它只会让下一个人以为"放行"这件事还有第二个判据。）
 
     #: ``say`` 是「我还在干」，它把这条消息的回话窗口从 ``reply_timeout_seconds``（默认 600s）
     #: 延长到 1 小时：没有它，第 10 分钟说一句「收到」、第 30 分钟回来的终回复必然撞上
@@ -840,7 +953,8 @@ class Store:
             db.execute('''UPDATE inbox SET state='needs_attention',
                 error='Send outcome unknown after crash recovery'
                 WHERE id IN (SELECT inbox_id FROM outbox
-                             WHERE state='outcome_unknown' AND kind='reply' AND inbox_id IS NOT NULL)''')
+                             WHERE state='outcome_unknown' AND kind='reply' AND inbox_id IS NOT NULL)
+                  AND state IN ('reply_queued','external_queued')''')
 
     def complete_details(self, mid, attempt, now, fields, state='external_queued', error=None, event=None):
         if set(fields) - self.DETAIL_FIELDS:
@@ -881,7 +995,7 @@ class Store:
         - ``dedupe_uuid`` 是调用方幂等键：同一个键重放返回既有行，不会多发一条。
         - ``chat_id`` 在有 ``inbox_id`` 时**一律以 inbox 为准**。
         """
-        if kind not in ('reply', 'say', 'retract'):
+        if kind not in ('reply', 'say', 'retract', 'file'):
             raise ValueError('Unsupported outbox kind %r' % (kind,))
         if now is None:
             now = time.time()
@@ -912,6 +1026,21 @@ class Store:
                                            body=body, body_hash=body_hash, uid=uid, now=now,
                                            target_mid=target_mid)
 
+    #: 飞书 `uuid` 字段上限：**50 个字符**（2026-12-02 真机实测：54 报 field validation failed，
+    #: 50 通过）。命令回执的 uuid 里带消息 id（34 位）+ 动词，很容易超——
+    #: `cmd:om_…:knowledge_list` = 54 → 回执被平台拒收，主人半小时等不到一个字。
+    MAX_OUTBOX_UUID = 50
+
+    @classmethod
+    def safe_outbox_uuid(cls, value):
+        """把任意幂等键收敛成"飞书能接受、且稳定"的 uuid（超长/含怪字符 → sha256 前 40 位）。"""
+        text = str(value or '').strip()
+        if not text:
+            raise ValueError('Outbox UUID must be nonempty')
+        if len(text) <= cls.MAX_OUTBOX_UUID and re.fullmatch(r'[A-Za-z0-9_.:-]+', text):
+            return text
+        return hashlib.sha256(('bridge-uuid:' + text).encode('utf-8')).hexdigest()[:40]
+
     @staticmethod
     def _next_outbox_seq(db, inbox_id):
         """同一条消息的下一句：``seq`` 只在同一个 ``inbox_id`` 里自增（主动消息不在顺序域里）。"""
@@ -919,17 +1048,19 @@ class Store:
                           (inbox_id,)).fetchone()[0]
 
     def _insert_outbox_row(self, db, *, inbox_id, chat_id, kind, body, body_hash, uid, now,
-                           target_mid=None):
+                           target_mid=None, attach=None):
         """在一个已开启的事务里写一行 outbox，返回 ``(row_id, seq)``。
 
         发布路径（``complete_external_reply`` / ``publish_say``）与 ``append_outbox`` 共用这一个
         插入实现：seq 算法与 uuid 幂等冲突的兜底只在这里说一次。
         """
+        uid = self.safe_outbox_uuid(uid)
         seq = 1 if inbox_id is None else self._next_outbox_seq(db, inbox_id)
         cursor = db.execute(
             'INSERT INTO outbox(inbox_id,chat_id,seq,kind,body,body_hash,target_mid,uuid,'
-            'created_at,next_due) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uuid) DO NOTHING',
-            (inbox_id, chat_id, seq, kind, body, body_hash, target_mid, uid, now, now))
+            'created_at,next_due,attach) VALUES (?,?,?,?,?,?,?,?,?,?,?) '
+            'ON CONFLICT(uuid) DO NOTHING',
+            (inbox_id, chat_id, seq, kind, body, body_hash, target_mid, uid, now, now, attach))
         if cursor.rowcount == 1:
             return (cursor.lastrowid, seq)
         existing = db.execute('SELECT row_id,seq FROM outbox WHERE uuid=?', (uid,)).fetchone()
@@ -943,24 +1074,32 @@ class Store:
                 "SELECT row_id FROM outbox WHERE state='verify_pending' AND verify_attempts>=8").fetchall()]
             if exhausted:
                 db.executemany(
+                    # 只给原 reason **加后缀**、不覆盖：`outbox reverify` 按 "
+                    # error LIKE 'Reply readback%' 找候选行，覆盖掉就再也捞不回来了
+                    # （2026-12-01 圆桌 P1）。
                     "UPDATE outbox SET state='needs_attention',"
-                    "error='Verification retry limit reached',attempt_id=NULL,lease_until=NULL"
-                    " WHERE row_id=?", [(row_id,) for row_id in exhausted])
+                    "error=COALESCE(error,'') || '; verification retries exhausted',"
+                    "attempt_id=NULL,lease_until=NULL WHERE row_id=?",
+                    [(row_id,) for row_id in exhausted])
                 db.executemany(
                     "UPDATE inbox SET state='needs_attention',error=?"
                     " WHERE id IN (SELECT inbox_id FROM outbox"
                     "              WHERE row_id=? AND kind='reply' AND inbox_id IS NOT NULL)",
-                    [('Verification retry limit reached', row_id) for row_id in exhausted])
+                    [('Verification retries exhausted（原回读不一致仍保留在 outbox.error）', row_id)
+                     for row_id in exhausted])
             db.execute(
                 "UPDATE outbox SET state='outcome_unknown',attempt_id=NULL,lease_until=NULL"
                 " WHERE kind='reply' AND state IN ('queued','retry_wait') AND reply_id IS NULL"
                 "   AND first_send_at IS NOT NULL AND first_send_at<=?",
                 (now - self.UNCERTAIN_SEND_SECONDS,))
+            # 只把"还在等回复"的消息升级成待人工：已经由操作者关成 completed 的，
+            # 每 3 秒的这拍会把它打回 needs_attention，于是永远关不掉（2026-11-30 圆桌 P1）。
             db.execute(
                 "UPDATE inbox SET state='needs_attention',"
                 " error='Send outcome unknown after idempotency window'"
                 " WHERE id IN (SELECT inbox_id FROM outbox"
-                "              WHERE state='outcome_unknown' AND kind='reply' AND inbox_id IS NOT NULL)")
+                "              WHERE state='outcome_unknown' AND kind='reply' AND inbox_id IS NOT NULL)"
+                "   AND state IN ('reply_queued','external_queued')")
             blocking = self.OUTBOX_BLOCKING_STATES
             row = db.execute(
                 "SELECT o.* FROM outbox o WHERE o.state IN (%s) AND o.next_due<=?"
@@ -1081,13 +1220,15 @@ class Store:
                       and now - row['first_send_at'] >= self.UNCERTAIN_SEND_SECONDS):
                     state = 'outcome_unknown'
                 else:
-                    state = 'needs_attention' if permanent else 'retry_wait'
+                    exhausted = int(row['attempts'] or 0) >= self.MAX_SEND_ATTEMPTS
+                    state = 'needs_attention' if (permanent or exhausted) else 'retry_wait'
             else:
                 # say/retract 没有「回读校验」这一步：发出去就是成功。重试用尽或超过
                 # 幂等窗口都只能交给人工，**绝不把整条任务标成 needs_attention**。
                 uncertain = (row['first_send_at'] is not None and not row['reply_id']
                              and now - row['first_send_at'] >= self.UNCERTAIN_SEND_SECONDS)
-                state = 'needs_attention' if (permanent or uncertain) else 'retry_wait'
+                exhausted = int(row['attempts'] or 0) >= self.MAX_SEND_ATTEMPTS
+                state = 'needs_attention' if (permanent or uncertain or exhausted) else 'retry_wait'
             db.execute(
                 "UPDATE outbox SET state=?,error=?,next_due=?,attempt_id=NULL,"
                 "lease_until=NULL WHERE row_id=?", (state, error, now + max(0, delay), row_id))
@@ -1207,7 +1348,7 @@ class Store:
                 " WHERE state='dead' OR (kind='attention' AND state='pending') ORDER BY id").fetchall()
             outbox = db.execute(
                 "SELECT row_id,kind,state,error,created_at,body FROM outbox"
-                " WHERE state='needs_attention' ORDER BY row_id").fetchall()
+                " WHERE state IN ('needs_attention','outcome_unknown') ORDER BY row_id").fetchall()
             return {'inbox': [dict(row) for row in inbox],
                     'outbox': [dict(row) for row in outbox],
                     'events': [dict(row) for row in events]}
@@ -1242,7 +1383,7 @@ class Store:
             row = db.execute('SELECT * FROM outbox WHERE row_id=?', (row_id,)).fetchone()
             if row is None:
                 return {'ok': False, 'error': '找不到这条出站行：%s' % row_id}
-            if row['state'] != 'needs_attention':
+            if row['state'] not in ('needs_attention', 'outcome_unknown'):
                 return {'ok': False,
                         'error': '这条出站行不是待人工状态（当前 %s），不需要关单' % row['state']}
             error = 'closed by operator: ' + note
@@ -1490,6 +1631,52 @@ class Store:
                 and event['consumer'] == consumer and event['lease_until'] is not None
                 and event['lease_until'] > now)
 
+    def probe_recent_messages(self, now, days=30, limit=50):
+        """最近收到的消息（只给"能力证据探测"用）：``[{id, raw_json, received_at}]``。
+
+        bot 模式没有 scope 清单可读（lark-cli 的 bot 段只有 ``status: ready``），
+        所以能力快照只能用**只读真实调用**换证据：读一条消息、下载一个资源。
+        这里只取最近 N 天里"能当样本"的那些，探测本身由 service 决定要不要调。
+        """
+        cutoff = float(now) - max(0, int(days)) * 86400
+        with self._lock:
+            rows = self.connection.execute(
+                'SELECT id, raw_json, received_at FROM inbox WHERE received_at>=?'
+                ' ORDER BY received_at DESC LIMIT ?', (cutoff, int(limit))).fetchall()
+            return [{'id': row['id'], 'raw_json': row['raw_json'],
+                     'received_at': row['received_at']} for row in rows]
+
+    def has_recent_sent_reply(self, now, days=30):
+        """最近有没有"以当前身份真的发出去并回读确认过"的回复（发送权限的现成证据）。"""
+        cutoff = float(now) - max(0, int(days)) * 86400
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT 1 FROM outbox WHERE kind='reply' AND state='reply_verified'"
+                " AND COALESCE(sent_at, created_at)>=? LIMIT 1", (cutoff,)).fetchone()
+            return row is not None
+
+    def renew_event(self, consumer, event_id, now, lease_seconds, *, claim_token=None):
+        """续租：把``lease_until``推到``now+lease_seconds``，返回是否仍然持有。
+
+        为什么需要（2026-12-01 圆桌 P2）：干活端一次领 2100 秒，而任务是 1800 秒上限加睡眠/
+        时钟跳变——租约到期后同一件活会被**再领一次**，两个进程往同一个 space 里写。
+        续租用 claim_token 做 CAS：已经被别人接管就返回 False，调用方据此收手（而不是继续写）。
+        """
+        self._lease_duration(lease_seconds)
+        if not isinstance(consumer, str) or not _OPEN_CONSUMER_RE.match(consumer):
+            raise ValueError('consumer name must match [a-z0-9][a-z0-9._-]{0,63}')
+        with self._transaction() as db:
+            row = db.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone()
+            if row is None or row['consumer'] != consumer or row['state'] != 'leased':
+                return False
+            if claim_token is not None and row['claim_token'] != claim_token:
+                return False
+            if row['lease_until'] is not None and float(row['lease_until']) <= now:
+                return False   # 已经过期：不算持有（宁可让它被正常回收）
+            db.execute('UPDATE events SET lease_until=? WHERE id=?',
+                       (float(now) + float(lease_seconds), event_id))
+            return True
+
     def ack_event(self, consumer, event_id, now, *, claim_token=None):
         """收掉一个"没有回复义务"的事件：``attention`` 与 ``work``。
 
@@ -1556,6 +1743,7 @@ class Store:
             raise ValueError('consumer name must match [a-z0-9][a-z0-9._-]{0,63}')
         if not isinstance(external_uuid, str) or not external_uuid.strip():
             raise ValueError('Outbox UUID must be nonempty')
+        external_uuid = self.safe_outbox_uuid(external_uuid)
         body = body or ''
         if kind == 'retract':
             if not isinstance(target_mid, str) or not target_mid.strip():
@@ -1698,6 +1886,7 @@ class Store:
             digest = hashlib.sha256(body.encode('utf-8')).hexdigest()
             uuid = hashlib.sha256(('bridge-announce:%s:%s' % (scope, digest))
                                   .encode('utf-8')).hexdigest()[:40]
+        uuid = self.safe_outbox_uuid(uuid)
         with self._transaction() as db:
             return self._publish_say(db, now, body, uuid, chat_id=chat_id, inbox_id=inbox_id)
 
@@ -1732,6 +1921,76 @@ class Store:
             body_hash=body_hash, uid=external_uuid, now=now)
         return {'ok': True, 'duplicate': False, 'kind': 'say', 'chat_id': chat_id,
                 'inbox_id': inbox_id, 'row_id': row_id, 'seq': seq, 'outbox_state': 'queued'}
+
+    def publish_file(self, consumer, now, attach, external_uuid, *, chat_id=None, inbox_id=None):
+        """把一个**本机文件**排进 outbox（``kind='file'``，2026-11-30 产物回传）。
+
+        ``attach`` 是 ``{'path': 绝对路径, 'name': 文件名, 'bytes': 字节数, 'sha256': 摘要}``。
+        与 ``publish_say`` 一样：发布权只给已注册消费者、同一 uuid 幂等、一个 uuid 只属于一种 kind。
+
+        为什么库里存绝对路径：发送动作在**另一个进程**（service 的 sender），它需要能直接打开文件；
+        代价是"路径可能在发送前被换掉"，所以 sender 发送前必须重新校验大小与摘要
+        （``Service.send_file_row``），不符就按失败处理，**不许**把变了的文件当产物发出去。
+        """
+        if not isinstance(attach, dict):
+            raise ValueError('File attachment must be a dict')
+        path = attach.get('path')
+        if not isinstance(path, str) or not path:
+            raise ValueError('File attachment needs a path')
+        payload = json.dumps({'path': path, 'name': str(attach.get('name') or ''),
+                              'bytes': int(attach.get('bytes') or 0),
+                              'sha256': str(attach.get('sha256') or '')},
+                             ensure_ascii=False, sort_keys=True)
+        if not isinstance(external_uuid, str) or not external_uuid.strip():
+            raise ValueError('Outbox UUID must be nonempty')
+        with self._transaction() as db:
+            self._require_consumer(db, consumer)
+            if (chat_id is None) == (inbox_id is None):
+                raise ValueError('A file needs exactly one of chat_id / inbox_id')
+            if inbox_id is not None:
+                message = db.execute('SELECT * FROM inbox WHERE id=?', (inbox_id,)).fetchone()
+                if message is None:
+                    return {'ok': False, 'code': 'inbox_not_found',
+                            'reason': 'message %s is not in this bridge' % inbox_id}
+                chat_id = message['chat_id']
+            elif not isinstance(chat_id, str) or not chat_id:
+                return {'ok': False, 'code': 'chat_required',
+                        'reason': 'a proactive file needs chat_id'}
+            existing = db.execute('SELECT * FROM outbox WHERE uuid=?', (external_uuid,)).fetchone()
+            if existing is not None:
+                if existing['kind'] != 'file':
+                    return {'ok': False, 'reason': 'file UUID already used by another outbox row'}
+                return {'ok': True, 'duplicate': True, 'kind': 'file',
+                        'chat_id': existing['chat_id'], 'inbox_id': existing['inbox_id'],
+                        'row_id': existing['row_id'], 'seq': existing['seq'],
+                        'outbox_state': existing['state']}
+            body_hash = hashlib.sha256(payload.encode('utf-8')).hexdigest()
+            row_id, seq = self._insert_outbox_row(
+                db, inbox_id=inbox_id, chat_id=chat_id, kind='file', body='',
+                body_hash=body_hash, uid=external_uuid, now=now, attach=payload)
+            return {'ok': True, 'duplicate': False, 'kind': 'file', 'chat_id': chat_id,
+                    'inbox_id': inbox_id, 'row_id': row_id, 'seq': seq,
+                    'outbox_state': 'queued'}
+
+    def outbox_file_sent(self, row_id, attempt, now, message_id=None):
+        """``kind='file'`` 的成功终态。
+
+        与 ``reply`` 的差别：**没有回读校验**。飞书的文件消息读回来只能证明"有那么一条文件消息"，
+        证明不了字节；与其做一个看起来在保护、实际证明不了任何事的校验，不如老实记
+        ``sent`` + ``reply_id``（有就记），把"内容是否一致"交给发送前的摘要校验。
+        """
+        with self._transaction() as db:
+            row = db.execute('SELECT * FROM outbox WHERE row_id=?', (row_id,)).fetchone()
+            if row is None or row['kind'] != 'file':
+                return False
+            if not self._live(row, attempt, now, ('send_started',)):
+                return False
+            db.execute(
+                "UPDATE outbox SET state='sent',reply_id=?,sent_at=?,"
+                "attempt_id=NULL,lease_until=NULL,error=NULL WHERE row_id=?",
+                (message_id if isinstance(message_id, str) and message_id else row['reply_id'],
+                 now, row_id))
+            return True
 
     @staticmethod
     def _require_consumer(db, consumer):
@@ -1879,7 +2138,59 @@ class Store:
             if isinstance(message_id, str) and message_id:
                 db.execute('INSERT OR IGNORE INTO task_messages(message_id,task_id) VALUES (?,?)',
                            (message_id, task_id))
-            return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
+            self._assign_card_no(db, task_id)
+            return self._task(db, db.execute(
+                'SELECT cards.card_no AS card_no, tasks.* FROM tasks'
+                ' LEFT JOIN cards ON cards.task_id=tasks.id WHERE tasks.id=?', (task_id,)).fetchone())
+
+    @staticmethod
+    def _backfill_card_numbers(db):
+        """给还没有卡号的历史任务补号（按 created_at, id 顺序，接在现有最大号后面）。
+
+        幂等：已有 cards 行的一律不动；卡号只增不减，所以补号不会改变任何老卡号。
+        """
+        rows = db.execute(
+            'SELECT tasks.id FROM tasks LEFT JOIN cards ON cards.task_id=tasks.id'
+            ' WHERE cards.card_no IS NULL ORDER BY tasks.created_at ASC, tasks.id ASC').fetchall()
+        if not rows:
+            return 0
+        nxt = db.execute('SELECT COALESCE(MAX(card_no),0) AS max_no FROM cards').fetchone()['max_no']
+        nxt = int(nxt)
+        for row in rows:
+            nxt += 1
+            db.execute('INSERT INTO cards(task_id, card_no) VALUES (?,?)', (row['id'], nxt))
+        return len(rows)
+
+    @staticmethod
+    def _assign_card_no(db, task_id):
+        """给一个任务分配**卡号**（正整数、只增、永不复用）。已有卡号则原样返回。
+
+        用 ``MAX(card_no)+1`` 而不是 ``COUNT(*)+1``：删过行也不会重号；
+        ``cards.card_no UNIQUE`` 是最后一道防线（并发/手改库会当场报错，不会静默串号）。
+        """
+        row = db.execute('SELECT card_no FROM cards WHERE task_id=?', (task_id,)).fetchone()
+        if row is not None:
+            return int(row['card_no'])
+        nxt = db.execute('SELECT COALESCE(MAX(card_no),0)+1 AS nxt FROM cards').fetchone()['nxt']
+        db.execute('INSERT INTO cards(task_id, card_no) VALUES (?,?)', (task_id, int(nxt)))
+        return int(nxt)
+
+    def card_no_for(self, task_id):
+        """任务 → 卡号（没有就现分配，保证"每个任务都有且只有一个卡号"）。"""
+        with self._transaction() as db:
+            return self._assign_card_no(db, task_id)
+
+    def task_by_card_no(self, card_no):
+        """卡号 → 任务（找不到返回 None）。反向映射与 :meth:`card_no_for` 同源，不会两套说法。"""
+        try:
+            number = int(card_no)
+        except (TypeError, ValueError):
+            return None
+        with self._lock:
+            row = self.connection.execute(
+                'SELECT tasks.* FROM tasks JOIN cards ON cards.task_id=tasks.id'
+                ' WHERE cards.card_no=?', (number,)).fetchone()
+            return self._task(self.connection, row) if row is not None else None
 
     def _approval_result(self, db, task_id, *, ok, applied, duplicate):
         row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
@@ -1939,7 +2250,7 @@ class Store:
         """第 N 次派活的幂等键。
 
         ``attempt <= 1`` 用短键（``work:<task_id>``，与 PR-3 已落库的历史事件兼容）；
-        被拦住后主人回「执行」会重派，那是**新的一次派活**，所以带上次序号。
+        被拦住后主人回「重试」会重派，那是**新的一次派活**，所以带上次序号。
         """
         attempt = int(attempt or 1)
         return 'work:' + task_id if attempt <= 1 else 'work:%s:%d' % (task_id, attempt)
@@ -2038,6 +2349,15 @@ class Store:
             db.execute("""UPDATE tasks SET state='cancelled',approval_mid=?,updated_at=?
                 WHERE id=? AND state='open'""", (approval_mid, now, task_id))
             return self._approval_result(db, task_id, ok=True, applied=True, duplicate=False)
+
+    def set_task_card(self, task_id, card, now):
+        """把卡片正文记到任务上（起草时卡号还没分配，所以先建任务、渲染、再补记）。"""
+        if not isinstance(card, str):
+            raise ValueError('task card must be a string')
+        with self._transaction() as db:
+            db.execute('UPDATE tasks SET card=?, updated_at=? WHERE id=?',
+                       (card, float(now), task_id))
+            return bool(db.total_changes)
 
     def note_task(self, task_id, text, now):
         """在账本上记一笔（**不推进状态**）：主人补充说明、或干活端的中途交代。
@@ -2396,37 +2716,49 @@ class Store:
                                (attempts, now, '这个任务连续 %d 轮没做完，要本人决定怎么继续' % attempts,
                                 row['id']))
                 else:
-                    db.execute('UPDATE tasks SET state=?,attempts=?,updated_at=? WHERE id=?',
+                    # 回 open 时必须**同时清掉 approval_mid**：`approval_queue` 只列"还没批的卡"，
+                    # 留着 approval_mid 会让这张卡既不在待批队列、也不在 blocked 队列，
+                    # 永远没人能执行/作废（2026-12-01 圆桌 P0）。
+                    db.execute('UPDATE tasks SET state=?,attempts=?,updated_at=?,approval_mid=NULL,'
+                               'approval_kind=NULL WHERE id=?',
                                ('open', attempts, now, row['id']))
             return len(rows)
 
     def approval_queue(self, limit=20):
-        """等主人批的卡，**按发出先后排**（``created_at`` 升序，同刻按 id）。
+        """等主人批的卡，按发出先后排（``created_at`` 升序，同刻按 id）。
 
-        编号只有这一个来源：``状态`` 列出来的 1/2/3 和 ``执行 2`` 认的 2 必须是同一张卡，
-        否则"第 2 张"就成了两套说法。所以谁都不许自己 ``ORDER BY`` 一遍。
+        ``card_no`` = 任务的 **rowid**（正整数、单调递增、永不复用——任务只改状态不删除），
+        它是**卡号**（任务卡片编号）：``状态`` 里显示 ``#12``，``批准 12`` 认的就是那张卡，
+        不会因为新卡进来而改变（以前的"列表序号"会随新卡挪位，可能批错卡）。
         """
         with self._lock:
             rows = self.connection.execute(
-                "SELECT * FROM tasks WHERE state='open' ORDER BY created_at ASC, id ASC LIMIT ?",
+                "SELECT cards.card_no AS card_no, tasks.* FROM tasks"
+                " JOIN cards ON cards.task_id=tasks.id"
+                " WHERE tasks.state='open' AND (tasks.approval_mid IS NULL OR tasks.approval_mid='')"
+                " ORDER BY tasks.created_at ASC, tasks.id ASC LIMIT ?",
                 (int(limit),)).fetchall()
             return [self._task(self.connection, row) for row in rows]
 
     def blocked_queue(self, limit=20):
         """等主人重新派活的活（``state='blocked'``），排序与 :meth:`approval_queue` 同一口径。
 
-        编号必须和 ``状态`` 列出来的那个 1/2/3 是同一张——否则「执行 2」就有两套说法。
+        ``card_no`` 与待批队列**共用同一套卡号**（都来自 cards 表）：``#12`` 不会既是
+        待批卡又是卡住的活。
         """
         with self._lock:
             rows = self.connection.execute(
-                "SELECT * FROM tasks WHERE state='blocked' ORDER BY created_at ASC, id ASC LIMIT ?",
+                "SELECT cards.card_no AS card_no, tasks.* FROM tasks"
+                " JOIN cards ON cards.task_id=tasks.id"
+                " WHERE tasks.state='blocked'"
+                " ORDER BY tasks.created_at ASC, tasks.id ASC LIMIT ?",
                 (int(limit),)).fetchall()
             return [self._task(self.connection, row) for row in rows]
 
     def redispatch_blocked(self, task_id, *, now, max_attempts=3):
         """被拦住的活重派一次：``blocked → running`` + 新的 ``work`` 事件。
 
-        * ``blocked`` 是"人还能做点什么"的状态，所以重派由主人触发（回「执行」），不自动重试；
+        * ``blocked`` 是"人还能做点什么"的状态，所以重派由主人触发（回「重试」），不自动重试；
         * 最多 ``max_attempts`` 次（含首次），到顶就把任务落 ``failed`` 并说清"别派了"——
           反复撞同一堵墙只会烧时间；
         * 返回 ``{'ok','applied','exhausted','attempt','work_event_id','work_queued','task'}``。
@@ -2485,10 +2817,15 @@ class Store:
         with self._lock:
             return self._dict(self.connection.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone())
 
-    def list_events(self, consumer=None, states=None, limit=50, newest_first=True):
+    def list_events(self, consumer=None, states=None, limit=50, newest_first=True, event_id=None):
         if not isinstance(limit, int) or not 1 <= limit <= 200:
             raise ValueError('limit must be 1..200')
         clauses, params = [], []
+        if event_id is not None:
+            if not isinstance(event_id, int) or isinstance(event_id, bool) or event_id <= 0:
+                raise ValueError('event_id must be a positive integer')
+            clauses.append('id=?')
+            params.append(event_id)
         if consumer is not None:
             clauses.append('consumer=?')
             params.append(consumer)
