@@ -56,7 +56,19 @@ lark-cli --version       # 已安装；--identity-mode user 时还必须已 `lar
 2. 到 KS 主机签登记令牌：`ks-enroll-admin.py issue --label <label> --name <姓名> --open-id <本人 open_id> --ttl 900`
 3. 同事装完**回来刷新 ACL 枚举**：`tools/tailnet-acl.py … --enumerate-devices --apply`
 
-## 1. 装：**一个 onboard 文件 + 一条命令**
+## 1. 装：给非技术同事的最短路径（双击，不用终端）
+
+管理员会发来一个 `feishu-onboard-<label>.zip`。同事（市场/运营）只做：
+
+1. 双击 zip 解压（系统自带"归档实用工具"即可）；
+2. 双击 **`双击我安装.app`** → 点「开始安装」→ 输一次开机密码 → 等 3 分钟；
+3. 装完弹窗里点「打开飞书」，在飞书里 @ 机器人发「帮助」。
+
+> 安装器会自动补齐两件容易卡住的事：**Command Line Tools**（苹果官方组件，弹窗点安装）
+> 和 **Tailscale 客户端**（自动下载安装）；全程不弹终端、不用敲命令。
+> 如果 mac 提示"来自身份不明的开发者"：右键点 `双击我安装.app` → 打开 → 再点"打开"（只需一次）。
+
+## 1.1 给 agent 的路径：**一个 onboard 文件 + 一条命令**
 
 管理员会把 `onboard.json`（连同 `authkey` / `enroll.token` / `bot-app-secret` 三个 0600 文件）
 放在同一个目录发给你。参数全写在 JSON 里，不用记开关：

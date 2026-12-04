@@ -40,42 +40,123 @@ REPO = Path(__file__).resolve().parent.parent
 EXCLUDE = {'.git', '__pycache__', '.pytest_cache', 'var', 'releases', 'coverage', 'node_modules',
            '.codegraph', '.DS_Store', 'research', 'coordination', 'reviews', 'acceptance'}
 
-MAC_ENTRY = r'''#!/bin/bash
-# 双击运行：装好桥 + 入网 + 登记。只需要输一次系统密码（供安装器内部 sudo 用）。
+MAC_INSTALLER = r'''#!/bin/bash
+# 非技术同事版安装入口：只弹对话框、不用终端、不用记命令。
+# 被「双击我安装.app」和「开始安装.command」共用；ONBOARD_DRY_RUN=1 时只检查不安装。
 set -uo pipefail
-cd "$(dirname "$0")" || exit 1
-LOG="$HOME/feishu-onboard-$(date +%Y%m%d-%H%M%S).log"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+cd "$HERE" || exit 1
+DRY="${ONBOARD_DRY_RUN:-0}"
+LOG="$HOME/Desktop/飞书助手-安装日志-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG") 2>&1
 echo "日志：$LOG"
 
+dialog() {   # dialog <标题图标 note|caution|stop> <正文> [按钮...]
+  local icon="$1"; shift
+  local body="$1"; shift
+  if [ "$DRY" = "1" ]; then echo "[dialog] $body"; return 0; fi
+  /usr/bin/osascript - "$body" "$icon" "$@" <<'OSA' >/dev/null 2>&1
+on run argv
+  set body to item 1 of argv
+  set iconKind to item 2 of argv
+  set buttonList to {}
+  repeat with i from 3 to (count of argv)
+    set end of buttonList to item i of argv
+  end repeat
+  if (count of buttonList) is 0 then set buttonList to {"好"}
+  set result to display dialog body buttons buttonList default button 1 with icon iconKind
+  return button text of result
+end run
+OSA
+}
+
+ask() {  # ask <正文> <按钮1> <按钮2> → 打印按钮名
+  local body="$1"; local yes="$2"; local no="$3"
+  if [ "$DRY" = "1" ]; then echo "$yes"; return 0; fi
+  /usr/bin/osascript - "$body" "$yes" "$no" <<'OSA' 2>/dev/null
+on run argv
+  set result to display dialog (item 1 of argv) buttons {item 2 of argv, item 3 of argv} default button 1 with icon note
+  return button text of result
+end run
+OSA
+}
+
+note() {    # 系统通知（不打断）
+  if [ "$DRY" = "1" ]; then echo "[notify] $1"; return 0; fi
+  /usr/bin/osascript - "$1" <<'OSA' >/dev/null 2>&1
+on run argv
+  display notification (item 1 of argv) with title "飞书助手"
+end run
+OSA
+}
+
+admin_ok() {  # 弹一次系统管理员密码框（原生对话框，不用在终端里输）
+  if [ "$DRY" = "1" ]; then echo "[admin] 预授权"; return 0; fi
+  /usr/bin/osascript -e 'do shell script "true" with administrator privileges' >/dev/null 2>&1
+}
+
+fail() {
+  note "安装没成功，正在准备日志"
+  pbcopy < "$LOG" 2>/dev/null || true
+  if [ "$DRY" != "1" ]; then open -R "$LOG" >/dev/null 2>&1 || true; fi
+  dialog stop "没装成功。日志已经复制到剪贴板（也放到了桌面），把它发给管理员就行。
+
+原因：$1"
+  exit 1
+}
+
 chmod 600 authkey enroll.token bot-app-secret 2>/dev/null || true
+[ -f onboard.json ] || fail "安装包里缺 onboard.json"
+
+if [ "$DRY" != "1" ]; then
+  answer="$(ask "要在这台 Mac 上安装「飞书助手」吗？
+
+安装过程约 3 分钟，期间需要输入一次开机密码。" "开始安装" "取消")"
+  [ "$answer" = "开始安装" ] || exit 0
+fi
 
 PY="${ONBOARD_PYTHON:-python3}"
 if ! command -v "$PY" >/dev/null 2>&1; then
-  echo "需要 python3（macOS 命令行工具）。正在尝试打开安装引导…"
-  xcode-select --install 2>/dev/null || true
-  echo "装好命令行工具后，再双击本文件一次。"
-  read -r -p "按回车关闭…" _
-  exit 1
-fi
+  dialog note "第一次安装需要苹果的一个开发工具（官方组件，约 1GB）。
 
-if [ "${ONBOARD_DRY_RUN:-0}" = "1" ]; then
-  echo "[dry-run] 参数检查模式，不会真的安装"
-  "$PY" -c 'import json,sys; json.load(open("onboard.json")); print("onboard.json 合法")'
-  echo "[dry-run] 将执行：python3 install.py --onboard-file onboard.json"
+接下来会弹出苹果的安装窗口：点「安装」，等它跑完，再双击本文件一次。"
+  xcode-select --install >/dev/null 2>&1 || true
   exit 0
 fi
 
-sudo -v || { echo "没拿到管理员授权，安装中止。"; read -r -p "按回车关闭…" _; exit 1; }
-"$PY" install.py --onboard-file onboard.json
-rc=$?
-if [ $rc -ne 0 ]; then
-  echo "安装失败（退出码 $rc），把上面的日志发给我。"
-else
-  echo "装好了。第一次用：在飞书里 @ 机器人 发一句话试试；发「帮助」看命令。"
+# Tailscale：没有就自动装（省掉"先去官网下载"这一步）
+if [ ! -d "/Applications/Tailscale.app" ]; then
+  note "正在下载 Tailscale 客户端…"
+  PKG="$(mktemp -d)/Tailscale.pkg"
+  if ! curl -fsSL --retry 2 -o "$PKG" "https://pkgs.tailscale.com/stable/Tailscale-latest-macos.pkg"; then
+    fail "下载 Tailscale 失败（网络问题？）。也可以先自己去 tailscale.com/download/mac 装好，再双击本文件。"
+  fi
+  admin_ok
+  if ! sudo -n /usr/sbin/installer -pkg "$PKG" -target / >/dev/null 2>&1; then
+    fail "Tailscale 安装失败（可能没给管理员授权）。"
+  fi
+  rm -rf "$(dirname "$PKG")"
 fi
-read -r -p "按回车关闭…" _
-exit $rc
+
+if [ "$DRY" = "1" ]; then
+  echo "[dry-run] 将执行：python3 install.py --onboard-file onboard.json"
+  echo "[dry-run] 到此为止（没有安装）"
+  exit 0
+fi
+
+admin_ok
+note "正在安装飞书助手，请稍等…"
+if ! TARGET_OPEN_ID="${TARGET_OPEN_ID:-}" "$PY" install.py --onboard-file onboard.json; then
+  fail "安装脚本报错了（日志里最后 30 行就是原因）。"
+fi
+
+answer="$(ask "装好了！
+
+现在去飞书里 @ 我，发一句「帮助」，就知道能干什么了。" "打开飞书" "好")"
+if [ "$answer" = "打开飞书" ]; then
+  open -a Feishu >/dev/null 2>&1 || open -a Lark >/dev/null 2>&1 || true
+fi
+exit 0
 '''
 
 WIN_ENTRY = r'''@echo off
@@ -113,16 +194,31 @@ if ($DryRun -or $env:ONBOARD_DRY_RUN -eq '1') {
 exit $LASTEXITCODE
 '''
 
+APP_INFO_PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>安装飞书助手</string>
+  <key>CFBundleDisplayName</key><string>双击我安装</string>
+  <key>CFBundleIdentifier</key><string>io.feishu-agent.onboard</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleExecutable</key><string>feishu-onboard</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSUIElement</key><true/>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+</dict>
+</plist>
+'''
+
 README = '''这是一台机器的"一键安装包"。
 
-macOS：双击「开始安装.command」，输入一次开机密码，等它跑完。
-  · 如果 mac 提示"无法打开/来自身份不明的开发者"：右键点它 → 打开 → 再点"打开"。
-  · 如果双击完全没反应：在"访达"里右键 → 显示简介 → 打开方式选"终端"，或者先解压时用
-    "归档实用工具"（不要用第三方解压工具，它会丢权限）。
-Windows：双击「开始安装.cmd」，在 UAC 弹窗点「是」，等它跑完。
+macOS：双击「双击我安装.app」，按提示点「开始安装」，输入一次开机密码，等 3 分钟。
+  · 如果提示"来自身份不明的开发者"：**右键点它 → 打开 → 再点"打开"**（只需一次）。
+  · 解压请用系统自带的"归档实用工具"（双击 zip 就是），不要用第三方解压工具。
+Windows：双击「开始安装.cmd」，在弹窗点「是」，等它跑完。
 
-不需要你打开终端、不需要敲命令。跑完后在飞书里 @ 机器人发一句话试试；
-发「帮助」能看它支持哪些命令。
+全程不用打开终端、不用敲任何命令。装完在飞书里 @ 机器人发「帮助」即可。
 '''
 
 
@@ -201,8 +297,20 @@ def build_bundle(*, label, name, ks_host, authkey_file, enroll_token_file, out_d
         config['identity'] = identity
     (bundle_dir / 'onboard.json').write_text(json.dumps(config, ensure_ascii=False, indent=2),
                                              encoding='utf-8')
+    installer = bundle_dir / 'install-mac.sh'
+    installer.write_text(MAC_INSTALLER, encoding='utf-8')
+    os.chmod(installer, 0o755)
+    # 双击 .app：不弹终端窗口，全程用系统对话框（给市场/运营同事看的那一面）
+    app = bundle_dir / '双击我安装.app'
+    (app / 'Contents' / 'MacOS').mkdir(parents=True)
+    (app / 'Contents' / 'Info.plist').write_text(APP_INFO_PLIST, encoding='utf-8')
+    launcher = app / 'Contents' / 'MacOS' / 'feishu-onboard'
+    launcher.write_text('#!/bin/bash\nexec "$(dirname "$0")/../../../install-mac.sh" "$@"\n',
+                        encoding='utf-8')
+    os.chmod(launcher, 0o755)
+    # 兜底入口：万一 Finder 不认 .app，双击这个（终端里跑同一个脚本）
     entry = bundle_dir / '开始安装.command'
-    entry.write_text(MAC_ENTRY, encoding='utf-8')
+    entry.write_text('#!/bin/bash\nexec "$(dirname "$0")/install-mac.sh" "$@"\n', encoding='utf-8')
     os.chmod(entry, 0o755)
     (bundle_dir / '开始安装.cmd').write_text(WIN_ENTRY.replace('\n', '\r\n'), encoding='utf-8')
     # PowerShell 5.1 读 UTF-8 **必须带 BOM**，否则中文注释会把字符串解析弄坏（真机踩过）

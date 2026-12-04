@@ -62,6 +62,7 @@ class OnboardBundleTests(unittest.TestCase):
         joined = '\n'.join(names)
         self.assertIn('开始安装.command', joined)
         self.assertIn('开始安装.cmd', joined)
+        self.assertIn('install-mac.sh', joined)
         self.assertIn('start-install.ps1', joined)
         self.assertIn('onboard.json', joined)
         self.assertIn('install.py', joined)
@@ -88,11 +89,27 @@ class OnboardBundleTests(unittest.TestCase):
         self.assertIn('param([switch]$DryRun)', self.builder.WIN_PS1)
         self.assertIn('[dry-run]', self.builder.WIN_PS1)
 
-    def test_mac_entry_uses_the_onboard_file(self):
-        # 一个文件说清所有参数：双击入口只跑 `install.py --onboard-file onboard.json`
-        self.assertIn('--onboard-file onboard.json', self.builder.MAC_ENTRY)
-        self.assertIn('chmod 600', self.builder.MAC_ENTRY)
-        self.assertNotIn('--tailnet-authkey-file', self.builder.MAC_ENTRY)
+    def test_mac_installer_uses_the_onboard_file(self):
+        # 一个文件说清所有参数：安装脚本只跑 `install.py --onboard-file onboard.json`
+        self.assertIn('--onboard-file onboard.json', self.builder.MAC_INSTALLER)
+        self.assertIn('chmod 600', self.builder.MAC_INSTALLER)
+        self.assertNotIn('--tailnet-authkey-file', self.builder.MAC_INSTALLER)
+
+    def test_mac_installer_is_gui_only_for_non_technical_people(self):
+        # 不弹终端、不敲命令：全部走系统对话框 + 通知；Tailscale 自动装；日志自动复制
+        for needle in ('display dialog', 'display notification', 'xcode-select --install',
+                       'Tailscale-latest-macos.pkg', 'pbcopy'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.builder.MAC_INSTALLER)
+
+    def test_bundle_ships_a_double_click_app(self):
+        result = self.build()
+        with zipfile.ZipFile(result['archive']) as zf:
+            names = zf.namelist()
+        joined = '\n'.join(names)
+        self.assertIn('双击我安装.app/Contents/Info.plist', joined)
+        self.assertIn('双击我安装.app/Contents/MacOS/feishu-onboard', joined)
+        self.assertIn('install-mac.sh', joined)
 
 
 class BundleSecretHygieneTests(unittest.TestCase):
@@ -187,3 +204,33 @@ class AgentInstallInputsTests(unittest.TestCase):
                        'im:chat:readonly'):
             with self.subTest(needle=needle):
                 self.assertIn(needle, self.text)
+
+
+class AdminOnboardScriptTests(unittest.TestCase):
+    """管理员一条命令：备 key / 签令牌 / 打包 / 打印同事那一步（dry-run 可复跑）。"""
+
+    def setUp(self):
+        self.script = ROOT / 'tools' / 'onboard-host.sh'
+
+    def test_script_is_executable_and_syntactically_valid(self):
+        self.assertTrue(self.script.exists())
+        import subprocess
+        done = subprocess.run(['bash', '-n', str(self.script)], capture_output=True,
+                              text=True, encoding='utf-8', errors='replace')
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_dry_run_prints_the_three_steps_and_stops(self):
+        import subprocess
+        done = subprocess.run(['bash', str(self.script),
+                               '--label', 'demo', '--name', '演示', '--open-id', 'ou_demo',
+                               '--ks-host', 'ks.example.ts.net',
+                               '--api-token-file', '/tmp/nope',
+                               '--ks-ssh', 'root@ks.example.ts.net', '--dry-run'],
+                              capture_output=True, text=True,
+                              encoding='utf-8', errors='replace')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for needle in ('①', '②', '③', '到此为止', '没有发 key'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, done.stdout)
+        # dry-run 绝不能真的发 key / 签令牌
+        self.assertNotIn('tskey-', done.stdout)

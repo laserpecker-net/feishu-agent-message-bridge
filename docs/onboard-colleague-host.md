@@ -29,7 +29,7 @@ ssh root@<ks-host> "python3 /opt/ks-enroll/ks-enroll-admin.py issue \
 # ③ 把那台机需要的两个文件送过去：colleague-01.authkey、登记令牌文件（都 0600）
 ```
 
-## 2. 同事机器：**双击就装，不跑命令**
+## 2. 同事机器：**双击就装，不跑命令**（面向市场/运营）
 
 管理员把那台机的包打出来（一条命令，管理员在自己机器上跑）：
 
@@ -46,8 +46,9 @@ python3 tools/make-onboard-bundle.py --label colleague-01 --name <姓名> \
 
 把 zip 发给同事，同事**只做一件事**：
 
-- **macOS**：双击 `开始安装.command` → 输一次开机密码 → 等它跑完。
-  （若提示"来自身份不明的开发者"：右键 → 打开；zip 请用系统"归档实用工具"解压，别用第三方工具，会丢执行位）
+- **macOS**：双击 **`双击我安装.app`** → 「开始安装」→ 输一次开机密码 → 等 3 分钟。
+  安装器会自动装 Tailscale（下载官方 pkg）与 Command Line Tools（苹果弹窗点安装）；
+  若提示"来自身份不明的开发者"：右键 → 打开（只需一次）。`.command` 是 Finder 不认 `.app` 时的兜底。
 - **Windows**：双击 `开始安装.cmd` → UAC 点「是」→ 等它跑完。
 
 包里已经带了：仓库树、`authkey`（0600）、`enroll.token`（0600）、`onboard.json`（label/KS 地址/
