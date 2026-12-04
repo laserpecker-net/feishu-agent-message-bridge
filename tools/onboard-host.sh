@@ -26,6 +26,34 @@ IDENTITY_MODE=""; DRY=0; TTL=3600
 die() { echo "错误：$*" >&2; exit 2; }
 run() { if [ "$DRY" = "1" ]; then echo "[dry-run] $*"; else "$@"; fi; }
 
+print_handoff() {
+  local zip="$1"
+  cat <<EOF
+
+──────────────────────────────────────────────
+✅ 把这个文件发给同事：${zip}
+
+下面这段话可以直接复制到飞书发给他（也可以只发 zip，让他看包里的 README）：
+
+┌─ 复制从这里开始 ──────────────────────────────
+这是给你电脑装的「飞书助手」安装包，双击就能装，不用敲任何命令。
+
+Mac：解压后双击「双击我安装.app」→ 点「开始安装」→ 输一次开机密码
+Windows：解压后双击「双击我安装.cmd」→ 点「开始安装」→ 授权弹窗点「是」
+（Windows 第一次装可能要重启一次电脑：重启后双击同一个文件继续就行，装好的部分不会重来）
+
+装完在飞书里 @ 机器人 发一句「帮助」，就知道它能干什么了。
+装的过程中任何弹窗看不懂，截图发我就行。
+└─ 复制到这里结束 ──────────────────────────────
+
+他装完，你在本机跑这一条刷新 ACL（新设备才进白名单）：
+  python3 tools/tailnet-acl.py --ks-host ${KS_HOST} --token-file ${API_TOKEN_FILE} --enumerate-devices --apply
+
+⚠️ 两个时效：Tailscale key ${TTL} 秒、登记令牌 15 分钟——今天就发，别隔夜。
+EOF
+}
+
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --label) LABEL="$2"; shift 2 ;;
@@ -88,22 +116,10 @@ fi
 if [ "$DRY" = "1" ]; then
   echo "[dry-run] python3 tools/make-onboard-bundle.py ${BUNDLE_ARGS[*]}"
   echo "[dry-run] 到此为止：没有发 key、没有签令牌、没有打包"
+  print_handoff "(dry-run) $OUT/feishu-onboard-${LABEL}.zip"
   exit 0
 fi
 python3 tools/make-onboard-bundle.py "${BUNDLE_ARGS[@]}"
 
 ZIP="$OUT/feishu-onboard-${LABEL}.zip"
-cat <<EOF
-
-──────────────────────────────────────────────
-✅ 把这一个文件发给同事：$ZIP
-
-他要做的**唯一一步**：解压后双击「双击我安装.app」→「开始安装」→ 输一次开机密码。
-（打不开就先右键点它 → 打开 → 再点"打开"）
-
-他装完，你在本机跑这一条刷新 ACL（新设备才进白名单）：
-  python3 tools/tailnet-acl.py --ks-host $KS_HOST \\
-      --token-file $API_TOKEN_FILE --enumerate-devices --apply
-
-⚠️ 两个时效：Tailscale key $TTL 秒、登记令牌 15 分钟——今天就发，别隔夜。
-EOF
+print_handoff "$ZIP"

@@ -44,7 +44,8 @@ python3 tools/make-onboard-bundle.py --label colleague-01 --name <姓名> \
 # 产物：~/Documents/dsh-ops/bundles/feishu-onboard-colleague-01.zip
 ```
 
-把 zip 发给同事，同事**只做一件事**：
+把 zip 发给同事，同事**只做一件事**（`onboard-host.sh` 跑完会直接打出一段**可复制粘贴**的飞书消息，
+里面已经写好 Mac/Windows 两步和"Windows 可能要重启一次"的提示，照抄发给同事即可）：
 
 - **macOS**：双击 **`双击我安装.app`** → 「开始安装」→ 输一次开机密码 → 等 3 分钟。
   安装器会自动装 Tailscale（下载官方 pkg）与 Command Line Tools（苹果弹窗点安装）；

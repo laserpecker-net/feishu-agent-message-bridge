@@ -79,6 +79,10 @@ class OnboardBundleTests(unittest.TestCase):
         mode = (info.external_attr >> 16) & 0o777
         self.assertEqual(mode, 0o755, '解压后没有 +x 就双击没反应')
 
+    def test_readme_mentions_the_windows_restart(self):
+        self.assertIn('重启', self.builder.README)
+        self.assertIn('重启后再双击同一个文件', self.builder.README)
+
     def test_secrets_are_600_in_the_staging_copy(self):
         # 直接调用内部写文件函数，确认权限纪律（zip 里的权限另有用例）
         folder = Path(self.temp.name) / 'secret-check'
@@ -242,3 +246,18 @@ class AdminOnboardScriptTests(unittest.TestCase):
                 self.assertIn(needle, done.stdout)
         # dry-run 绝不能真的发 key / 签令牌
         self.assertNotIn('tskey-', done.stdout)
+
+    def test_it_prints_a_ready_to_send_message_including_the_windows_reboot_hint(self):
+        import subprocess
+        done = subprocess.run(['bash', str(self.script),
+                               '--label', 'demo', '--name', '演示', '--open-id', 'ou_demo',
+                               '--ks-host', 'ks.example.ts.net',
+                               '--api-token-file', '/tmp/nope',
+                               '--ks-ssh', 'root@ks.example.ts.net', '--dry-run'],
+                              capture_output=True, text=True,
+                              encoding='utf-8', errors='replace')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for needle in ('复制从这里开始', '复制到这里结束', '双击我安装.app', '双击我安装.cmd',
+                       '重启一次电脑', '重启后双击同一个文件'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, done.stdout)
