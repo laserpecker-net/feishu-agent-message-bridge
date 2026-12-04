@@ -161,8 +161,9 @@ exit 0
 
 WIN_ENTRY = r'''@echo off
 chcp 65001 >nul
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-install.ps1"
-if errorlevel 1 pause
+rem 双击我安装：先开图形界面（不用看黑窗口）；GUI 起不来再退回控制台版
+powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0start-install-gui.ps1"
+if errorlevel 2 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-install.ps1"
 '''
 
 WIN_PS1 = r'''# Windows 入口：读 onboard.json，调用现成的 install-windows.ps1（同一套经过真机验证的参数）
@@ -211,12 +212,142 @@ APP_INFO_PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 '''
 
+WIN_GUI = r'''# 给非技术同事的 Windows 入口：一个窗口、一个按钮，不用看命令行。
+param([switch]$DryRun)
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$cfg = Get-Content -LiteralPath (Join-Path $here 'onboard.json') -Raw | ConvertFrom-Json
+$script = Join-Path $here 'dist/wsl2/install-windows.ps1'
+$log = Join-Path ([Environment]::GetFolderPath('Desktop')) ('飞书助手-安装日志-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
+
+$distro = 'Ubuntu-24.04'
+if ($cfg.distro) { $distro = $cfg.distro }
+$installArgs = @{ Mode = 'Install'; Distro = $distro; TailnetJoin = $true;
+                  TailnetKsHost = $cfg.ks_host; TailnetLabel = $cfg.label }
+if ($cfg.tailnet_tag) { $installArgs['TailnetTag'] = $cfg.tailnet_tag }
+if ($cfg.enroll_token_file) { $installArgs['EnrollTokenFile'] = (Join-Path $here 'enroll.token') }
+if ($cfg.linux_user) { $installArgs['LinuxUser'] = $cfg.linux_user }
+
+if ($DryRun) {
+    $pretty = ($installArgs.GetEnumerator() | ForEach-Object { '-' + $_.Key + ' ' + $_.Value }) -join ' '
+    Write-Output ('install-windows.ps1 ' + $pretty)
+    Write-Output ('日志将写到：' + $log)
+    Write-Output '[dry-run] 到此为止'
+    exit 0
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = '安装飞书助手'
+$form.Size = New-Object System.Drawing.Size(560, 300)
+$form.StartPosition = 'CenterScreen'
+$form.FormBorderStyle = 'FixedDialog'
+$form.MaximizeBox = $false
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = '要在这台电脑上安装「飞书助手」吗？'
+$title.Font = New-Object System.Drawing.Font('Microsoft YaHei', 14, [System.Drawing.FontStyle]::Bold)
+$title.AutoSize = $true
+$title.Location = New-Object System.Drawing.Point(24, 20)
+$form.Controls.Add($title)
+
+$status = New-Object System.Windows.Forms.Label
+$status.Text = '点「开始安装」，过程中可能弹一次管理员授权，点「是」即可。' + "`r`n" + '大约 5–10 分钟；如果提示需要重启，重启后双击本文件继续。'
+$status.Size = New-Object System.Drawing.Size(500, 90)
+$status.Location = New-Object System.Drawing.Point(24, 60)
+$form.Controls.Add($status)
+
+$start = New-Object System.Windows.Forms.Button
+$start.Text = '开始安装'
+$start.Size = New-Object System.Drawing.Size(140, 40)
+$start.Location = New-Object System.Drawing.Point(24, 200)
+$form.Controls.Add($start)
+
+$openLog = New-Object System.Windows.Forms.Button
+$openLog.Text = '查看日志'
+$openLog.Size = New-Object System.Drawing.Size(110, 40)
+$openLog.Location = New-Object System.Drawing.Point(180, 200)
+$openLog.Enabled = $false
+$form.Controls.Add($openLog)
+
+$exit = New-Object System.Windows.Forms.Button
+$exit.Text = '退出'
+$exit.Size = New-Object System.Drawing.Size(110, 40)
+$exit.Location = New-Object System.Drawing.Point(306, 200)
+$form.Controls.Add($exit)
+
+$state = @{ proc = $null; timer = $null }
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 1500
+$state.timer = $timer
+
+$timer.Add_Tick({
+    $proc = $state.proc
+    if ($null -eq $proc) { return }
+    if (-not $proc.HasExited) {
+        if (Test-Path -LiteralPath $log) {
+            $tail = Get-Content -LiteralPath $log -Tail 1 -ErrorAction SilentlyContinue
+            if ($tail) { $status.Text = "正在安装…`r`n" + [string]$tail }
+        }
+        return
+    }
+    $timer.Stop()
+    $code = $proc.ExitCode
+    $openLog.Enabled = $true
+    $start.Enabled = $true
+    if ($code -eq 0) {
+        $status.Text = '装好了！去飞书里 @ 机器人发一句「帮助」即可。'
+        [System.Windows.Forms.MessageBox]::Show('装好了！`r`n`r`n现在打开飞书，@ 机器人发「帮助」看看能做什么。', '安装完成',
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    }
+    elseif ($code -eq 3010) {
+        $status.Text = '需要重启一次电脑，重启后再双击本文件继续。'
+        $answer = [System.Windows.Forms.MessageBox]::Show('Windows 需要重启一次才能继续。`r`n`r`n点「是」立刻重启（30 秒后），重启完再双击本文件；点「否」自己稍后重启。',
+            '需要重启', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        if ($answer -eq 'Yes') { shutdown.exe /r /t 30 /c '安装飞书助手：重启后继续' | Out-Null }
+    }
+    else {
+        $status.Text = '没装成功（退出码 ' + $code + '）。日志已经放到桌面，发给管理员即可。'
+        [System.Windows.Forms.MessageBox]::Show('没装成功，退出码 ' + $code + '。`r`n`r`n桌面上有一份「飞书助手-安装日志」文件，把它发给管理员就行。',
+            '安装未完成', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    }
+})
+
+$start.Add_Click({
+    $start.Enabled = $false
+    $status.Text = '正在启动安装…如果弹出管理员授权，请点「是」。'
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $script + '"'))
+    foreach ($key in $installArgs.Keys) {
+        $value = $installArgs[$key]
+        if ($value -is [bool] -or $value -is [switch]) {
+            if ($value) { $argList += ('-' + $key) }
+        } else {
+            $argList += ('-' + $key); $argList += ('"' + [string]$value + '"')
+        }
+    }
+    $argLine = $argList -join ' '
+    $state.proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $log -RedirectStandardError ($log + '.err')
+    $timer.Start()
+})
+
+$openLog.Add_Click({ if (Test-Path -LiteralPath $log) { Start-Process notepad.exe $log } })
+$exit.Add_Click({ $form.Close() })
+$form.Add_Shown({ $form.Activate() })
+
+[void]$form.ShowDialog()
+exit 0
+'''
+
 README = '''这是一台机器的"一键安装包"。
 
 macOS：双击「双击我安装.app」，按提示点「开始安装」，输入一次开机密码，等 3 分钟。
   · 如果提示"来自身份不明的开发者"：**右键点它 → 打开 → 再点"打开"**（只需一次）。
   · 解压请用系统自带的"归档实用工具"（双击 zip 就是），不要用第三方解压工具。
-Windows：双击「开始安装.cmd」，在弹窗点「是」，等它跑完。
+Windows：双击「双击我安装.cmd」，点「开始安装」，管理员授权点「是」，等它跑完。
 
 全程不用打开终端、不用敲任何命令。装完在飞书里 @ 机器人发「帮助」即可。
 '''
@@ -312,7 +443,8 @@ def build_bundle(*, label, name, ks_host, authkey_file, enroll_token_file, out_d
     entry = bundle_dir / '开始安装.command'
     entry.write_text('#!/bin/bash\nexec "$(dirname "$0")/install-mac.sh" "$@"\n', encoding='utf-8')
     os.chmod(entry, 0o755)
-    (bundle_dir / '开始安装.cmd').write_text(WIN_ENTRY.replace('\n', '\r\n'), encoding='utf-8')
+    (bundle_dir / '双击我安装.cmd').write_text(WIN_ENTRY.replace('\n', '\r\n'), encoding='utf-8')
+    (bundle_dir / 'start-install-gui.ps1').write_text(WIN_GUI, encoding='utf-8-sig')
     # PowerShell 5.1 读 UTF-8 **必须带 BOM**，否则中文注释会把字符串解析弄坏（真机踩过）
     (bundle_dir / 'start-install.ps1').write_text(WIN_PS1, encoding='utf-8-sig')
     (bundle_dir / 'README-同事.txt').write_text(README, encoding='utf-8')

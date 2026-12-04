@@ -61,7 +61,8 @@ class OnboardBundleTests(unittest.TestCase):
         names = zipfile.ZipFile(archive).namelist()
         joined = '\n'.join(names)
         self.assertIn('开始安装.command', joined)
-        self.assertIn('开始安装.cmd', joined)
+        self.assertIn('双击我安装.cmd', joined)
+        self.assertIn('start-install-gui.ps1', joined)
         self.assertIn('install-mac.sh', joined)
         self.assertIn('start-install.ps1', joined)
         self.assertIn('onboard.json', joined)
@@ -88,6 +89,13 @@ class OnboardBundleTests(unittest.TestCase):
     def test_windows_entry_supports_dry_run(self):
         self.assertIn('param([switch]$DryRun)', self.builder.WIN_PS1)
         self.assertIn('[dry-run]', self.builder.WIN_PS1)
+
+    def test_windows_gui_is_one_window_one_button(self):
+        # 非技术同事版：WinForms 窗口 + 一个「开始安装」按钮；成功/需重启/失败三种结局都有话说
+        for needle in ('System.Windows.Forms', '开始安装', 'MessageBox', '3010',
+                       'shutdown.exe', '安装日志'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.builder.WIN_GUI)
 
     def test_mac_installer_uses_the_onboard_file(self):
         # 一个文件说清所有参数：安装脚本只跑 `install.py --onboard-file onboard.json`

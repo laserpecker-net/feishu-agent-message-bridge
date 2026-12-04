@@ -49,7 +49,8 @@ python3 tools/make-onboard-bundle.py --label colleague-01 --name <姓名> \
 - **macOS**：双击 **`双击我安装.app`** → 「开始安装」→ 输一次开机密码 → 等 3 分钟。
   安装器会自动装 Tailscale（下载官方 pkg）与 Command Line Tools（苹果弹窗点安装）；
   若提示"来自身份不明的开发者"：右键 → 打开（只需一次）。`.command` 是 Finder 不认 `.app` 时的兜底。
-- **Windows**：双击 `开始安装.cmd` → UAC 点「是」→ 等它跑完。
+- **Windows**：双击 **`双击我安装.cmd`** → 图形窗口点「开始安装」→ UAC 点「是」→ 等它跑完。
+  第一次装会补 WSL2/依赖，可能需要重启一次；重启后再双击同一文件继续（已完成的步骤会跳过）。
 
 包里已经带了：仓库树、`authkey`（0600）、`enroll.token`（0600）、`onboard.json`（label/KS 地址/
 身份参数）、以及两个平台入口脚本。入口做的事和"手跑一条命令"完全一样：
