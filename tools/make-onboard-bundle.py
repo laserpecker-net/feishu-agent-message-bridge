@@ -124,6 +124,72 @@ if ! command -v "$PY" >/dev/null 2>&1; then
   exit 0
 fi
 
+# 飞书命令行工具：没有就自动装（Node → lark-cli），没登录就弹浏览器登录。
+# 依据：as_user 模式要求本机 lark-cli 已登录本人；干净的新 mac 上这两样都没有。
+NODE_PKG=""
+ensure_node() {
+  if [ "${ONBOARD_SIMULATE_MISSING:-0}" = "1" ]; then
+    echo "[simulate] 将下载并安装 Node.js LTS（官方 pkg）"
+    return 0
+  fi
+  command -v node >/dev/null 2>&1 && return 0
+  note "正在准备 Node.js（飞书命令行工具的运行环境）…"
+  local version
+  version="$("$PY" - <<'PYNODE'
+import json, urllib.request
+data = json.load(urllib.request.urlopen("https://nodejs.org/dist/index.json", timeout=20))
+for item in data:
+    if item.get("lts"):
+        print(item["version"])
+        break
+PYNODE
+)"
+  [ -n "$version" ] || return 1
+  NODE_PKG="$(mktemp -d)/node.pkg"
+  curl -fsSL --retry 2 -o "$NODE_PKG" "https://nodejs.org/dist/${version}/node-${version}-darwin-$(uname -m | sed 's/x86_64/x64/').pkg" || return 1
+  admin_ok
+  sudo -n /usr/sbin/installer -pkg "$NODE_PKG" -target / >/dev/null 2>&1
+}
+
+ensure_lark_cli() {
+  if [ "${ONBOARD_SIMULATE_MISSING:-0}" = "1" ]; then
+    echo "[simulate] 缺 Node.js 时先装官方 pkg，然后 npm install -g @larksuite/cli"
+    return 0
+  fi
+  if command -v lark-cli >/dev/null 2>&1; then return 0; fi
+  ensure_node || { fail "装 Node.js 失败（网络问题？）。也可以先自己装 Node 再双击我。"; }
+  note "正在安装飞书命令行工具（约 1 分钟）…"
+  admin_ok
+  if ! sudo -n env "PATH=$PATH" npm install -g @larksuite/cli >/dev/null 2>&1; then
+    fail "装飞书命令行工具失败（npm 报错）。"
+  fi
+  hash -r
+  command -v lark-cli >/dev/null 2>&1 || fail "装完了但找不到 lark-cli（PATH 问题）。"
+}
+
+ensure_lark_login() {
+  if [ "${ONBOARD_SIMULATE_MISSING:-0}" = "1" ]; then
+    echo "[simulate] 将打开浏览器登录飞书"
+    return 0
+  fi
+  local status
+  status="$(lark-cli auth status --json 2>/dev/null || true)"
+  echo "$status" | "$PY" -c 'import json,sys
+try:
+    data = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    sys.exit(1)
+user = ((data.get("identities") or {}).get("user") or {})
+sys.exit(0 if str(user.get("openId") or "").startswith("ou_") else 1)' && return 0
+  dialog note "接下来会打开浏览器，用**你自己的飞书账号**登录并授权。
+
+点「继续」后会跳到飞书登录页。"
+  lark-cli auth login || fail "飞书登录没完成（浏览器里点取消/超时）。重新双击我再来一次即可。"
+}
+
+ensure_lark_cli
+ensure_lark_login
+
 # Tailscale：没有就自动装（省掉"先去官网下载"这一步）
 if [ ! -d "/Applications/Tailscale.app" ]; then
   note "正在下载 Tailscale 客户端…"

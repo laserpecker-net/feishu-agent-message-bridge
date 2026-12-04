@@ -13,7 +13,8 @@ python3 --version        # ≥ 3.9
 git --version
 curl -s -o /dev/null -w '%{http_code}\n' https://open.feishu.cn   # 能出网（飞书 API）
 sudo -v                  # 有 sudo（安装器内部要用 root 装依赖/起服务）；**不要 sudo 跑安装器**
-lark-cli --version       # 已安装；--identity-mode user 时还必须已 `lark-cli auth login`（本人账号）
+lark-cli --version       # 已安装；--identity-mode user 时还必须已登录本人
+                         # （mac 双击包会**自动**补 Node/lark-cli 并弹浏览器登录；命令行装则自己先 `lark-cli auth login`）
 ```
 
 - macOS：需要先装 **Tailscale.app**（安装器不会自动装）；`--with-dsh-consumer` 需要本机 dsh 已登录。

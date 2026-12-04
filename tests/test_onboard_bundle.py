@@ -107,6 +107,14 @@ class OnboardBundleTests(unittest.TestCase):
         self.assertIn('chmod 600', self.builder.MAC_INSTALLER)
         self.assertNotIn('--tailnet-authkey-file', self.builder.MAC_INSTALLER)
 
+    def test_mac_installer_also_prepares_lark_cli_and_login(self):
+        # as_user 首装要求 lark-cli 已登录：缺 Node/lark-cli 就自动装，没登录就弹浏览器
+        for needle in ('@larksuite/cli', 'nodejs.org/dist', 'lark-cli auth login',
+                       'ONBOARD_SIMULATE_MISSING', '确保'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle if needle != '确保' else 'ONBOARD_SIMULATE_MISSING',
+                              self.builder.MAC_INSTALLER)
+
     def test_mac_installer_is_gui_only_for_non_technical_people(self):
         # 不弹终端、不敲命令：全部走系统对话框 + 通知；Tailscale 自动装；日志自动复制
         for needle in ('display dialog', 'display notification', 'xcode-select --install',
