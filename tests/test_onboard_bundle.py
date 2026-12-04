@@ -269,3 +269,31 @@ class AdminOnboardScriptTests(unittest.TestCase):
                        '重启一次电脑', '重启后双击同一个文件'):
             with self.subTest(needle=needle):
                 self.assertIn(needle, done.stdout)
+
+
+class PortalSpecTests(unittest.TestCase):
+    """门户流程要有一份可执行的规格：页面、时序、安全清单、绕不过的两件事。"""
+
+    def setUp(self):
+        self.text = (ROOT / 'docs' / 'portal.md').read_text(encoding='utf-8')
+
+    def test_flow_names_the_three_screens_and_one_button(self):
+        for needle in ('/i/<code>', '生成我的安装包', '检查安装状态', '/admin',
+                       '只下载配置文件'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.text)
+
+    def test_it_states_what_the_server_does_behind_the_button(self):
+        for needle in ('Tailscale 管理 API', '登记令牌', 'onboard.json', '打包'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.text)
+
+    def test_it_keeps_the_honest_limits(self):
+        for needle in ('浏览器不能替人装软件', '重启'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.text)
+
+    def test_security_checklist_covers_the_dangerous_parts(self):
+        for needle in ('128 bit', '一次性下载', '限流', 'Funnel', '0600'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.text)

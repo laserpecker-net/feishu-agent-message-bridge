@@ -15,6 +15,8 @@
 - **人装（双击）**：管理员打一个 `feishu-onboard-<label>.zip`，同事双击 `开始安装.command`（mac）
   或 `开始安装.cmd`（Windows），输一次密码/UAC 即可。见
   [docs/onboard-colleague-host.md](docs/onboard-colleague-host.md)。
+- **网页自服务（规划中）**：KS 上跑一个安装门户，同事打开链接 → 生成并下载自己的安装包 → 双击装 →
+  页面显示"已登记"。流程与安全清单见 [docs/portal.md](docs/portal.md)。
 - **agent 装**：把仓库地址和三个凭据文件交给同事的 agent，让它照
   [AGENT-INSTALL.md](AGENT-INSTALL.md) 做（clone → 一条安装命令 → 五条自检 → 删凭据 → 回报）。
 
