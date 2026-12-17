@@ -4778,7 +4778,7 @@ POST /approve {decision:"approve"} → ok:true, state=running, approval_kind=pan
 
 **判据**
 
-- `/usr/bin/python3 -m pytest -q`：**2488 passed, 1 skipped**（2026-12-17 10:42）；
+- `/usr/bin/python3 -m pytest -q`：修复交付时 **2488 passed, 1 skipped**（10:42）；加上清账工具 3 条后 **2491 passed, 1 skipped**（11:21）；
 - `cd dsh-plugin && node --test "test/*.test.js"`：**68 pass**（含新增的 scope、lite 不注册、
   old-bridge `--keep-event` 回退、复制文案断言）；
 - 新增 `tests/test_task_scheduling_audit.py`：恢复后单可领事件、recover→escalate→expire 不误作废、
@@ -4790,13 +4790,42 @@ POST /approve {decision:"approve"} → ok:true, state=running, approval_kind=pan
 
 **没有做/仍存在的**
 
-- 桥侧修复只在工作树，**尚未发布 release、未重启桥**；当前生产仍跑 `ed043de3…`。发布后先重启
-  桥/worker，再热重载面板（面板复制文案里的 `--keep-event` 需要新桥；`report` 已兼容旧桥）。
-- `tsk_27435…` 是真实仍在进行的人工任务，没有替主人收尾；需要时 `feishu-bridge task finish
-  tsk_27435a4bd70b --body-file -`（发布后可用）或发版后由面板收尾。
+- 修复交付时桥侧只在工作树；**2026-12-17 11:13 已发布 release `19ad762439462c4b` 并重启**
+  （见下节）。发布前生产跑 `ed043de3…` 是历史状态。
+- `tsk_27435…` 是真实仍在进行的人工任务，没有替主人收尾；清账后它是唯一保留的在办任务，
+  需要时 `feishu-bridge task finish tsk_27435a4bd70b --body-file -` 或由面板收尾。
 - attention 栏每来源只加载 5 条：超过 5 条时 `total` 按已加载行归并会偏小，ref 也只保留上限内；
   权威清单是 `feishu-bridge attention list`。
 - `sessionWork:true` 旧模式只能领 `scope='worker'` 的事件，owner 任务请走 lite「复制=接手」。
 - 交接/复制文案仍是"先 take 后 copy"：clipboard 被浏览器拦截时事件已收口，当前只在界面报错，
   没有自动重试复制（下一步可把 copy 放到 take 前或用 Retry 状态）。
 - worker 网络出口、OS 级读隔离、设备 API 自报 header 等既有架构项未在本轮处理。
+
+
+## 2026-12-17 11:13：发布、重启、公共仓库推送与清账
+
+主人指示："发布、重启、Commit、Push、清理历史任务和消息。"
+
+- **Commit / Push**：本机 `main` 提交 `73ef5d2`（含修复、`tools/clean-history.py`、验收记录）；
+  按公开仓库纪律用 `bash tools/sync-public.sh "sync: 任务调度全链路修复、历史清账工具与 2026-12-17 走查验收" --push`，
+  公开 `origin/main` 从 `c0e7d37` 快进到 `74a7b52`（父=旧公开 tip，树=本机 HEAD 树；**没有**推送
+  本机 581 条私有历史，也没有 force）。
+- **发布**：`python3 install.py --with-dsh-consumer --dsh-workspace <workspace> --verify`。
+  新 release `19ad762439462c4b`；桥 pid 89879（11:13:29）、`dsh-main` pid 89983、
+  `dsh-worker` pid 89992（11:13:37）；`status`：`running_release == installed_release`、
+  `update_pending=false`、`workers` 三项 true、consumer/worker 都 `reloaded:true, live:true`。
+- **面板热重载**：在 `~/.dsh/profiles/web/cordis.patch.yml` 追加 reload 注释；`web-stdout.log`
+  出现第 68 次 `host half ready plugin=0.5.0`，`web-stderr.log` 无新增失败。随后 `dsh-panel`
+  最后一次心跳停在 11:13:44，11:16:02 `last_seen_age=137.8s` → `live:false`，证明 lite
+  新版不再常驻心跳（旧版会一直续到 120s 内）；`claims=14/acks=7/fails=7` 未增加。
+- **清账**：`tools/clean-history.py` 先 dry-run，再 `--apply --older-than-days 1`（写前自动
+  `VACUUM INTO` 备份到 `<bridge home>/backups/state-pre-clean-<ms>.sqlite3`）。
+  口径：**终态任务全删；`open/running/blocked` 保留；早于 1 天的 inbox/outbox/events 删；
+  最近 24h 消息保留（24h 回填会重新捞回，删了会重复回复）**；在办任务关联的消息/卡片/work
+  事件无条件保留。inbox/outbox 的 BEFORE DELETE 触发器在单事务内临时摘除、删完原样重建。
+  结果：`tasks 35→1`、`task_messages 41→6`、`cards 38→1`、`inbox 610→16`、`outbox 550→32`、
+  `events 479→10`；保留 `tsk_27435a4bd70b`（running）；`attention_clear` 从 warn 变 **ok**；
+  `doctor --assert` verdict **ok**，只剩 `orphan_running_tasks` 1 条警告（就是这条保留的在办任务）。
+- **回滚**：部署前备份 `backups/state-pre-deploy-<ms>.sqlite3`；清账前备份
+  `backups/state-pre-clean-<ms>.sqlite3`。回滚桥用 `feishu-bridge rollback --list` +
+  `--to ed043de3b21e6275` + `restart`；清账回滚需停桥后把 clean 备份拷回 `state.sqlite3`。

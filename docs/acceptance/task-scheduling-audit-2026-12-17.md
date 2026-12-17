@@ -19,7 +19,7 @@
 | A11 | worker 投递失败保持 running，重领用 `result.json` 补发；不重跑模型 | 通过 | `test_worker.py::test_report_failure_keeps_task_running_and_retries_result_delivery` |
 | A12 | `doctor` 能看见 running 但无 pending/leased work 的"隐形在办" | 通过 | `test_task_scheduling_audit.py::test_doctor_sees_running_task_without_pending_work` |
 | A13 | lite 面板不注册/不心跳；`claimableIds` 跳过 owner；`take` 短租约/失败退回；复制文案补齐 register/keep-event | 通过 | 插件 68 tests：`pure.test.js` scope、`report-order.test.js` lite 不注册 + old-bridge 回退、`schema-constant.test.js` 文案 |
-| A14 | 全量回归 | 通过 | `/usr/bin/python3 -m pytest -q` → 2488 passed, 1 skipped；`node --test "test/*.test.js"` → 68 pass |
+| A14 | 全量回归 | 通过 | `/usr/bin/python3 -m pytest -q` → **2491 passed, 1 skipped**（含 `test_clean_history.py` 3 条）；`node --test "test/*.test.js"` → 68 pass |
 
 ## 现场只读复核（2026-12-17 10:07–10:18，未写生产库）
 
@@ -30,10 +30,29 @@
   该任务事件 531 已 done、scope=owner，属于"人工接手未 finish"，不是队列漏领。
 - 526/527 与 inbox `needs_attention` 是 12-15 一次回复失败的三条记录，面板归并成 1 行。
 
-## 未覆盖/待发布
+## 发布与清账（2026-12-17 11:13–11:16）
 
-- 桥侧修复未发布 release、未重启；当前生产仍 `ed043de3…`。发布顺序：桥/worker → 面板热重载。
-- `tsk_27435…` 是真实进行中的人工任务，未替主人收尾；发版后可 `task finish` 或面板收尾。
+| # | 判据 | 结果 | 证据 |
+|---|---|---|---|
+| A15 | 发布新 release 并重启桥/consumer/worker；面板热重载 | 通过 | release `19ad762439462c4b`；`running_release==installed_release`、`update_pending=false`；桥 pid 89879、consumer 89983、worker 89992；consumer/worker `reloaded:true, live:true`；`web-stdout.log` 第 68 次 `host half ready plugin=0.5.0` |
+| A16 | lite 面板新版不再常驻心跳 | 通过 | `dsh-panel` 最后心跳 11:13:44；11:16:02 `last_seen_age=137.8s`、`live:false`；claims/acks/fails 仍 14/7/7 |
+| A17 | 清账：终态任务/旧消息清掉，在办任务与最近 24h 保留，触发器还在 | 通过 | `tools/clean-history.py --older-than-days 1 --apply`：tasks 35→1、task_messages 41→6、cards 38→1、inbox 610→16、outbox 550→32、events 479→10；备份 `backups/state-pre-clean-1797477259483.sqlite3`；`inbox_keep_ids`/`outbox_keep_rows`/`outbox_immutable` 均在；`tests/test_clean_history.py` 3 条 |
+| A18 | 清账后服务健康 | 通过 | `doctor --assert` verdict ok；`attention_clear` ok；`worker_work_backlog`/`owner_work_backlog` ok；仅 `orphan_running_tasks` warn（保留的 `tsk_27435a4bd70b`） |
+
+清账口径：**终态任务全删；`open/running/blocked` 保留；早于 1 天的 inbox/outbox/events 删；最近 24h
+消息保留（24h 回填会重新捞回，删了会重复回复）**；在办任务关联的消息/卡片/work 事件无条件保留；
+inbox/outbox 的 BEFORE DELETE 触发器在单事务内临时摘除、删完按原 SQL 重建。`work/` 产物目录、
+`groups/scans/meta/reminders/consumers` 与 config 未动。
+
+部署前备份：`backups/state-pre-deploy-1797477209197.sqlite3`；清账前备份：
+`backups/state-pre-clean-1797477259483.sqlite3`。回滚桥：`feishu-bridge rollback --to ed043de3b21e6275`
++ `restart`；回滚清账：停桥后把 clean 备份拷回 `state.sqlite3`。
+
+## 发布后仍存在
+
+- 保留的唯一在办任务 `tsk_27435a4bd70b`（running，真实未收尾；`doctor` 的 `orphan_running_tasks`
+  warn 指它）。未替主人判完成/取消；需要清掉可 `task finish`（或 `task cancel`）后再跑一次
+  `tools/clean-history.py --apply`。
 - attention 每来源仅加载 5 条，超限时 `total`/ref 只覆盖已加载行（权威：`attention list`）。
 - `sessionWork:true` 旧模式只领 worker scope；owner 任务走 lite「复制=接手」。
 - clipboard 被拦时 `take` 已收口事件，当前仅界面报错，未做自动重试复制。
