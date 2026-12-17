@@ -27,6 +27,10 @@ type Candidate struct {
 	Bucket     string   `json:"bucket"`
 	KSID       string   `json:"ks_id"`
 	ValueScore *float64 `json:"value_score"`
+	// SourceFile 是候选所在文件名（不进 JSON）。候选 id 只在单文件内唯一
+	// （多篇文档都从 c-doc-<日期>-0001 开始编号）；client_ref 必须带文件，否则跨文件同 id
+	// 的第二条会被 ImportItem 当成"已有"静默跳过（2026-12-17 待确认清空事故）。
+	SourceFile string `json:"-"`
 }
 
 // LoadCandidates 读目录下所有 *.jsonl（按文件名排序，保证可复现）。
@@ -51,8 +55,9 @@ func LoadCandidates(dir string) ([]Candidate, []string, error) {
 			if err := json.Unmarshal([]byte(line), &candidate); err != nil {
 				return nil, nil, fmt.Errorf("%s 第 %d 行不是合法 JSON：%w", filepath.Base(path), index+1, err)
 			}
+			candidate.SourceFile = filepath.Base(path)
 			if candidate.ID == "" {
-				candidate.ID = fmt.Sprintf("%s#%d", filepath.Base(path), index+1)
+				candidate.ID = fmt.Sprintf("row-%d", index+1)
 			}
 			out = append(out, candidate)
 		}
@@ -115,6 +120,7 @@ func Import(ctx context.Context, repo Repo, owner string, candidates []Candidate
 		}
 		source, _ := json.Marshal(map[string]any{
 			"candidate_id": candidate.ID,
+			"source_file":  candidate.SourceFile,
 			"bucket":       candidate.Bucket,
 			"value_score":  candidate.ValueScore,
 			"origin":       "candidate-import",
@@ -122,8 +128,12 @@ func Import(ctx context.Context, repo Repo, owner string, candidates []Candidate
 		if dryRun {
 			continue
 		}
+		ref := candidate.ID
+		if candidate.SourceFile != "" {
+			ref = candidate.SourceFile + "#" + candidate.ID
+		}
 		_, created, err := repo.ImportItem(ctx, owner, store.DeviceItem{
-			ClientRef: "cand:" + candidate.ID, Kind: candidate.Kind, Expose: expose,
+			ClientRef: "cand:" + ref, Kind: candidate.Kind, Expose: expose,
 			Name: name, Text: text, TextHash: ks.TextHash(candidate.Text), State: state,
 			SourceJSON: source, Origin: "import",
 		}, ksID, nowMS)

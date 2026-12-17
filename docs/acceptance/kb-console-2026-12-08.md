@@ -44,3 +44,17 @@
 2. 放行后在本机 `config.json` 的 `knowledge.console` 段打开同步（本次验收是临时开、验完已恢复关闭）：
    `{"enabled": true, "host": "<KS 主机 tailnet 地址>", "port": 8480}`（文件 0600）。
 3. 飞书应用保持「网页应用」能力、回调地址指向控制台域名。
+
+
+## 2026-12-17 补丁验收：候选导入 ID 撞车
+
+| # | 判据 | 结果 |
+|---|---|---|
+| P1 | 跨文件同 `candidate.ID` 不再互相顶掉 | 通过：`go test ./internal/admin` 新增 `TestSameCandidateIDInDifferentFilesIsNotDropped`；`client_ref=cand:<file>#<id>` |
+| P2 | 导入幂等，且不复活已 rejected 文本 | 通过：`go test ./...`；`ImportItem` text_hash 判重覆盖全部状态 |
+| P3 | 重新导入本地 861 条候选 | 通过：`total 861 / created 492 / existing 369 / invalid 0`；控制台 `pending 27 / shared 835 / rejected 9` |
+| P4 | 链接任务链（任务→bridge 领取→执行→上报 pending） | 通过：探针任务 `claimed→running→done (2 items)`，产生 2 条 pending；探针已清理 |
+| P5 | 同步追上且 pending 不下发 | 通过：`last_rev=973`、`cached=835`、`teachings.jsonl=835`；27 条 pending 不在缓存 |
+| P6 | 控制台新 release 健康 | 通过：`202612171217` active，`/healthz` 三真；PG 备份已留 |
+
+已知边界：`knowledge mine` 仍只有手动入口、产物只落本机 `var/candidates`，不会自动进控制台；「待确认」只来自链接任务或 `kb-console-admin import-candidates`。

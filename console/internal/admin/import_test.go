@@ -14,6 +14,7 @@ type fakeRepo struct {
 	existing int
 	persons  int
 	seen     map[string]bool
+	refs     []string
 }
 
 func (f *fakeRepo) EnsurePerson(_ context.Context, _, _ string, _ int64) error {
@@ -22,6 +23,7 @@ func (f *fakeRepo) EnsurePerson(_ context.Context, _, _ string, _ int64) error {
 }
 
 func (f *fakeRepo) ImportItem(_ context.Context, _ string, in store.DeviceItem, _ string, _ int64) (*store.Item, bool, error) {
+	f.refs = append(f.refs, in.ClientRef)
 	if f.seen == nil {
 		f.seen = map[string]bool{}
 	}
@@ -121,5 +123,47 @@ func TestDryRunWritesNothing(t *testing.T) {
 	}
 	if stats.Total != 4 || stats.Created != 0 {
 		t.Fatalf("dry-run 统计不对：%+v", stats)
+	}
+}
+
+func TestSameCandidateIDInDifferentFilesIsNotDropped(t *testing.T) {
+	// 每篇文档都从 c-doc-<日期>-0001 开始编号；跨文件同 id 是常态。
+	// 修复前 client_ref 只用 candidate.ID，后一篇的候选会被当成"已有"静默丢掉（2026-12-17）。
+	dir := t.TempDir()
+	first := `{"id":"c-doc-1","name":"第一篇","text":"第一篇正文","kind":"fact","expose":"say","status":"accepted","ks_id":"k-1","bucket":"accepted"}` + "\n"
+	second := `{"id":"c-doc-1","name":"第二篇","text":"第二篇正文","kind":"fact","expose":"know","status":"pending","bucket":"recommended"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.jsonl"), []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.jsonl"), []byte(second), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	candidates, _, err := LoadCandidates(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &fakeRepo{}
+	stats, err := Import(context.Background(), repo, "ou_a", candidates, false, 1000)
+	if err != nil {
+		t.Fatalf("Import：%v", err)
+	}
+	if stats.Created != 2 || stats.Existing != 0 || stats.ByState["shared"] != 1 || stats.ByState["pending"] != 1 {
+		t.Fatalf("跨文件同 id 的两个候选都应导入：stats=%+v refs=%v", stats, repo.refs)
+	}
+	if len(repo.refs) != 2 || repo.refs[0] == repo.refs[1] {
+		t.Fatalf("client_ref 必须带文件名才唯一：%v", repo.refs)
+	}
+	// 行内缺 id 时也要按文件+行号可区分。
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "a.jsonl"), []byte(`{"name":"A","text":"甲","kind":"fact","expose":"say","status":"pending"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "b.jsonl"), []byte(`{"name":"B","text":"乙","kind":"fact","expose":"say","status":"pending"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	more, _, _ := LoadCandidates(dir2)
+	repo2 := &fakeRepo{}
+	if stats, err := Import(context.Background(), repo2, "ou_a", more, false, 1000); err != nil || stats.Created != 2 {
+		t.Fatalf("缺 id 的行也必须各自保留：stats=%+v err=%v", stats, err)
 	}
 }

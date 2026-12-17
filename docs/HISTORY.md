@@ -4831,3 +4831,31 @@ POST /approve {decision:"approve"} → ok:true, state=running, approval_kind=pan
 - **回滚**：部署前备份 `backups/state-pre-deploy-<ms>.sqlite3`；清账前备份
   `backups/state-pre-clean-<ms>.sqlite3`。回滚桥用 `feishu-bridge rollback --list` +
   `--to ed043de3b21e6275` + `restart`；清账回滚需停桥后把 clean 备份拷回 `state.sqlite3`。
+
+## 2026-12-17 12:10：KS 后台"待确认一条都没有"——候选导入的 ID 撞车（链接任务链本身没断）
+
+**症状**：主人发现知识库控制台「待确认」长期为 0（"几天过去了"）。现场只读核对：
+
+- 控制台健康：`/healthz` 三真、`kb-console` active；`kb-console-admin status` = `shared 372 / rejected 7 / pending 0`。
+- `item` 全是 12-08 的；`task` 只有 12-08 的 5 条（4 done / 1 failed）；12-08 后没有新链接任务、没有新上报。
+- 本地 `var/candidates/` 16 个文件共 861 条：`accepted 820 / pending 39 / rejected 2`；其中 39 条 pending 只有 12 条文本在控制台（8 shared + 4 rejected），**27 条完全没进库**；`accepted` 里 **463 条**、`rejected` 2 条也没进库。
+- 链接任务链实测**是通的**：插一条 `queued` 探针任务（`https://example.com`），bridge 12:10:42 `claimed` → 12:10:43 `running` → 12:10:46 `done/item_count=2`，控制台出现 2 条 pending；随后按 task_id 清掉探针（task/event/item/decision），`pending` 回到 0。
+
+**根因**：`console/internal/admin/import.go` 的 `client_ref = "cand:" + candidate.ID`，但候选 id 只在一个文件内唯一——每篇文档都从 `c-doc-<日期>-0001` 开始编号。`ImportItem` 先按 `client_ref` 判重，跨文件同 id 的后续候选被当成"已有"**静默跳过**：861 条里只进了 369 条，30 条 pending 被 accepted 的同 id 记录顶掉、其余同 id 候选也丢；控制台自然看不到那 27 条待确认。另：`ImportItem` 的 text_hash 判重排除了 `rejected`，重跑导入会把主人已标"不入库"的文本重新复活成 pending/shared。
+
+**修法**：
+
+- `admin.Candidate` 增加不进 JSON 的 `SourceFile`；`LoadCandidates` 记文件名，缺 id 时用 `row-<行号>`；`Import` 的 `client_ref` 改为 `cand:<文件名>#<id>`（无文件时退回旧形式），`source_json` 补 `source_file`；`error` 仍显示源 id。
+- `store.ImportItem` 的 text_hash 判重覆盖全部状态（含 rejected）：一次性导入幂等，不复活用户已拒绝的文本；任务「重新导入」走 `RejectPendingFromTask`，不受影响。
+- 回归：`tests` 外的 Go 单测 `TestSameCandidateIDInDifferentFilesIsNotDropped`（两个文件同 id、缺 id 两种场景），`go test ./...` 全绿。
+
+**发布 + 补数**：
+
+- 新控制台 release `202612171217`（`kb-console` + `kb-console-admin` 都重编）；旧 `20261208175851` 保留可回滚；PG 备份 `/opt/feishu-kb/backups/kb-pre-import-20261217.dump`。
+- `kb-console-admin import-candidates --owner <owner> --dir <candidates>`：`total 861 / created 492 / existing 369 / invalid 0`；`by_state = shared 820 / pending 39 / rejected 2`。执行后控制台：`pending 27 / shared 835 / rejected 9`（12 条已确认/已拒的 pending 文本按 hash 跳过；2 条本地 rejected 补入）。
+- 桥同步在下一拍追上：`last_rev 973`、`cached 835`、`teachings.jsonl` 372→835；这 27 条 pending 按契约不下发、不进 prompt。
+- 本地候选文件仍在 `var/candidates/`（未删）；`work/`、`groups/scans/...` 未动。
+
+**仍然不是自动的**：
+
+- 「待确认」只有两个来源：网页「任务」提交外部链接（机器通读提炼后上报 pending），或 `kb-console-admin import-candidates`。飞书里教的直接进 `private`（已确认·私有），不进待确认；`knowledge mine --apply` 目前没有定时器，产物只落本机 `var/candidates/`，**不会自动进控制台**。如果主人要的是"每天自动挖一批到待确认"，那是另一条尚未接通的链路（需要把 mining 接到 `/v1/report` 或网页任务），不是本次导入撞车；已单独说明。

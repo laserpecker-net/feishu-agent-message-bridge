@@ -27,8 +27,10 @@ func (s *Store) ImportItem(ctx context.Context, owner string, in DeviceItem, ksI
 		}
 	}
 	var existingID string
+	// 一次性导入必须包含 rejected：同一段文本已被主人标「不入库」时，重跑导入不能把它复活成
+	// pending/shared。任务「重新导入」走 RejectPendingFromTask + CreateTask，不走这里。
 	err = tx.QueryRow(ctx,
-		`SELECT id::text FROM item WHERE owner_open_id = $1 AND text_hash = $2 AND state <> 'rejected'`,
+		`SELECT id::text FROM item WHERE owner_open_id = $1 AND text_hash = $2`,
 		owner, in.TextHash).Scan(&existingID)
 	if err == nil {
 		item, getErr := scanItem(tx.QueryRow(ctx, `SELECT `+itemColumns+` FROM item WHERE id = $1::uuid`, existingID))

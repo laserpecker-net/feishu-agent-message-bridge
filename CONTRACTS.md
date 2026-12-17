@@ -1284,6 +1284,7 @@ F-06/F-07 补。
   以 `state=pending` 上报 → 进待确认。
   任务领取是**原子**的（领走即写 `started_ms`，10 分钟未完成可被重领）；同步客户端拉知识时必须带 `tasks=0`，不抢任务。
   任务表只存链接/计数/失败原因，**不存正文**；同一链接按 `batch_key`（网址哈希）判重，重新导入只清仍是 `pending` 的旧候选。
+- **候选项导入**：`kb-console-admin import-candidates` 的 `client_ref` 必须带来源文件名（`cand:<file>#<id>`）——候选 id 只在单文件内唯一（2026-12-17：跨文件同 id 被当重复静默跳过，861 条少进 492 条，27 条待确认消失）。text_hash 判重覆盖 `rejected`，一次性导入幂等且不复活已拒绝文本。
 - **唯一写 KS 的路径 = 控制台服务端**（`X-KS-Open-Id: <owner>` + `X-KS-Label: kb`，每人一行白名单）；
   桥侧不再有 `teach share/unshare/shared`、也没有 `rename`（2026-12-08 删除）。
 - **数据边界**：未共享的候选与私人条目也会落进云主机 PG；能登那台机器的人（root/快照/云控制台）可读。
