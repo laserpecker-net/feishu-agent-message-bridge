@@ -37,7 +37,7 @@ class FakeWorkbench:
     def prepare(self):
         return None
 
-    def run(self, prompt, *, task_id, requirement, session_id=None, stop=None):
+    def run(self, prompt, *, task_id, requirement, session_id=None, stop=None, needs=None):
         self.calls.append(task_id)
         return self.result
 
@@ -137,7 +137,7 @@ class WorkerCase(unittest.TestCase):
                       " VALUES ('om_card','done',?,'%s','做','{}')" % DM_CHAT, (self.now,))
         task = self.store.draft_task('oc_group', '把表汇总', self.now, origin_mid='om_origin',
                                      message_id='om_origin')
-        self.store.approve_task(task['id'], approval_mid='om_card', approval_kind='quoted',
+        self.store.approve_task(task['id'], approval_mid='om_card', approval_kind='quoted', needs=['local-files'],
                                 hints_text='做，但只做①', now=self.now)
         if state == 'blocked':
             self.store.record_work_result(task['id'], state='blocked', now=self.now,
@@ -316,7 +316,7 @@ class ExecuteCommandTests(unittest.TestCase):
             "INSERT INTO inbox(id,state,received_at,chat_id,text,raw_json)"
             " VALUES ('om_cmd','done',?,?,'执行','{}')", (self.now, DM_CHAT))
         task = self.store.draft_task('oc_group', '把表汇总', self.now, origin_mid='om_origin')
-        self.store.approve_task(task['id'], approval_mid='om_cmd', approval_kind='command',
+        self.store.approve_task(task['id'], approval_mid='om_cmd', approval_kind='command', needs=['local-files'],
                                 hints_text='做', now=self.now)
         self.store.record_work_result(task['id'], state='blocked', now=self.now,
                                       note='卡住了', open_question='关掉会话之后回我「重试」')

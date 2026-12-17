@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import shlex
 import signal
 import subprocess
@@ -69,7 +70,10 @@ def sandbox_mode(role=DEFAULT_ROLE):
         return SANDBOX_MODES[role]
     except KeyError:
         raise ValueError('未知角色：%r（可选：%s）' % (role, ', '.join(ROLES))) from None
-#: 每轮 overlay 关掉的工具行（`dsh headless --patch` 会在 profile 层之后叠加它们）。
+#: 需要联网查资料的活：这些 needs 保留 `tool-web`；其余（本地文件/测试）关掉它。
+#: 为什么按 needs 发"工具包"：needs 是派单时唯一可信的意图声明，工具面跟着它走比事后拦更便宜。
+NEEDS_WEB_OK = frozenset(('docs', 'report', 'code'))
+#: 无论什么 needs 都关掉的工具行（`dsh headless --patch` 会在 profile 层之后叠加它们）。
 #: 行 id 逐字来自 dsh-base 的 `cordis.patch.yml`（本机核对过：19 个 tool-* 行）。
 #: 2026-12-01 复核修正：漏了 ``tool-agent-team``（四个 ``team_task_*`` 工具挂在它下面），
 #: 而 ``tool-subagent-list-agents`` 这个 id 在 base 里**不存在**——写在名单里等于静默失效。
@@ -237,7 +241,58 @@ class WorkbenchError(RuntimeError):
         self.kind = kind
 
 
-def overlay_text(credential_route, role=DEFAULT_ROLE):
+#: 沙箱黑名单：这些文件/目录**永远不许**被干活端的子进程读到。
+#: 为什么是这些：bridge home 里的 config/gateway-token/miner.env 是"钥匙"；
+#: ~/.ssh、~/.aws 是机器上别的世界的钥匙。worker 不需要它们也能干边界内的活。
+SANDBOX_DENY_READ = ('config.json', 'gateway-token', 'miner.env', 'installation.json',
+                     '.netrc', '.git-credentials')
+
+#: macOS seatbelt 的 `network-outbound` 目标只接受 `*` / `localhost`（实测：
+#: 写具体 IP 直接报 "host must be * or localhost"）。所以**单靠 sandbox-exec 做不了
+#: "只准连模型端点"**；网络出口得靠本地代理或 pf（见 docs/HISTORY.md 的待办）。
+#: 这里只做**文件**隔离：钥匙文件读不到，网暂时不关——不做假承诺。
+SANDBOX_NETWORK_ISOLATION = False
+
+
+def sandbox_profile(home, work_root=None, dsh_home=None, endpoints=()):
+    """生成 macOS seatbelt 配置：**只禁读钥匙文件**（网络出口另议，见上）。
+
+    ``work_root`` / ``dsh_home`` 保留在签名里是为了以后加"只准写工作区"的规则；
+    当前 DSH 自己的 sandbox-policy 已经在管写。
+    """
+    home = Path(home)
+    lines = ['(version 1)', '(allow default)']
+    for name in SANDBOX_DENY_READ:
+        lines.append('(deny file-read* (subpath "%s"))' % (home / name))
+    lines.append('(deny file-read* (subpath "%s"))' % (Path.home() / '.ssh'))
+    lines.append('(deny file-read* (subpath "%s"))' % (Path.home() / '.aws'))
+    return '\n'.join(lines) + '\n'
+
+
+def sandbox_argv(argv, profile_path, binary='sandbox-exec'):
+    """把真正的命令包进 ``sandbox-exec -f <profile> …``。"""
+    return [binary, '-f', str(profile_path)] + [str(item) for item in argv]
+
+
+def needs_disabled_tools(needs):
+    """按任务的 needs 决定要不要关掉联网工具（`tool-web`）。
+
+    规则（与派单策略同一份词表，见 `Store.INSIDE_NEEDS`）：
+    - 空 / 未知 needs → 关（拿不准就别让它上网）；
+    - 只有 local-files / tests → 关；
+    - 含 docs / report / code 任一 → 保留（这些活常要查资料）。
+    """
+    tags = []
+    if isinstance(needs, str):
+        tags = [needs]
+    elif isinstance(needs, (list, tuple)):
+        tags = [str(item).strip().lower() for item in needs if str(item).strip()]
+    if tags and any(tag in NEEDS_WEB_OK for tag in tags):
+        return ()
+    return ('tool-web',)
+
+
+def overlay_text(credential_route, role=DEFAULT_ROLE, needs=None):
     """The frozen per-run patch list (see CONTRACTS.md §DSH 入口).
 
     ``role`` 决定沙箱：回话端 ``read-only``（不写任何东西），干活端 ``workspace-write``。
@@ -266,7 +321,9 @@ def overlay_text(credential_route, role=DEFAULT_ROLE):
             '        sandbox: %s' % mode,
             '        approval: %s' % APPROVAL_POLICY,
             '    defaultPreset: consumer']
-    for tool in DISABLED_TOOLS:
+    # 工具包只作用于干活端：回话端要靠 web 查资料回答，不能因为没 needs 就被关掉。
+    extra = needs_disabled_tools(needs) if role == 'worker' else ()
+    for tool in tuple(DISABLED_TOOLS) + tuple(extra):
         rows += ['- id: %s' % tool, '  disabled: true']
     if credential_route == 'stored':
         # Headless disables the saved sign-in by default; restore it per run so
@@ -276,9 +333,9 @@ def overlay_text(credential_route, role=DEFAULT_ROLE):
     return '\n'.join(rows) + '\n'
 
 
-def write_overlay(path, credential_route, role=DEFAULT_ROLE):
+def write_overlay(path, credential_route, role=DEFAULT_ROLE, needs=None):
     """Write the private overlay 0600 inside this run's directory."""
-    text = overlay_text(credential_route, role)
+    text = overlay_text(credential_route, role, needs)
     with os.fdopen(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as file:
         file.write(text)
     os.chmod(str(path), 0o600)
@@ -874,6 +931,48 @@ class WorkResult:
     work_dir: "str | None" = None
 
 
+def collect_artifacts(space, limit=ARTIFACT_LIMIT):
+    """产物清单：扫**工作目录本身**，跳过隐藏文件/目录与符号链接，报相对路径、字节数与摘要。
+
+    上限两条（``ARTIFACT_LIMIT``）：最多列这么多个文件；超过就截断清单——
+    清单是给人看的，不是把整个目录倒进群消息。**不因为超限就判失败**。
+
+    两条硬边界（2026-11-30 补，借 dsh-im 的产物 provenance）：
+
+    * **不跟符号链接**：清单要回答"这次真的产出了什么"。链接可以被指到 ``space`` 外面，
+      把它当产物报出去，等于让一句"产出：x"去描述一个 agent 没写过的文件；
+    * **带内容摘要**：``sha256`` 让事后能核对"账本里这个文件还是不是当时那个"。
+      超过 ``ARTIFACT_DIGEST_LIMIT_BYTES`` 不算摘要（``sha256`` 缺失即"未计算"，
+      不是"为空文件"），大文件不值得为了一个摘要把回话拖慢。
+    """
+    found, truncated, skipped = [], False, 0
+    try:
+        for path in sorted(Path(space).rglob('*')):
+            if len(found) >= limit:
+                truncated = True
+                break
+            relative = path.relative_to(space)
+            if any(part.startswith('.') for part in relative.parts):
+                continue
+            if path.is_symlink():
+                skipped += 1
+                continue
+            if not path.is_file():
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            item = {'path': str(relative), 'bytes': int(size)}
+            digest = _file_digest(path, size)
+            if digest:
+                item['sha256'] = digest
+            found.append(item)
+    except OSError:
+        pass
+    return found, truncated, skipped
+
+
 class Workbench:
     """面向一件"活"的执行入口：长跑、可取消、失败必交交接包。
 
@@ -940,6 +1039,20 @@ class Workbench:
         #: 探针拿到的 CLI 版本（``--version`` 的第一行）；没探到就是 None。
         self.cli_version = None
 
+    def _sandbox_enabled(self):
+        block = (self.config.get('worker') or {}) if isinstance(self.config, dict) else {}
+        return bool(block.get('sandbox'))
+
+    def _sandbox_profile(self, run_dir):
+        profile = sandbox_profile(self.work_root)
+        path = Path(run_dir) / 'sandbox.sb'
+        path.write_text(profile, encoding='utf-8')
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return path
+
     # -- 自检 ---------------------------------------------------------------
     def prepare(self):
         """启动自检；不通过抛 :class:`WorkbenchError`（带 ``kind``）。"""
@@ -949,6 +1062,13 @@ class Workbench:
         if self.launch not in LAUNCH_MODES:
             raise WorkbenchError('未知的 workbench.launch：%s（可选 %s）'
                                  % (self.launch, ' / '.join(LAUNCH_MODES)), 'cli_unavailable')
+        if self._sandbox_enabled() and self.launch == 'direct':
+            if sys.platform != 'darwin':
+                raise WorkbenchError('worker.sandbox 只在 macOS 上支持（当前平台 %s）'
+                                     % sys.platform, 'cli_unavailable')
+            if not shutil.which('sandbox-exec'):
+                raise WorkbenchError('开了 worker.sandbox 但找不到 sandbox-exec（失败关闭）',
+                                     'cli_unavailable')
         if self.kind == 'dsh-desktop' and self.launch != 'cmd-interop':
             raise WorkbenchError('dsh-desktop 必须配 launch=cmd-interop（Windows 桌面版 CLI 要从 '
                                  'WSL 经 cmd.exe 调起）', 'cli_unavailable')
@@ -1296,7 +1416,7 @@ class Workbench:
             rows.append(('same_as_desktop', same, True))
         return rows
 
-    def run(self, prompt, *, task_id, requirement, stop=None):
+    def run(self, prompt, *, task_id, requirement, stop=None, needs=None):
         """跑一件活。**不抛异常**：失败一律落到 ``WorkResult``（并带交接包）。
 
         注意这里**没有** ``session_id`` 形参：真正的会话 id 来自这一轮的事件流
@@ -1331,9 +1451,14 @@ class Workbench:
                     overlay_path.unlink()
                 except OSError:
                     pass
-            overlay = write_overlay(overlay_path, route, self.role)
+            overlay = write_overlay(overlay_path, route, self.role, needs)
             try:
                 argv, _ = self._argv_for(overlay)
+                if self._sandbox_enabled() and self.launch == 'direct' and argv is None:
+                    # 沙箱只包真正的执行子进程（worker 自己还要写桥的库，不能一起关）。
+                    inner = [str(self._binary()), 'headless'] + extra_patch_args() + \
+                        ['--patch', str(overlay), '--json', '-']
+                    argv = sandbox_argv(inner, self._sandbox_profile(work_dir))
                 text = generate_headless(self._binary(), overlay, work_dir, self.cwd, prompt,
                                         stop, receipt, timeout=self.timeout,
                                         max_output_bytes=self.max_output_bytes, events=events,
@@ -1358,7 +1483,7 @@ class Workbench:
         except Exception as error:  # noqa: BLE001 - 任何意外都必须变成"带交接包的失败"
             kind, failure = 'error', scrub('%s: %s' % (type(error).__name__, error))
         duration = time.monotonic() - started
-        artifacts, truncated, symlinks = self._artifacts(self.cwd)
+        artifacts, truncated, symlinks = collect_artifacts(self.cwd)
         handoff = None
         if kind != 'done':
             handoff = self._handoff(task_id, requirement, events, artifacts, None,
@@ -1484,46 +1609,6 @@ class Workbench:
         detail = self._error_evidence(events, work_dir) or str(error)
         return '干到一半出错了：%s' % (scrub(detail) or '（没有更多信息）')
 
-    def _artifacts(self, space, limit=ARTIFACT_LIMIT):
-        """产物清单：扫**工作目录本身**，跳过隐藏文件/目录与符号链接，报相对路径、字节数与摘要。
-
-        上限两条（``ARTIFACT_LIMIT``）：最多列这么多个文件；超过就截断清单——
-        清单是给人看的，不是把整个目录倒进群消息。**不因为超限就判失败**。
-
-        两条硬边界（2026-11-30 补，借 dsh-im 的产物 provenance）：
-
-        * **不跟符号链接**：清单要回答"这次真的产出了什么"。链接可以被指到 ``space`` 外面，
-          把它当产物报出去，等于让一句"产出：x"去描述一个 agent 没写过的文件；
-        * **带内容摘要**：``sha256`` 让事后能核对"账本里这个文件还是不是当时那个"。
-          超过 ``ARTIFACT_DIGEST_LIMIT_BYTES`` 不算摘要（``sha256`` 缺失即"未计算"，
-          不是"为空文件"），大文件不值得为了一个摘要把回话拖慢。
-        """
-        found, truncated, skipped = [], False, 0
-        try:
-            for path in sorted(Path(space).rglob('*')):
-                if len(found) >= limit:
-                    truncated = True
-                    break
-                relative = path.relative_to(space)
-                if any(part.startswith('.') for part in relative.parts):
-                    continue
-                if path.is_symlink():
-                    skipped += 1
-                    continue
-                if not path.is_file():
-                    continue
-                try:
-                    size = path.stat().st_size
-                except OSError:
-                    continue
-                item = {'path': str(relative), 'bytes': int(size)}
-                digest = _file_digest(path, size)
-                if digest:
-                    item['sha256'] = digest
-                found.append(item)
-        except OSError:
-            pass
-        return found, truncated, skipped
 
     def _handoff(self, task_id, requirement, events, artifacts, space, cwd, failure):
         session_id = events.session_id or ''

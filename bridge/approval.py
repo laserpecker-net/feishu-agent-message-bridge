@@ -316,13 +316,25 @@ def judge(*, text, sender_id, owner_id, chat_type, quoted_mid, card_mid, pending
 
 
 def is_expired(task, now, ttl_seconds=CARD_TTL_SECONDS):
-    """这张卡是否过点了（还没批、且超过有效期）。"""
+    """这张卡是否过点了（还没批、且超过有效期）。
+
+    被 `recover_tasks` 重新打开的卡（`attempts > 0` 且已清 `approval_mid`）等待时间从
+    **重开那一刻**（`updated_at`）算，不是从最初 `created_at` 算：否则一张 30 分钟前
+    建的卡刚被回收重开，下一拍就会被当成"没人批的过期卡"直接作废（2026-12-17 走查）。
+    """
     if not task or task.get('state') != 'open' or task.get('approval_mid'):
         return False
     try:
         created = float(task.get('created_at') or 0)
+        updated = float(task.get('updated_at') or 0)
     except (TypeError, ValueError):
         return False
+    try:
+        reopened = int(task.get('attempts') or 0) > 0
+    except (TypeError, ValueError):
+        reopened = False
+    if reopened and updated > 0:
+        created = max(created, updated)
     return now - created >= max(0.0, float(ttl_seconds))
 
 
@@ -343,6 +355,8 @@ def expire_cards(store, now, ttl_seconds=CARD_TTL_SECONDS, announce=None):
         # 作废原因写进步骤账（``cancelled`` 状态本身没有"为什么"这一列）：审计要能区分
         # "主人叫停"（有 approval_mid）与"没人理过期作废"（没有 approval_mid + 这一行）。
         store.note_task(task['id'], 'card_expired：卡片过点没人批，自动作废', now)
+        # 正常 open 卡没有 work 事件；若回收/迁移留下了未收口事件，随作废一起关掉。
+        store.close_task_work_events(task['id'], now, 'card_expired')
         record = dict(task)
         record['state'] = 'cancelled'
         record['expired'] = True

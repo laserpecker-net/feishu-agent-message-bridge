@@ -1,0 +1,9 @@
+[Unit]
+Description=kb-console 内网代理（到 127.0.0.1:8480）
+Requires=kb-console-tailnet.socket
+After=kb-console-tailnet.socket
+
+[Service]
+ExecStart=/lib/systemd/systemd-socket-proxyd 127.0.0.1:8480
+NoNewPrivileges=yes
+PrivateTmp=yes

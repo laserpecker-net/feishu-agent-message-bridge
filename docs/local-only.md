@@ -28,7 +28,8 @@
 | `acceptance/` | 真机验收记录（含真实地址与输出） | 含内网地址/账号 | 需要长期留的证据转写进 `docs/HISTORY.md`（脱敏后） |
 | `var/` | bridge 运行期状态（队列、锁、临时文件） | 运行数据 | 由程序自己创建，删掉会自动重建 |
 | `var/candidates/` | 知识挖掘候选（`tools/mine_teachings.py` 产出：从本机聊天提炼的候选教材正文 + 证据 event id） | 含聊天内容提炼物与事件 id，属本机私有数据 | 随时可删；重跑 `python3 tools/mine_teachings.py` 重新产出（**accept 才写 KS**，删本机文件不影响已上云条目） |
-| `.env` / `.env.*` | 本机凭据（token） | 凭据 | 参照 `.env.example`（若有）或文档里的环境变量说明 |
+| `.env` / `.env.*` / `*.env` | 本机凭据（token） | 凭据 | 参照 `.env.example`（若有）或文档里的环境变量说明 |
+| `ks-hingin-com.env` | 知识库控制台用的飞书应用凭证（`id` / `secret`） | 真 key；拿到就能冒充应用 | 0600，**只在本机**；部署时只写进服务器的 `/etc/feishu-kb/env`，换应用/换 key 时两边一起换。已由 `.gitignore` 的 `*.env` 兜住 |
 | `config.json` | 本机 bridge 配置（`target_open_id`、署名等） | 含账号 open_id | `python3 install.py` 生成；**它属于安装产物，不属于源码** |
 | `*.dump` | KS 库全量备份（`pg_dump -Fc`：共享教材正文 + `owner_open_id`） | 大文件，且含正文与账号 ID | 按 `KS-RUNBOOK.md` §5.1 的备份脚本生成；恢复演练见 §8.2，验证完删掉 |
 | `knowledge-state.json` | 共享教材客户端降级状态（`consecutive_failures` / `until_ms` / `usage_lost_total`） | 本机运行历史（跑过哪些 claim、什么时候降级） | 客户端自动创建；删掉即重置（下次 claim 重新探一次 KS） |

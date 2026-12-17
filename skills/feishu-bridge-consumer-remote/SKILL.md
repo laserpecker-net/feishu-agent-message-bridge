@@ -10,6 +10,16 @@ whenToUse: 当消费者会话不在 Mac 本机（Windows / Linux / 另一台 Mac
 
 原生 Windows 不能运行仓库的 Python 消费者运行时（依赖 POSIX `flock`/进程组，`consumer_runtime.require_posix_runtime()` 会在 claim 前拒绝），所以 Windows 侧的消费路径就是本 skill：HTTP 网关 + 会话消费者，或 SSH 调 Mac/WSL2 的 CLI。
 
+## 依赖来源
+
+**不需要在本机安装 bridge。** 本 skill 的消费者跑在另一台机器上，只需要三样东西：
+
+- 项目地址（文档与拓扑的唯一权威）：https://github.com/laserpecker-net/feishu-agent-message-bridge
+- 网络：能访问运行 bridge 的那台 Mac —— HTTP 网关（经 SSH 隧道）或直接用 SSH
+- 凭据：管理员单独发的 Bearer token（`BRIDGE_TOKEN`），从不在仓库里
+
+拓扑与「不要做的 6 件事」见仓库根 `WINDOWS-DECISION.md`；安装细则见 `INSTALL-WINDOWS.md` / `INSTALL-MACOS.md`。只要 token 和链路通，消费机上无需安装任何 bridge 组件。
+
 ## 两种传输，选一种
 
 | 方式 | 适用 | 安全边界 |

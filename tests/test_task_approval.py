@@ -114,6 +114,34 @@ class TaskApprovalStoreCases(unittest.TestCase):
         self.assertEqual(sorted(approved['hints'][0]), ['at', 'mid', 'text'],
                          'hints 元素回到 {text, at, mid}，不许再塞 kind')
 
+    def test_panel_approval_is_its_own_kind_and_needs_no_natural_language(self):
+        """面板上点「批准」是结构化信号：记 approval_kind='panel'、hints 为空、照样派 work 事件。
+
+        为什么单独一档：`quoted/unique_pending/command` 都是"他说了一句像批准的话"，
+        而面板上只有一次点击（没有原话）。混进 command 就等于在审计里写一句假话。
+        """
+        task = self.draft()
+        result = self.store.approve_task(task['id'], approval_mid='panel:dsh-panel:1',
+                                         approval_kind='panel', hints_text='', now=200)
+        self.assertTrue(result['applied'])
+        self.assertEqual(result['task']['state'], 'running')
+        stored = self.store.connection.execute(
+            'SELECT approval_kind FROM tasks WHERE id=?', (task['id'],)).fetchone()[0]
+        self.assertEqual(stored, 'panel')
+        self.assertEqual(result['task']['hints'], [], '面板上没有"原话"，不许假装有')
+        self.assertIsNotNone(result.get('work_event_id'), '批准即派活：面板批准也要出 work 事件')
+
+    def test_panel_approval_is_idempotent_on_the_same_click(self):
+        """同一次点击重放（面板重试/双击）只算批一次，不派第二条 work。"""
+        task = self.draft()
+        first = self.store.approve_task(task['id'], approval_mid='panel:dsh-panel:1',
+                                        approval_kind='panel', hints_text='', now=200)
+        again = self.store.approve_task(task['id'], approval_mid='panel:dsh-panel:1',
+                                        approval_kind='panel', hints_text='', now=201)
+        self.assertTrue(again['duplicate'])
+        self.assertEqual(first['work_event_id'], again.get('work_event_id'))
+        self.assertEqual(self.store.get_task(task['id'])['attempts'], 1)
+
     # -- 附加：状态机的旁路（同一条判据的另一面） ----------------------------
     def test_note_records_a_line_without_moving_state(self):
         task = self.draft()
@@ -390,6 +418,36 @@ class ApprovalLedgerCases(unittest.TestCase):
         later = approval.expire_cards(self.store, 2000 + 60, ttl_seconds=1800)
         self.assertEqual(later, [])
         self.assertEqual(self.store.get_task(fresh['id'])['state'], 'open')
+
+    def test_recovered_card_ttl_starts_at_reopen_not_original_creation(self):
+        """2026-12-17 回归：recover 回 open 的卡不能在同一拍被 expire 当成"从没批过"作废。"""
+        from bridge import approval
+        self.store.register_consumer('dsh-worker', 'dsh', 1000, role='worker')
+        task = self.store.draft_task('oc_a', '被回收的活', 1000, origin_mid='om_a',
+                                     message_id='om_a', card='做点事', needs=['local-files'])
+        self.store.approve_task(task['id'], approval_mid='om_card', approval_kind='command',
+                                hints_text='做', now=1000)
+        self.store.claim_events('dsh-worker', 1000, limit=1, kind='work')
+        self.assertEqual(self.store.recover_tasks(4000, lease_seconds=1800), 1)
+        reopened = self.store.get_task(task['id'])
+        self.assertEqual(reopened['state'], 'open')
+        self.assertEqual(reopened['attempts'], 2)
+        self.assertEqual(approval.expire_cards(self.store, 4000, ttl_seconds=1800), [],
+                         '刚重开的卡有完整 30 分钟等待期')
+        expired = approval.expire_cards(self.store, 4000 + 1801, ttl_seconds=1800)
+        self.assertEqual([item['id'] for item in expired], [task['id']])
+
+    def test_reopen_clears_stale_approval_fields_so_card_is_visible(self):
+        """2026-12-17 回归：引用终态任务重开时必须清 approval_mid/kind，否则待批队列永远看不见它。"""
+        task = self.draft()
+        self.store.approve_task(task['id'], approval_mid='om_dm_1',
+                                approval_kind='quoted', hints_text='做', now=200)
+        self.store.set_task_state(task['id'], 'done', 300)
+        reopened = self.store.set_task_state(task['id'], 'open', 400)
+        self.assertEqual(reopened['state'], 'open')
+        self.assertIsNone(reopened['approval_mid'])
+        self.assertIsNone(reopened['approval_kind'])
+        self.assertIn(task['id'], [item['id'] for item in self.store.approval_queue()])
 
 
 class TaskCardCliCases(unittest.TestCase):

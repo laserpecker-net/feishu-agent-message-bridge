@@ -35,6 +35,14 @@ def load_tool():
     return module
 
 
+def load_v13_tool():
+    spec = importlib.util.spec_from_file_location(
+        'migrate_tasks_v13', ROOT / 'tools' / 'migrate-tasks-v13.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_v11_database(path, rows=3, states=None):
     """造一个**真实**的 v11 库：先用当前代码建全库，再把 outbox 退回 v8 形状并写 v11。
 
@@ -112,6 +120,9 @@ class MigrationCases(unittest.TestCase):
         self.assertEqual(after['states'], before['states'], '迁移不许改状态分布')
         self.assertEqual(after['uuids'], before['uuids'], '幂等键不许变（变了会重发）')
         # 新形状真的能用：file 行能写、attach 能读回来
+        # v12 之后还要跑 v13（能力边界）：下界门禁现在也挡 v12。
+        v13_tool = load_v13_tool()
+        self.assertEqual(v13_tool.main(['--db', str(self.path)]), 0)
         store = Store(self.path)
         try:
             space = Path(self.folder.name) / 'work' / 'tsk_1' / 'space'
@@ -207,7 +218,8 @@ class SchemaGateCases(unittest.TestCase):
         try:
             columns = [row['name'] for row in store.connection.execute('PRAGMA table_info(outbox)')]
             self.assertIn('attach', columns)
-            self.assertEqual(store.connection.execute('PRAGMA user_version').fetchone()[0], 12)
+            self.assertEqual(store.connection.execute('PRAGMA user_version').fetchone()[0],
+                             Store.SCHEMA_VERSION)
         finally:
             store.close()
 

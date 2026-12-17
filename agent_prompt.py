@@ -163,8 +163,15 @@ CARD_PROTOCOL = (
     '起草判据两条同时成立：① 这件事要分几步做；② 做错的代价比问一句大。'
     '台账里已经有一张在等他批的卡时**不要再起草**：同一件事只批一次，'
     '跟对方说一句"在等本人批"就够了。'
+    '\n【能力边界：task_card 里的 needs】在 task_card 对象里再给一个 needs 数组（不是放在外面），'
+    '只写这活需要什么能力，取值只能是：'
+    'local-files / tests / docs / report / code（这些边界内，能自动派给干活端）；'
+    '只要涉及 browser / feishu / external-system / credentials / external-send / production / '
+    'judgment 之一，如实写进去（边界外，会留给人做）。**task_card 拿不准就留空**——'
+    '空 = 边界外 = 交给人。'
     '\n【卡片要站在他那一头说话】他要的不是系统报告，是一句话能看懂的"这是谁要我干什么、我要不要点头"。'
     'task_card 的键固定：{"summary":"谁让你干什么，一句话",'
+    '"needs":["这活需要什么能力"],'
     '"why_me":"为什么需要你点头，一句话（因为会动什么）",'
     '"steps":["第 1 步的正文","第 2 步…"],"touches":["会动到的东西，最多 3 项"],'
     '"done_when":"做完他会看到什么，一句话"}。'
@@ -174,8 +181,11 @@ CARD_PROTOCOL = (
     '群里**发号施令的就是本人自己**时，不要发卡回来问他"要不要点头"（他刚刚就是在下令），'
     '但也**不许自己动手改东西**（改文件、改配置、提交、发消息、删东西）：'
     '在 JSON 里给一个 direct_work 对象，键与 task_card 完全一样'
-    '（summary / why_me / steps / touches / done_when），桥会直接把它派给干活端——'
-    '独立工作树里干、账本有痕迹、干完回群里。'
+    '（summary / needs / why_me / steps / touches / done_when），桥会直接把它派给干活端——'
+    '独立工作目录里干、账本有痕迹、干完回群里。'
+    '**direct_work 也要如实写 needs**：涉及 browser / feishu / external-system / credentials / '
+    'external-send / production / judgment 时写进去（会留给人）；确认不需要额外能力再留空'
+    '（你自己的令留空会照常派给干活端）。'
     'touches 与 done_when 缺一就别给 direct_work：那说明还没想清楚，先在群里问一句。'
     '**只读的、一句话能答的，仍然直接答**，不要什么都派活。'
     '\n【白话硬要求】用群里人的原话说话。卡片里不许出现这些词：账本、审计、链路、running、'
@@ -189,11 +199,18 @@ CARD_PROTOCOL = (
 )
 
 
-def card_section(chat_type):
-    """群消息里的起草协议；私聊不出现（私聊是答复与教学通道，不是派活的地方）。"""
+def card_section(chat_type, boundary_notes=None):
+    """群消息里的起草协议；私聊不出现（私聊是答复与教学通道，不是派活的地方）。
+
+    ``boundary_notes`` 是"以前超纲被退回"的记忆（``bridge.boundary.render_boundary_notes``
+    产出的一小段）。有就接在协议后面：让模型看到具体教训，而不是只背标签。
+    """
     if chat_type != 'group':
         return ''
-    return CARD_PROTOCOL + '\n'
+    section = CARD_PROTOCOL
+    if boundary_notes:
+        section += '\n' + boundary_notes
+    return section + '\n'
 
 
 
@@ -526,7 +543,7 @@ def _attachment_section(payload):
 
 
 def build_prompt(payload, workspace=None, timeout_seconds=0, tool_budget=DEFAULT_TOOL_BUDGET,
-                 owner_name=None, teachings=None, role='replier'):
+                 owner_name=None, teachings=None, role='replier', boundary_notes=None):
     """Wrap untrusted Feishu content as data; require one JSON answer.
 
     The consumer may retrieve information and complete tasks. Destructive and
@@ -656,7 +673,7 @@ def build_prompt(payload, workspace=None, timeout_seconds=0, tool_budget=DEFAULT
                   '，要把某条记忆作废时再加 teach_revert（条目 id 或 "last"）'
                   '，要他到点提醒他时加 remind 对象 {"at":…, "text":…}'
                   '，要取消提醒时加 remind_cancel') if (self_intent == 'infer') else ''
-    card_part = card_section(chat_type)
+    card_part = card_section(chat_type, boundary_notes)
     if task_part:
         task_part += '\n'
     if card_part:

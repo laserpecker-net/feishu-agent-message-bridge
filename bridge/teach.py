@@ -7,6 +7,7 @@
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import re
 import time
@@ -368,8 +369,10 @@ def _append_locked(home, record):
         record = dict(record)
         record['name'] = _unique_name(record.get('name') or auto_name(text),
                                       {entry['name'] for entry in views})
+        # 2026-12-08 起**不设条数上限**（主人拍板）：只提醒，不拒绝。
+        # 注入规模由 prompt 预算约束（原则每轮 ≤20 条、资料按检索与 4000 字预算），库里多不撑爆 prompt。
         if live >= MAX_ENTRIES:
-            raise ValueError('教材已满 %d 条，先说「忘掉」腾出位置再教' % MAX_ENTRIES)
+            logging.info('教材条数已到 %d，继续接收（不再拒绝）', MAX_ENTRIES)
     stored = dict(record, id=record.get('id') or _next_id(replay), rev=replay['rev'] + 1)
     _write_line(log_path(home), stored)
     return stored
@@ -395,13 +398,45 @@ def add_from_model(home, kind, text, message_id, at_ms=None, expose=None, name=N
         record = new_entry(kind, text, message_id, int(at_ms or time.time() * 1000),
                            expose=expose, ref={'from': 'model'}, name=name)
         stored = _append_locked(home, record)
+        _enqueue_sync(home, stored)
         return {'entry': stored, 'duplicate': False}
+
+
+def _enqueue_sync(home, entry):
+    """把"刚教的一条"排进上云队列（控制台是正本，见 bridge/knowledge_sync.py）。
+
+    失败只记日志：教本身已经落盘，上报失败由下一轮同步重试，不能反过来让"教"失败。
+    """
+    try:
+        from . import knowledge_sync
+        knowledge_sync.enqueue_report(home, {
+            'client_ref': 'local:' + str(entry.get('id')),
+            'kind': entry.get('kind') or 'fact',
+            'expose': entry.get('expose') or 'say',
+            'name': entry.get('name') or '',
+            'text': entry.get('text') or '',
+            'state': 'private',
+            'at_ms': int(entry.get('at_ms') or time.time() * 1000),
+        })
+    except Exception as error:  # noqa: BLE001 - 上报失败不许影响教学
+        logging.warning('teach enqueue sync failed: %s', error)
 
 
 def disable(home, entry_id, at_ms=None):
     with _lock(home):
-        return _append_locked(home, {'v': SCHEMA, 'op': 'disable', 'id': entry_id,
-                                     'at_ms': int(at_ms if at_ms is not None else time.time() * 1000)})
+        stored = _append_locked(home, {'v': SCHEMA, 'op': 'disable', 'id': entry_id,
+                                       'at_ms': int(at_ms if at_ms is not None else time.time() * 1000)})
+    _enqueue_decision(home, entry_id, 'forget')
+    return stored
+
+
+def _enqueue_decision(home, entry_id, action):
+    """把"忘掉"上报给控制台；失败只记日志（本地已经生效，由下一轮重试）。"""
+    try:
+        from . import knowledge_sync
+        knowledge_sync.enqueue_decision(home, entry_id, action)
+    except Exception as error:  # noqa: BLE001
+        logging.warning('teach enqueue decision failed: %s', error)
 
 
 def rename(home, key, name, at_ms=None):
@@ -433,7 +468,8 @@ def forget_last(home, at_ms=None):
         entry = dict(replay['entries'][live[-1]])
         _append_locked(home, {'v': SCHEMA, 'op': 'disable', 'id': entry['id'],
                               'at_ms': int(at_ms if at_ms is not None else time.time() * 1000)})
-        return entry
+    _enqueue_decision(home, entry['id'], 'forget')
+    return entry
 
 
 def entries(home):

@@ -415,7 +415,7 @@ class Worker:
         self._lease = lease
         try:
             result = workbench.run(prompt, task_id=task_id, requirement=requirement,
-                                   stop=stop)
+                                   stop=stop, needs=task.get('needs'))
         finally:
             heartbeat.stop()
             progress.stop()
@@ -668,14 +668,33 @@ class Worker:
                                     dm_uuid=uuids['dm'], dm_chat=dm_chat)
         except (LookupError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
             # ``sqlite3.Error`` 也在这里：账本写不进去时（库锁/磁盘满）同样不能 ack，
-            # 否则结论丢了；让它走下面"记 failed + 事件重试"这条降级路径。
-            # 话没能排进队列：账不能记成"干完了"，事件也不能 ack——否则主人永远等不到结果。
-            # 让事件按既有重试语义回来（30 秒后重领，result.json 还在，直接补发）。
-            self.store.record_work_result(task_id, state='failed', now=self.now(),
-                                          note='结论没能送到飞书：%s' % type(error).__name__)
-            self.store.fail_event(self.consumer, event['id'], self.now(),
-                                  'report enqueue failed', retry_delay=30, claim_token=claim_token)
-            return {'task_id': task_id, 'result': 'failed', 'kind': 'report_failed'}
+            # 否则结论丢了；让它走事件重试这条降级路径。
+            # 关键：**不能先把任务置 failed**——`handle()` 重领时看到非 running 会把事件当
+            # stale ack 掉，已生成的结论就永久丢了（2026-12-17 走查）。保持 running、只记一笔
+            # note，让 30 秒后的重领走 result.json 补发；只有事件重试到 dead 才落 failed。
+            fail_state = self.store.fail_event(self.consumer, event['id'], self.now(),
+                                               'report enqueue failed', retry_delay=30,
+                                               claim_token=claim_token)
+            if fail_state == 'dead':
+                self.store.record_work_result(
+                    task_id, state='failed', now=self.now(),
+                    note='结论多次没能送到飞书：%s；结论保留在 work/%s/result-a%s.json'
+                         % (type(error).__name__, task_id, attempt))
+                return {'task_id': task_id, 'result': 'failed', 'kind': 'report_failed',
+                        'attempt': attempt, 'dead': True}
+            if fail_state == 'pending':
+                self.store.note_task(
+                    task_id,
+                    '结论已经生成，但投递失败（%s）；30 秒后重领补发，结果在 work/%s/result-a%s.json'
+                    % (type(error).__name__, task_id, attempt),
+                    self.now())
+            else:
+                # 事件已经不在本消费者手里（租约丢失/被接管）：结论留在 result.json，
+                # 由接管方补发；本进程不再写任务状态。
+                logging.warning('report failed and event %s no longer held by %s',
+                                event['id'], self.consumer)
+            return {'task_id': task_id, 'result': 'retry', 'kind': 'report_failed',
+                    'attempt': attempt, 'fail_state': fail_state}
         state = record.get('state')
         if delivery.get('gated'):
             # 绑定闸门关上：群里那句和私聊交接单都不发（收件人已经不是这件活了），但**必须留痕**，
@@ -718,9 +737,10 @@ class Worker:
         while not (stop.is_set() or self.stopping()):
             try:
                 summary = self.tick(stop)
-            except (OSError, ValueError, RuntimeError) as error:
-                # 干线出错（账本写不进去等）：只记类型，别把堆栈刷进日志；
-                # 事件本身的租约会让它在过期后被重新领走。
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                # 干线出错（账本写不进去/锁超时等）：只记类型，别把堆栈刷进日志；
+                # 事件本身的租约会让它在过期后被重新领走。sqlite3.Error 以前没被接住，
+                # 一次库锁会把整个干活端进程打崩（2026-12-17 走查）。
                 summary = {'error': type(error).__name__}
             if summary.get('skipped') and not (stop.is_set() or self.stopping()):
                 stop.wait(POLL_SECONDS)

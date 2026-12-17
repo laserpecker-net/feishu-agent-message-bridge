@@ -11,6 +11,7 @@ __pycache__/
 # Local runtime, credentials, and env files
 .env
 .env.*
+*.env
 *.pem
 *.key
 auth.json

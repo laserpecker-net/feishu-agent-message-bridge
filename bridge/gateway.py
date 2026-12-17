@@ -26,10 +26,14 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from . import claim
+from .boundary import worker_capabilities
 from .events_view import event_view, parse_payload
 from .store import Store, reply_uuid
 
 TOKEN_FILENAME = 'gateway-token'
+
+#: 批准用的那条主人消息必须"新鲜"：超过这个年龄就不认（防拿很久以前的一句话来批新卡）。
+APPROVAL_MID_TTL_SECONDS = 1800
 MAX_BODY = 64 * 1024
 TOKEN_HEX = re.compile(r'^[0-9a-f]{32,128}$')
 LOOPBACK_HOSTS = ('127.0.0.1', '::1', 'localhost')
@@ -153,6 +157,50 @@ class Gateway:
         self.home = Path(home)
         self.token = token
         self.clock = clock
+        self._owner_cache = None
+
+    def _owner_open_id(self):
+        """本人 open_id（config.json 的 target_open_id）；读不到返回 None（批准一律拒绝）。"""
+        if self._owner_cache is not None:
+            return self._owner_cache
+        try:
+            import json as _json
+            config = _json.loads((self.home / 'config.json').read_text(encoding='utf-8'))
+            value = config.get('target_open_id')
+            self._owner_cache = value if isinstance(value, str) and value else None
+        except (OSError, ValueError):
+            self._owner_cache = None
+        return self._owner_cache
+
+    def _config(self):
+        """读本机 config.json；读不到返回 {}（能力清单退回默认边界）。"""
+        try:
+            config = json.loads((self.home / 'config.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return config if isinstance(config, dict) else {}
+
+    def _require_owner_message(self, mid, now=None):
+        """批准/拒绝必须对应一条**本人发的**飞书消息：共享 token 不等于主人的授权。
+
+        2026-12-09 圆桌（红队）：网关 approve 以前只看 token 和任务 id，任何拿到 token 的
+        进程都能替主人批卡。这里把授权绑回"真实存在、且 sender 是本人"的那条消息。
+        """
+        owner = self._owner_open_id()
+        if not isinstance(mid, str) or not mid:
+            raise GatewayError(400, 'bad_request', 'mid is required (owner message id)')
+        if owner is None:
+            raise GatewayError(403, 'forbidden', 'owner identity is not configured')
+        message = self.store.get_message(mid)
+        if message is None:
+            raise GatewayError(403, 'forbidden', 'mid does not name a known owner message')
+        if message.get('sender_id') != owner:
+            raise GatewayError(403, 'forbidden', 'mid was not sent by the owner')
+        received = float(message.get('received_at') or 0)
+        age = (now if now is not None else self.clock()) - received
+        if received <= 0 or age > APPROVAL_MID_TTL_SECONDS:
+            raise GatewayError(403, 'forbidden',
+                               'mid is stale: approvals must use a recent owner message')
 
     # -- auth ---------------------------------------------------------------
     def _authorize(self, headers):
@@ -335,6 +383,14 @@ class Gateway:
                     raise GatewayError(404, 'not_found', 'task %s does not exist' % task_id)
                 return 200, {'ok': True, 'action': 'note', 'task': task}
             mid = _str_field(payload, 'mid')
+            self._require_owner_message(mid)
+            if self.store.approval_mid_in_use(mid, task_id):
+                raise GatewayError(403, 'forbidden',
+                                   'mid was already used to decide another task')
+            if action == 'approve' and _str_field(payload, 'kind') == 'owner_direct':
+                # 主人自己下的令只从本机 CLI 进；远端网关不能拿这个后门绕过派单名单。
+                raise GatewayError(403, 'forbidden',
+                                   'owner_direct approvals are local-only')
             if action == 'approve':
                 kind = _str_field(payload, 'kind')
                 from .store import Store as _Store
@@ -342,7 +398,8 @@ class Gateway:
                     raise GatewayError(400, 'bad_request',
                                        'kind must be one of: ' + ', '.join(_Store.APPROVAL_KINDS))
                 result = self.store.approve_task(task_id, approval_mid=mid, approval_kind=kind,
-                                                 hints_text=text, now=self.clock())
+                                                 hints_text=text, now=self.clock(),
+                                                 capabilities=worker_capabilities(self._config()))
             else:
                 result = self.store.reject_task(task_id, approval_mid=mid, now=self.clock())
             if result.get('task') is None:

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Feishu Bridge inbox">
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="#1f6feb"/>
+  <path d="M15 41c4.5-11 10.5-16 17-16s12.5 5 17 16" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="15" cy="41" r="4.5" fill="#ffffff"/>
+  <circle cx="49" cy="41" r="4.5" fill="#ffffff"/>
+  <rect x="25" y="19" width="14" height="9.5" rx="2" fill="#ffffff" opacity="0.92"/>
+  <path d="M25 21.5l7 5 7-5" fill="none" stroke="#1f6feb" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

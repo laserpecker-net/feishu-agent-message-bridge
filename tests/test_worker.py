@@ -35,7 +35,7 @@ class FakeWorkbench:
         if self.error:
             raise self.error
 
-    def run(self, prompt, *, task_id, requirement, session_id=None, stop=None):
+    def run(self, prompt, *, task_id, requirement, session_id=None, stop=None, needs=None):
         self.calls.append({'prompt': prompt, 'task_id': task_id, 'cwd': Path(self.cwd),
                            'session_id': session_id})
         for name, content in self.writes.items():
@@ -91,7 +91,7 @@ class WorkerCase(unittest.TestCase):
             " VALUES ('om_origin','done',?,'oc_group',?,'{}')", (self.now, origin_text))
         task = self.store.draft_task('oc_group', '把表汇总', self.now, origin_mid='om_origin',
                                      message_id='om_origin', card=card)
-        self.store.approve_task(task['id'], approval_mid='om_card', approval_kind='quoted',
+        self.store.approve_task(task['id'], approval_mid='om_card', approval_kind='quoted', needs=['local-files'],
                                 hints_text='做', now=self.now)
         return task['id']
 
@@ -117,6 +117,44 @@ class WorkerCase(unittest.TestCase):
             "SELECT state FROM events WHERE kind='work'").fetchall()
         self.assertEqual([row['state'] for row in events], ['done'], '结论落账后事件要 ack 掉')
 
+    def test_report_failure_keeps_task_running_and_retries_result_delivery(self):
+        """2026-12-17 回归：投递失败曾先把任务置 failed，重领时被当 stale ack，结论永久丢失。"""
+        task_id = self.approved_task()
+        original = self.store.publish_say
+        attempts = {'n': 0}
+
+        def flaky(*args, **kwargs):
+            attempts['n'] += 1
+            if attempts['n'] == 1:
+                raise RuntimeError('transient publish failure')
+            return original(*args, **kwargs)
+
+        self.store.publish_say = flaky
+        try:
+            first = self.worker.tick()
+        finally:
+            self.store.publish_say = original
+        self.assertEqual(first.get('kind'), 'report_failed')
+        task = self.store.get_task(task_id)
+        self.assertEqual(task['state'], 'running',
+                         '投递失败不是活失败；保持 running 才能重领补发')
+        event = self.store.connection.execute(
+            "SELECT state,consumer,next_due FROM events WHERE kind='work'").fetchone()
+        self.assertEqual(event['state'], 'pending')
+        # 让 30 秒后的重试立即发生
+        self.store.connection.execute("UPDATE events SET next_due=0 WHERE kind='work'")
+        second = self.worker.tick()
+        self.assertEqual(second['result'], 'done')
+        self.assertEqual(second.get('recovered'), True, '重领应走 result.json 补发而不是重跑')
+        self.assertEqual(self.store.get_task(task_id)['state'], 'done')
+        self.assertEqual(len(self.fake.calls), 1, '补发不能重新跑一遍模型')
+        bodies = [row['body'] for row in self.store.connection.execute(
+            "SELECT body FROM outbox WHERE kind='say'")]
+        self.assertTrue(any('干完了' in body for body in bodies),
+                        '补发必须真的把结论排进 outbox')
+        self.assertEqual(self.store.connection.execute(
+            "SELECT state FROM events WHERE kind='work'").fetchone()['state'], 'done')
+
     def test_skipped_symlinks_are_reported_not_silently_dropped(self):
         """少报要让人知道：清单跳过链接，群里那句也得说一句（否则等于悄悄改了事实）。"""
         task_id = self.approved_task()
@@ -140,10 +178,10 @@ class WorkerCase(unittest.TestCase):
             super().__init__(**kwargs)
             self.store, self.keep_task_id = store, task_id
 
-        def run(self, prompt, *, task_id, requirement, session_id=None, stop=None):
+        def run(self, prompt, *, task_id, requirement, session_id=None, stop=None, needs=None):
             self.store.set_task_state(self.keep_task_id, 'cancelled', time.time())
             return super().run(prompt, task_id=task_id, requirement=requirement,
-                               session_id=session_id, stop=stop)
+                               session_id=session_id, stop=stop, needs=needs)
 
     def test_conclusion_is_not_posted_when_the_task_was_cancelled_mid_run(self):
         """投递前再判一次归属：收件人没了就不许往群里说，但**必须留痕**。"""
@@ -331,7 +369,7 @@ class ProgressNoticeTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.store.register_consumer('dsh-worker', 'dsh', time.time(), role='worker')
         self.task = self.store.draft_task('oc_group', '重构报表脚本', 100, origin_mid='om_1')
-        self.store.approve_task(self.task['id'], approval_mid='om_ok', approval_kind='quoted',
+        self.store.approve_task(self.task['id'], approval_mid='om_ok', approval_kind='quoted', needs=['local-files'],
                                 hints_text='做', now=101)
         self.store.set_task_state(self.task['id'], 'running', 102)
 
@@ -382,7 +420,7 @@ class LeaseRenewalTests(unittest.TestCase):
         self.store.register_consumer('dsh-worker', 'dsh', time.time(), role='worker')
         self.task = self.store.draft_task('oc_group', '长活', 100, origin_mid='om_1')
         # 批准即派活（work 事件与状态改动同一个事务）
-        self.store.approve_task(self.task['id'], approval_mid='om_ok', approval_kind='quoted',
+        self.store.approve_task(self.task['id'], approval_mid='om_ok', approval_kind='quoted', needs=['local-files'],
                                 hints_text='做', now=101)
         events = self.store.claim_events('dsh-worker', 104, limit=1, lease_seconds=100,
                                         kind='work')

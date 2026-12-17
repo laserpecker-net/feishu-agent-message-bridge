@@ -122,6 +122,35 @@ class OwnerDirectCase(unittest.TestCase):
         finally:
             store.close()
 
+    def test_direct_work_with_outside_needs_is_kept_for_owner(self):
+        """direct_work 也必须尊重能力边界：production 等边界外标签不能因为"主人下令"就派给 worker。"""
+        mid = self.seed_message()
+        card = dict(CARD, needs=['production'])
+        code, result = self.direct(mid, card)
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result['ok'])
+        store = self.open_store()
+        try:
+            event = store.connection.execute(
+                "SELECT scope FROM events WHERE kind='work'").fetchone()
+            self.assertEqual(event['scope'], 'owner')
+            self.assertEqual(store.get_task(result['task']['id'])['needs'], ['production'])
+        finally:
+            store.close()
+
+    def test_direct_work_without_needs_still_goes_to_worker(self):
+        """既有例外：主人自己下的令不标 needs 时按边界内处理。"""
+        mid = self.seed_message()
+        code, result = self.direct(mid)
+        self.assertEqual(code, 0, result)
+        store = self.open_store()
+        try:
+            event = store.connection.execute(
+                "SELECT scope FROM events WHERE kind='work'").fetchone()
+            self.assertEqual(event['scope'], 'worker')
+        finally:
+            store.close()
+
     # --- 2. 同一条消息重投：只有一个任务 -------------------------------------
     def test_the_same_message_never_dispatches_twice(self):
         mid = self.seed_message()
@@ -259,6 +288,21 @@ class OwnerDirectParsingTests(unittest.TestCase):
         self.assertEqual(reply['answer'], '收到，我派人去干。')
         self.assertIsNotNone(reply['direct_work'])
         self.assertEqual(reply['dropped'], [])
+
+    def test_direct_work_needs_survive_and_outside_tags_stay_visible(self):
+        card = dict(CARD, needs=['production', 'external-system'])
+        reply = self.reply(direct_work=card)
+        self.assertEqual(reply['direct_work']['needs'], ['production', 'external-system'],
+                         '边界外标签必须送到路由层；丢掉后 owner_direct 会把活派给 worker')
+        self.assertEqual(consumer_safety.normalize_direct_work(card)['needs'],
+                         ['production', 'external-system'])
+
+    def test_malformed_direct_work_needs_is_dropped_loudly(self):
+        card = dict(CARD, needs={'bad': True})
+        reply = self.reply(direct_work=card)
+        self.assertIsNone(reply['direct_work'],
+                          '解析失败不能落进 owner_direct 的空 needs 例外（否则 fail-open）')
+        self.assertIn('direct_work', reply['dropped'])
 
     def test_skip_and_direct_work_cannot_coexist(self):
         with self.assertRaises(ValueError):

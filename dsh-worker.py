@@ -100,7 +100,7 @@ def main(argv=None):
             print('同一台机器上已经有干活端在跑了（锁：%s）' % lock_path, file=sys.stderr)
             return 2
         print('干活端已就绪：consumer=%s 工作目录根=%s'
-              % (settings['consumer'], Path(settings['home']) / 'work'),
+              % (settings['consumer'], settings['work_root']),
               flush=True)
         worker.run(stop)
     return 0

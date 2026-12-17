@@ -1,6 +1,6 @@
 # Integration contracts
 
-All `now`, leases, next_due and timestamps are Unix **seconds** float, except fields/ranges named `_ms`. Python 3.9 stdlib only. Thread-safe Store owns **one SQLite connection per thread** (WAL/FULL, `busy_timeout=30000`, `foreign_keys=ON`; `connection` is a read-only property returning the current thread's one, created lazily), with RLock around write transactions — SQLite `threadsafety=1` forbids sharing a connection across threads. Rows are plain dicts. State schema is version **12** (`PRAGMA user_version`; the one fact is `bridge/store.py:SCHEMA_VERSION`); **升级是一条五步链：v7 → `tools/migrate-outbox-v8.py` → `tools/migrate-tasks-v9.py` → `tools/migrate-work-v10.py` → `tools/migrate-tasks-v11.py` → `tools/migrate-outbox-v12.py` 才能启动**（代码遇到 v7/v8/v9/v10/v11 直接拒绝并打印下一步该跑哪个工具，文案的唯一来源是 `bridge/store.py:_MIGRATION_CHAIN`），更新的版本同样在打开时拒绝 —— 旧代码打不开新库，回滚必须先退库（见 `docs/ops-remote-manage.md` §4）。**v8 与 v11→v12 都重建 `outbox`：文档里“纯加表型迁移可以摘表退版本号”的捷径对这两步不成立**。
+All `now`, leases, next_due and timestamps are Unix **seconds** float, except fields/ranges named `_ms`. Python 3.9 stdlib only. Thread-safe Store owns **one SQLite connection per thread** (WAL/FULL, `busy_timeout=30000`, `foreign_keys=ON`; `connection` is a read-only property returning the current thread's one, created lazily), with RLock around write transactions — SQLite `threadsafety=1` forbids sharing a connection across threads. Rows are plain dicts. State schema is version **13** (`PRAGMA user_version`; the one fact is `bridge/store.py:SCHEMA_VERSION`); **升级是一条五步链：v7 → `tools/migrate-outbox-v8.py` → `tools/migrate-tasks-v9.py` → `tools/migrate-work-v10.py` → `tools/migrate-tasks-v11.py` → `tools/migrate-outbox-v12.py` → `tools/migrate-tasks-v13.py` 才能启动**（代码遇到 v7/v8/v9/v10/v11/v12 直接拒绝并打印下一步该跑哪个工具，文案的唯一来源是 `bridge/store.py:_MIGRATION_CHAIN`），更新的版本同样在打开时拒绝 —— 旧代码打不开新库，回滚必须先退库（见 `docs/ops-remote-manage.md` §4）。**v8 与 v11→v12 都重建 `outbox`：文档里“纯加表型迁移可以摘表退版本号”的捷径对这两步不成立**。
 
 ## 接入层（tailnet，KS 访问；2026-12-01 起）
 
@@ -153,12 +153,13 @@ No files other than owned modules/tests are writable by workers. No external mes
 
 用途：把「需要外部会话处理的飞书消息」和「需人工关注的状态」发布成事件，供 DSH/Codex 会话**竞争消费**；同一事件只被一个 consumer 成功消费。
 
-存储：`events(id,kind,dedupe_key,payload,created_at,state,attempts,lease_until,consumer,claim_token,claimed_at,acked_at,next_due,error)` + `consumers(name,kind,created_at,last_seen_at,claims,acks,fails,role)`；`PRAGMA user_version=12`（v1/v2→v3 在事务中补表/列；events 增加 claim_token，outbox 增加 verify_attempts 默认 0；旧无令牌 leased 事件回 pending，attempts 保留；v3→v4 把 inbox 的 `analysis_completed` 改名为 `reply_queued`；v4→v5 建 `tasks`/`task_messages`（见「L1 任务账本」）；v5→v6 给 events 加 `used_ids`（L2-b 归因，见下）；v6→v7 建 `reminders`（见「提醒」）；**v7→v8 重建 outbox：一行一句 + `seq/kind/chat_id/target_mid`，见「出站唯一出口」；v8→v9 给 `tasks` 加 `origin_mid/session_id/executor/hints/approval_mid/approval_kind/approved_at/started_at`（任务卡与审批，见「L1 任务账本」）；v9→v10 给 `consumers` 加 `role`（默认 `replier`，见「角色路由」）；v10→v11 给 `tasks` 加 `card`（卡片正文，见「活的派发与干活端」）；**v11→v12 重建 `outbox`（`kind` 加 `'file'`、新增 `attach` 列，见「产物回传」）**；更高或更低版本在任何写入前拒绝，见本文首段）。
+存储：`events(id,kind,dedupe_key,payload,created_at,state,attempts,lease_until,consumer,claim_token,claimed_at,acked_at,next_due,error)` + `consumers(name,kind,created_at,last_seen_at,claims,acks,fails,role)`；`PRAGMA user_version=13`（v1/v2→v3 在事务中补表/列；events 增加 claim_token，outbox 增加 verify_attempts 默认 0；旧无令牌 leased 事件回 pending，attempts 保留；v3→v4 把 inbox 的 `analysis_completed` 改名为 `reply_queued`；v4→v5 建 `tasks`/`task_messages`（见「L1 任务账本」）；v5→v6 给 events 加 `used_ids`（L2-b 归因，见下）；v6→v7 建 `reminders`（见「提醒」）；**v7→v8 重建 outbox：一行一句 + `seq/kind/chat_id/target_mid`，见「出站唯一出口」；v8→v9 给 `tasks` 加 `origin_mid/session_id/executor/hints/approval_mid/approval_kind/approved_at/started_at`（任务卡与审批，见「L1 任务账本」）；v9→v10 给 `consumers` 加 `role`（默认 `replier`，见「角色路由」）；v10→v11 给 `tasks` 加 `card`（卡片正文，见「活的派发与干活端」）；**v11→v12 重建 `outbox`（`kind` 加 `'file'`、新增 `attach` 列，见「产物回传」）；v12→v13 给 `tasks` 加 `needs`、给 `events` 加 `scope`（能力边界，见同名章节）**；更高或更低版本在任何写入前拒绝，见本文首段）。
 
 Store API（bridge/store.py）：
-- `register_consumer(name,kind,now,role='replier')`、`consumers()`（`role ∈ {'replier','worker'}`；重复注册同时更新 kind 与 role，**不丢** claims/acks/fails 历史）
+- `register_consumer(name,kind,now,role='replier')`、`consumers()`（`role ∈ {'replier','worker','panel'}`；重复注册同时更新 kind 与 role，**不丢** claims/acks/fails 历史）
 - `emit_event(kind,dedupe_key,payload,now) -> bool`（INSERT OR IGNORE；dedupe_key 唯一，重复发布返回 False）
-- `claim_events(consumer,now,limit=5,lease_seconds=120,kind=None,next_attempt_cap=5)` → 已领事件列表（事务内把过期租约置leased/attempts+1；attempts 超限置 dead）；未注册 consumer 抛 `LookupError`。**能领什么由消费者的 `role` 决定**（唯一事实：`bridge/store.py:ROLE_EVENT_KINDS`）：`replier` 只领 `message`/`attention`，`worker` 只领 `work`；`kind` 与本角色允许的类型冲突时抛 `ValueError`（文案含双方 role 名），**不静默返回空**——空转比报错更难查。角色过滤同样作用于「超限重试置 dead」的清理，回话端不会误伤干活端的事件
+- `claim_events(consumer,now,limit=5,lease_seconds=120,kind=None,next_attempt_cap=5,panel_grace_seconds=PANEL_GRACE_SECONDS)` → 已领事件列表（事务内把过期租约置leased/attempts+1；attempts 超限置 dead）；未注册 consumer 抛 `LookupError`。**能领什么由消费者的 `role` 决定**（唯一事实：`bridge/store.py:ROLE_EVENT_KINDS`）：`replier` 只领 `message`/`attention`，`worker` 只领 `work`，`panel` 只领 `work`（人在环的面板）；`kind` 与本角色允许的类型冲突时抛 `ValueError`（文案含双方 role 名），**不静默返回空**——空转比报错更难查。角色过滤同样作用于「超限重试置 dead」的清理，回话端不会误伤干活端的事件。
+  **面板优先（2026-12-05，P2）**：存在「在线面板」（`consumers.role='panel'` 且 `last_seen_at` 在 `PANEL_LIVENESS_SECONDS=120` 内）时，`role='worker'` 的 claim 只领 `attempts>0`（被退回/过期放回的二手活）或 `created_at<=now-PANEL_GRACE_SECONDS(120)` 的 `work`；宽限只拦「从未被领过的新活」，面板下线（心跳过期）后让路自动失效。`panel` 自己不受让路影响
 - `ack_event(consumer,event_id,now,*,claim_token=None) -> bool`（仅 attention，匹配本次令牌且租约有效；message 必须 reply 或 skip——直接 ack 仍然禁止）；`fail_event(...,retry_delay=30,permanent=False,max_attempts=5,claim_token=None) -> 'pending'|'dead'|''`（必须匹配本次令牌且租约未过期；message 事件 dead 时 inbox→needs_attention）
 - `complete_external_reply(consumer,event_id,now,body,external_uuid,*,claim_token=None,task=None) -> dict`（`task` 是消费者回填的账本更新，与回复同一事务落账）（leased 提交校验 consumer、claim_token 和有效租约；每次重领换令牌。done 事件同 consumer/令牌/正文/UUID 重试返回持久 duplicate:True，过期旧 lease 不影响已完成回执查询；冲突正文拒绝。否则写不可变 outbox+inbox reply_queued+事件 done，原子提交；这是**唯一**写回复的入口）
 - `complete_external_skip(consumer,event_id,now,reason,*,claim_token=None) -> dict`（「这条不用回」的收尾：事件 done、inbox 记 `ignored`+`未回复：<原因>`、**不写 outbox、不发任何消息**；同样校验 consumer/令牌/租约，同一令牌重放幂等；已经排了回复的消息拒绝改成不回。只在 `payload.chat_type=='group'` 时由消费者调用——私聊对本人沉默等于失联，`finalize_reply(allow_skip=False)` 直接失败关闭）
@@ -174,7 +175,7 @@ Service（唯一大脑 = 外部消费者，没有开关）：`home/external.json
 `reply` 通道，所以回读校验、幂等 uuid、outbox 顺序都不变——只是到得晚一些。
 **没有兜底回答者**：消费者不在线时消息停在 `external_queued`，`doctor` 的 `consumer_offline` 硬失败（积压 >120s）——这是有意的失败语义，不是故障掩盖。
 
-CLI（bridge/cli.py）：`feishu-bridge events register|list|claim|ack|fail|reply|skip|stats|prune|timeout|status|token|serve`（`register --role replier|worker`，默认 replier；`claim --kind message|attention|work`，要给得起本位角色） + `feishu-bridge task list|show|cancel`（`prune`：`--older-than-days` 默认 7、`--include-done`、`--dry-run`，删 `dead` 事件、把陈旧未完成工作置 `dropped`、把「回复已定不发」置 `ignored`）；JSON stdout、失败非零；`reply` 正文只从 stdin 或 `--body-file` 读（禁止 argv），并可带 `--task-id/--task-state/--task-note/--task-question/--task-artifacts-json` 回填账本，内部 `render_reply`+`reply_uuid`；`timeout <秒>` 原子写 external.json（60..86400），无需重启；`enable/disable` 已删除（没有开关可开）。
+CLI（bridge/cli.py）：`feishu-bridge events register|list|claim|ack|fail|reply|skip|stats|prune|timeout|status|token|serve`（`register --role replier|worker|panel`，默认 replier；`claim --kind message|attention|work`，要给得起本位角色） + `feishu-bridge task list|show|cancel|finish`（`finish <id> [--state done|failed] [--keep-event] [--artifacts-dir DIR]`：running/blocked→done/failed，默认收口该任务未完成的 work 事件；`--keep-event` 留给面板随后的 ack；重复调用 `changed:false`；给了目录就扫产物清单登记进账本，扫描器与干活端同一个 `workbench.collect_artifacts`）（`prune`：`--older-than-days` 默认 7、`--include-done`、`--dry-run`，删 `dead` 事件、把陈旧未完成工作置 `dropped`、把「回复已定不发」置 `ignored`）；JSON stdout、失败非零；`reply` 正文只从 stdin 或 `--body-file` 读（禁止 argv），并可带 `--task-id/--task-state/--task-note/--task-question/--task-artifacts-json` 回填账本，内部 `render_reply`+`reply_uuid`；`timeout <秒>` 原子写 external.json（60..86400），无需重启；`enable/disable` 已删除（没有开关可开）。
 
 消费者协议（skills/feishu-bridge-consumer/SKILL.md）：注册一次 → 每轮 `claim --consumer NAME --limit 5 --lease 300/600 --kind message` → 处理 payload → `reply --event ID --body-file -`（自动 ack；群消息判定不用回时改 `skip --reason "为什么"`）→ 失败 `fail`；空 `{"events":[]}` 立即结束本轮；按 event_id 幂等；**禁止**直接调 lark-cli、禁止写 bridge 状态文件。会话消费者可以检索和执行任务，但与常驻入口共享同一能力模型（不删除、不破坏、不碰密钥、不委派），且没有适配器的沙箱/流式兜底。
 
@@ -189,7 +190,7 @@ CLI（bridge/cli.py）：`feishu-bridge events register|list|claim|ack|fail|repl
 
 用途：飞书是回合制，一个"活"常常跨好几条消息（读 3 个 Excel → 汇总 → 发到群里）。账本让每一轮冷启动时都能读到"这活做到第几步、产物在哪、卡在哪个问题上"，等价于续跑，但没有会话、不烧 token、可随时换大脑。**账本不是进程，也不产生第二个大脑。**
 
-存储（`PRAGMA user_version=12`；v11→v12 **重建 outbox**（`kind` 加 `'file'`、新增 `attach` 列，见「产物回传」），不可逆：旧 release 打不开 v12 库；v4→v5 只推进版本号，两个新表由 `CREATE TABLE IF NOT EXISTS` 补齐；v5→v6 只给 events 加 `used_ids`、v6→v7 建 `reminders`，都只推进版本号；**v8→v9 给本账本加 8 列（`origin_mid/session_id/executor/hints/approval_mid/approval_kind/approved_at/started_at`）；**v10→v11 加 `card`（卡片正文，`draft_task(..., card=…)`），见 `draft_task`/`approve_task`/`reject_task`/`note_task`**）：
+存储（`PRAGMA user_version=13`；v11→v12 **重建 outbox**（`kind` 加 `'file'`、新增 `attach` 列，见「产物回传」），不可逆：旧 release 打不开 v12 库；v4→v5 只推进版本号，两个新表由 `CREATE TABLE IF NOT EXISTS` 补齐；v5→v6 只给 events 加 `used_ids`、v6→v7 建 `reminders`，都只推进版本号；**v8→v9 给本账本加 8 列（`origin_mid/session_id/executor/hints/approval_mid/approval_kind/approved_at/started_at`）；**v10→v11 加 `card`（卡片正文，`draft_task(..., card=…)`）；v12→v13 加 `needs`（能力标签）**，见 `draft_task`/`approve_task`/`reject_task`/`note_task`）：
 
 ```sql
 tasks(id TEXT PK,            -- tsk_<12 hex>
@@ -202,17 +203,25 @@ tasks(id TEXT PK,            -- tsk_<12 hex>
       session_id TEXT,       -- 执行会话（S3a 用，S2 只落列）
       executor TEXT,         -- 谁在执行（同上）
       hints TEXT NOT NULL DEFAULT '[]',  -- json [{text,at,mid}]，主人原话，只追加
-      approval_mid, approval_kind,       -- 批的那条私聊消息 / quoted|unique_pending|command|owner_direct
+      approval_mid, approval_kind,       -- 批的那条私聊消息 / quoted|unique_pending|command|owner_direct|panel
       approved_at REAL, started_at REAL)
 task_messages(message_id TEXT PK, task_id TEXT)   -- "这条消息属于哪个任务"的唯一答案
 ```
 
 为什么 message→task 单独一张表：塞进 `tasks.steps` 的 JSON 里查 = 每次全表扫，而且会出现"steps 说属于 A、映射表说属于 B"两套事实。`steps` 只记"这一步发生了什么"。
 
-Store API：`draft_task(chat_id,title,now,*,origin_mid,session_id,executor,message_id)`（建账唯一入口，`state=open` 等批）、`approve_task(id,*,approval_mid,approval_kind,hints_text,now,executor=None)`、`reject_task(id,*,approval_mid,now)`、`note_task(id,text,now)`、`get_task(id)`、`task_by_message(mid)`、`attach_task_message(task_id,mid,now,chat_id=None)`（跨会话拒绝）、`active_tasks(chat_id,limit=5)`、`tasks(state=None,limit=50)`、`set_task_state(id,state,now,open_question=None)`、`record_task_step(mid,now,update,outcome,error)`、`recover_tasks(now,lease_seconds,max_attempts=3)`、`task_counts()`（进 `stats()['tasks']`）。`announce(now,body,*,chat_id|inbox_id,uuid=None)` 是**服务进程内**的说话入口（批准回执/卡片作废），和 `publish_say` 共用 `_insert_outbox_row` 与同一条发送路径，只是不要求"已注册的消费者"——服务就是桥本身。
+Store API：`draft_task(chat_id,title,now,*,origin_mid,session_id,executor,message_id,card,needs)`（建账唯一入口，`state=open` 等批；`needs` 只归一形状并**保留未知标签**）、`approve_task(id,*,approval_mid,approval_kind,hints_text,now,executor=None,needs=None,capabilities=None)`、`reject_task(id,*,approval_mid,now)`、`note_task(id,text,now)`、`get_task(id)`、`task_by_message(mid)`、`attach_task_message(task_id,mid,now,chat_id=None)`（跨会话拒绝）、`active_tasks(chat_id,limit=5)`、`tasks(state=None,limit=50)`、`set_task_state(id,state,now,open_question=None)`（`open` 会清 `approval_mid/approval_kind`，保证 open ⇔ 待批）、`set_task_artifacts(id,artifacts,now)`（只写 artifacts 与 updated_at，不动状态；已收尾任务也允许补登产物）、`record_task_step(mid,now,update,outcome,error)`、`recover_tasks(now,lease_seconds,max_attempts=3)`、`close_task_work_events(task_id,now,error)`（把该任务所有 pending/leased work 事件收口）、`task_counts()`（进 `stats()['tasks']`）。`announce(now,body,*,chat_id|inbox_id,uuid=None)` 是**服务进程内**的说话入口（批准回执/卡片作废），和 `publish_say` 共用 `_insert_outbox_row` 与同一条发送路径，只是不要求"已注册的消费者"——服务就是桥本身。
+
+状态不变量（2026-12-17 走查钉住）：
+- `open` ⇔ 等主人批（`approval_mid IS NULL`）；
+- 终态（`done/failed/cancelled`）不挂 pending/leased 的 work 事件；
+- `attempts` 只记派活/恢复轮次（`approve_task`/`recover_tasks`/`redispatch_blocked`），多步回复不累加；
+- `blocked` 既可由 worker 交结果，也可由 `task release` 产生；人工接手后 `task finish` 可从 `running` **或 `blocked`** 收尾。
 
 归属（`Service.task_context`，details 里的唯一判定点）：
 1. 消息引用/回复的那条消息属于某个任务 → 先问一句"这是不是批准"（见「任务卡与审批」）；不是批准才挂到同一个任务（`task_messages` 落一行，跨会话串任务被拒），继续这个活。
+   - 引用的任务已是 `done`/`failed`：重开为 `open` 继续记（`set_task_state('open')` 会清掉上一轮的 `approval_mid/approval_kind`，卡片重新进入待批队列）；
+   - 引用的任务已是 `cancelled`：**不复活**（取消是永久的；要接着做就新起草一张卡）。
 2. 否则**不自动开账**。建账的唯一边界是**任务卡**：模型判出"这活得本人拍板"→ 答复里给 `task_card` → 运行时 `feishu-bridge task draft` 建账并私聊发卡。2026-11-06 之前那条"私聊里判出派活就自动建账"的路已经删掉（它让账本里堆满没人批过的活，还绕开了审批线）。
 3. 两者都不满足 → 不建账，但事件载荷仍带这个会话里进行中的任务（见下）。
 
@@ -223,35 +232,43 @@ Store API：`draft_task(chat_id,title,now,*,origin_mid,session_id,executor,messa
 消费者回填（`events reply` 新增参数，全部可选）：`--task-id`、`--task-state`、`--task-note`、`--task-question`、`--task-artifacts-json '[{"path":"…"}]'`。答复 JSON 里对应的对象是 `"task":{"id","state","note","artifacts","open_question"}`，由 `consumer_safety.normalize_task_update()` 逐字段校验/丢弃（坏字段只丢那一个，绝不让台账拖垮正文），`consumer_runtime.reply_arguments()` 拼成上面的 argv。没有任务的消息带这些参数会被忽略（不建账、不报错）。
 
 默认语义（**没有消费者回填时桥不替它猜**）：
-- 回复发出且消费者没写 `state`：单步任务（这一步是第 1 步且任务原本 `open`）→ `done`；其余情况状态**原样不动**（显示"还在做"而不是谎报做完），交给 `recover_tasks` 按停滞处理。
+- 回复发出且消费者没写 `state`：**已批准**的单步任务（这一步是第 1 步且任务正在 `running`）→ `done`；其余情况状态**原样不动**（显示"还在做"而不是谎报做完），交给 `recover_tasks` 按停滞处理。`open` 的活一个字都不动 —— 它是在等主人批的卡，**回一句群消息不等于批准**（2026-12-06 #26 事故：卡片建账后 1 秒被来源消息的回话收口成 `done`，之后 `批准 N` 一律回"没有这张待批的卡"，work 事件永不产生，DSH 面板永远没卡）。
 - 这一步失败（事件 dead / 超时）→ `steps[].outcome=failed|timeout` + 任务 `failed`，原因写在 note 里；已 `done/failed/cancelled` 的任务不会被迟到事件翻回运行态。
 - `running` 的任务超过 `reply_timeout_seconds` 没变化 → 回 `open` 且 `attempts+1`；连续 3 轮 → `blocked` 并自动写好 `open_question`（"连续 N 轮没做完，要本人决定怎么继续"）。心跳（3s）里跑 `recover_tasks`。
+  回收边界（2026-12-17）：最新 work 事件 `scope='owner'`（留给人）**或** `scope='worker'` 且仍 `pending`（还没人领，交给 `escalate_stale_work`）都不回收；只有 worker 已领/租约过期或事件已收口而任务仍 running 才回收。回收/转 blocked 时把该任务所有 pending/leased work 事件一起收口（`state='done', error='superseded by recover_tasks'`），重批后不会出现两条可领事件。回收回 `open` 的卡片等待期从重开时刻（`updated_at`）算，不按最初 `created_at` 立刻过期。
 - 一步的账与回复**同一事务**提交（`complete_external_reply(..., task=…)` 内写 `task_messages/steps`）：账写不进去就整步回滚，事件重试，不产生半个 step。同一条消息重放只改写它自己那条 step，不追加第二条。
 
-CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task cancel <id>`（人工收尾，历史保留）、`task draft|approve|reject|note|expire`（见下节）。
+CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task cancel <id>`（人工取消；拒绝 done/failed，关掉该任务遗留的 pending/leased work 事件）、`task finish <id> [--state done|failed] [--keep-event]`（`running`/`blocked` 可收尾；默认关事件，`--keep-event` 给面板 `report` 留 ack）、`task draft|approve|reject|note|release|decline|expire`（见下节）。
 
 ### 任务卡与审批（S2，2026-11-17）
 
 **唯一原则**：不能谁提的活都直接做，做不做由本人拍板。所以账本里 `state=open` 的意思是"**卡在等批**"，不是"等着做"。
 
-起草（模型 → 桥）：答复 JSON 里给 `task_card`，键固定 `{"summary","why_me","steps","touches","done_when"}`（五段缺一段就不成立；`steps` ≤5、`touches` ≤3）。运行时先 `consumer_safety.normalize_task_card()` 校验形状（坏形状记进 `dropped`，回执里明说"卡片没起草"，绝不静默丢），再 `feishu-bridge task draft --chat … --origin-mid … --question-event …` 由 `bridge/approval.render_card()` 渲染成私聊卡片（六段人话结构、三处标签与「👉 回做/不做」那句由代码写死、禁用系统词出现即退回重写；≤800 字，逐行截断标 `（已截断）`，步骤编号 ①②③ 由代码加）——格式与词表的唯一定义在 `bridge/approval.py`。台账里已有 open 卡时不再起草（同一件事只批一次）。
+起草（模型 → 桥）：答复 JSON 里给 `task_card`，键固定 `{"summary","needs","why_me","steps","touches","done_when"}`（`needs` 可空数组；五段正文缺一段就不成立；`steps` ≤5、`touches` ≤3）。`needs` 只写这活需要的能力（`local-files/tests/docs/report/code` 或边界外标签），**必须原样穿过 `consumer_safety` 到达账本**——2026-12-17 走查发现 `normalize_task_card` 曾把它整段丢掉，导致所有任务卡都落成 `owner`（worker 永远领不到自动活），同时 `direct_work` 的 `production/browser` 等边界外标签被丢掉后反而派给 worker。模型把 `needs` 写在对象外层（`{"task_card":{…},"needs":[…]}`）也容忍并入。运行时先 `consumer_safety.normalize_task_card()` 校验形状（坏形状记进 `dropped`，回执里明说"卡片没起草"，绝不静默丢），再 `feishu-bridge task draft --chat … --origin-mid … --question-event …` 由 `bridge/approval.render_card()` 渲染成私聊卡片（六段人话结构、三处标签与「👉 回做/不做」那句由代码写死、禁用系统词出现即退回重写；≤800 字，逐行截断标 `（已截断）`，步骤编号 ①②③ 由代码加）——格式与词表的唯一定义在 `bridge/approval.py`。台账里已有 open 卡时不再起草；同一条来源消息重放时 `task draft` 返回 `duplicate`，不再叠第二张卡。
 
 批准（三态，唯一实现在 `bridge/approval.py`）：
 - **判**：`judge(text, sender_id, owner_id, chat_type, quoted_mid, card_mid, pending_count, sender_is_app)`。必须是**本人**、必须在**私聊**、机器人自己发的回复永远不算批准；空/读不懂 → `ask_again`（rc 4，回一句"要批就说做"）。
-- **四种落账方式**（`tasks.approval_kind`，同一列回答"这活是谁点头的"）：
+- **五种落账方式**（`tasks.approval_kind`，同一列回答"这活是谁点头的"）：
   - `quoted`：引用那张卡片回复「做」；
   - `unique_pending`：没引用，但当时恰好只有一张待批卡 + 含决定词；
   - `command`：私聊发「批准」（多张待批时 `批准 卡号`，卡号见 `状态`）；
+  - `panel`：**DSH 面板上点的批准**（`dsh-plugin` 的「批准」按钮 → `task approve --kind panel`）。
+    结构化信号，**不过自然语言三态判定**（面板上没有"原话"，只有一个点击），`hints` 为空；
+    审计靠这一列区分"飞书里发话"与"面板上点击"。老 bridge 没有这一档时，面板只显示卡、不给按钮。
+    默认 lite 面板只批准、不执行，因此**不写 `executor`**；只有 `lite:false + sessionWork:true` 的
+    旧会话内模式才在批准时写 `dsh-panel@host`，其余情况由实际领取者（worker/manual）写。
   - `owner_direct`：**主人自己在群里下的写活**——不用再问他一遍（他刚在下令），但必须走干活端：
-    独立工作树、账本有痕迹、`executor` 与耗时齐全。2026-11-19 事故（回话端直接改仓库并提交、
-    没有隔离和账本）之后补的口子。别人的活**永远不能**走这一档（`task direct` 会校验来源消息
-    的发送者与身份，app / 非本人一律拒绝）。
+    独立工作目录、账本有痕迹、`executor` 与实际执行者一致（HTTP 网关拒绝 `owner_direct`）。
+    2026-11-19 事故（回话端直接改仓库并提交、没有隔离和账本）之后补的口子。别人的活**永远不能**
+    走这一档（`task direct` 会校验来源消息的发送者与身份，app / 非本人一律拒绝）。
+    `needs` 为空时沿用"主人自己的令按边界内处理"的例外；写了 `production/browser/...` 等边界外标签
+    则仍留给人（2026-12-17 修：`needs` 不再被静默丢弃）。
 - **档**：引用那张卡（`quoted`，`parent_id == 卡片消息 id`）或"没引用 + 当时恰好只有一张待批卡"（`unique_pending`）。两档都**必须含决定词**（`approval.has_decision_word`）——引用只证明"在答这张卡"，不证明"同意做"：否则「我看看」「把第 2 步改成先备份」会被当成开工指令（2026-11-17 收紧）。多张待批又不引用 → `ambiguous`，回一句"请引用哪一张卡"；过点 → 不成立。没引用时同样先要求决定词，否则随口一句「帮我查下天气」会被"其余文本都算批准"的默认吃掉。
 - **三态**：拒绝词优先于批准词、按**第一次出现**判定（「做，但不要动生产」= 批准）。决定词里的单字（做/干/批/准/行/办/好）只在**词边界**上算，所以「再运行测试」不是「行」；否定形式（不批/不可以/不行/驳回）进拒绝词表。
 
 - **追问**：空答复 → "这条我没读出内容…"；含字但无决定词 → "这句我没看出你要不要做…回『做』或『不做』"。两种都**不改状态、不写 hints**。含糊答复的追问**同一张卡十分钟内只发一次**（`approval.ASK_AGAIN_THROTTLE_SECONDS`）：窗口内第二次含糊答复交回正常分流，不连追两条。
 - **落账**：`approve_task` → `running`，把主人原话整段追加进 `hints`（`{text,at,mid}`），同一条 `approval_mid` 重放幂等；`reject_task` → `cancelled`。改完 `announce()` 回群一句（挂在 `origin_mid` 下）：`bridge-task-<id>-approve|reject|expired` 做幂等键。
-- **过期**：`CARD_TTL_SECONDS=1800`，心跳每拍 `approval.expire_cards()` → `cancelled` + note `card_expired：…` + 群里说一句"作废了"。`blocked→running` 仍然允许（那是"回答完问题接着做"，不是审批）。
+- **过期**：`CARD_TTL_SECONDS=1800`，心跳每拍 `approval.expire_cards()` → `cancelled` + note `card_expired：…` + 群里说一句"作废了"。被 `recover_tasks` 重开的卡（`attempts>0` 且无 `approval_mid`）从重开时刻（`updated_at`）起算等待期，不按最初 `created_at` 立刻过期；作废时一并关掉遗留 work 事件。`blocked→running` 仍然允许（那是"回答完问题接着做"，不是审批）。
 
 可见性：`status.json` 的 `pending_approval={count,oldest_seconds}`；`task list` 的 `waiting` 字段给出"等了多久"。
 
@@ -259,7 +276,7 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 
 判据（可复跑）：`tests/test_task_approval.py`（三态/判据/账本/CLI 渲染）、`tests/test_service.py::TaskApprovalFlowTests`（引用批准、唯一待批批准、多张不批、随口话不批、机器人不批、过期作废，全走真 details 管道）、`tests/test_gateway.py`（网关与 CLI 同一结果、未知任务 404）、`tests/test_consumer_task.py::CardDraftTests`（`task_card` → `task draft`，坏卡片进回执）。
 
-判据（可复跑）：`tests/test_tasks.py`（建账/归属/一步一条账/幂等/失败/回收/计数/迁移）、`tests/test_service.py::TaskLedgerWiringTests`（引用续做同一条账、坏账本不丢消息）、`tests/test_cli.py::TaskCommandTests`（task 命令与 `--task-*` 落账）、`tests/test_consumer_task.py`（答复 JSON → argv）。
+判据（可复跑）：`tests/test_tasks.py`（建账/归属/一步一条账/幂等/失败/回收/计数/迁移）、`tests/test_task_scheduling_audit.py`（引用续做同一条账、取消不复活、恢复/升级/过期顺序、隐形在办可见性）、`tests/test_cli.py::TaskCommandTests`（task 命令与 `--task-*` 落账）、`tests/test_consumer_task.py`（答复 JSON → argv，含 needs 透传）。
 
 
 ## 角色定义：回话端只说话，干活端才动手（2026-11-20）
@@ -282,6 +299,75 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 - 越界时对主人说的那句只有一处定义：`bridge/report.py::ROLE_OFFLOAD_LINE`
 - **为什么不只改提示词**：回话端两次越界自己动手（2026-11-19 在别的仓库直接提交、2026-11-20
   把文件写进自己的 workspace）。用"自觉"当门禁 = 迟早失效；权限层与提示词层必须同时对。
+
+## 派单策略：这条活派给谁（2026-12-09）
+
+> 先说清两个不同的东西，别再混叫"能力边界"：
+> **派单策略**（本节）= 允许把哪些活交给机器，代码已强制；
+> **执行权限**（下一节）= 机器跑起来后手上有什么钥匙，尚未收紧。
+> 一句话：现在能保证"不该它干的活不派给它"，还不能保证"派错了它也干不成坏事"。
+
+主人拍板：worker 有能干和干不了的活，**能力不明确 = 边界外（留给人）**。
+
+- `tasks.needs`：这活需要什么能力（JSON 数组）。只有取值在
+  `local-files / tests / docs / report / code` 内且**全部命中** worker 的能力清单，才算边界内；
+  任何其它标签、未知标签、或空数组 → 边界外。`needs` 从 `task_card`/`direct_work` 经
+  `consumer_safety` → `task draft|direct` → `Store` **原样传递**；存储层只做小写/去重/限长，
+  **不丢未知标签**（否则 `['docs','magic']` 会被剥成 `['docs']` 误派给 worker）。
+- `events.scope`：`worker`（自动干活端可领）/ `owner`（永远留给人）。`claim_events` 对
+  worker 与 panel 角色默认过滤掉 `owner`；人工用 `events claim --event <id>` 精确领取不受限（那是主人接手）。
+- 能力清单默认就是上面五个标签；`config.json` 的 `worker.capabilities` 可以改（列表或逗号分隔）。
+  **所有批准/重派入口共用同一份清单**：CLI、service 命令、HTTP 网关、`redispatch_blocked` 都必须传
+  `capabilities`，不能退回默认五标签（2026-12-17 修）。
+- `task release <id> --reason … --needs … --no-actions-taken`：干活端**超纲退回**——要求先自证
+  没动任何东西；一条事务里把事件退回 `pending`（scope 改 owner）、任务转 `blocked`、回一句
+  "这活超出我能力，等你来"，并把原因/标签写进 `<home>/worker-boundary.jsonl`（边界记忆）。
+- 边界记忆喂回起草：`bridge.boundary.render_boundary_notes()` 只喂**类别枚举**（不喂原因原文，
+  避免提示词注入），拼进群消息的起草提示词；文件缺失/坏行一律跳过，起草不因记忆损坏而失败；
+  未知标签不进边界记忆（只保留 `Store.KNOWN_NEEDS`）。
+- **owner 组不是"停滞"**：`recover_tasks` 会跳过 owner 组（留给人做的活没人开工是预期状态），
+  只回收 worker 组的停滞任务；**worker 组事件还 pending（没人领）也不归 recover**——它由服务心跳
+  `escalate_stale_work` 在超过宽限（默认 30 分钟）后改成 owner 并回群里说一句"机器没接上，留给我本人"。
+  仍 running 的 worker 任务才会被 recover（事件 leased/已收口）；两条路径互斥，避免同一拍
+  recover→escalate→expire 把已批准任务误判成"没人批的过期卡"。终态任务遗留的 pending 事件由
+  `escalate_stale_work` 直接收口，不升级、不发群消息。
+- **网关授权绑定本人消息**：`POST /v1/tasks/{id}/approve|reject` 的 `mid` 必须是
+  **本人在 inbox 里的真实消息**（`sender_id == target_open_id`）；共享 token 不等于主人授权。
+- **scope 过滤对 worker 与 panel 角色都生效**；只有 `events claim --event <id>` 精确领取
+  是"主人接手"，不受限。
+- **网关批准的三道锁**（2026-12-10）：mid 必须是本人消息、必须是**最近 30 分钟**收到的、
+  且**一条消息只能批一张卡**；`kind=owner_direct` 只准本机 CLI 用，网关一律拒绝
+  （它是"免批准直接派给干活端"的后门，不能出现在远端）。
+
+## 执行权限：机器手上有什么钥匙（部分收紧，2026-12-10）
+
+这一节记录**当前真实环境**，不是目标。
+
+- worker 与 bridge **仍同一个 macOS 用户**（没建第二个账号），所以 `0600` 挡不住它；
+- **已收紧**：worker 跑 `dsh headless` 时用 `sandbox-exec` 套了一层文件笼子——
+  `<home>/config.json`、`gateway-token`、`miner.env`、`installation.json`、`~/.ssh`、`~/.aws`
+  **读不到**（真机 smoke：`cat` 返回非零；`state.sqlite3` 仍可读、node 仍可跑）；
+  开关是 `config.json` 的 `worker.sandbox`（默认开；找不到 `sandbox-exec` 时自检失败，不静默降级）。
+- **按 needs 发工具包**：`local-files`/`tests` 的活关掉 `tool-web`（不能联网取数）；
+  `docs`/`report`/`code` 保留。
+- **仍未收紧**：网络出口（macOS seatbelt 的 `network-outbound` 只接受 `*`/`localhost`，
+  实测写具体 IP 直接报错，所以"只准连模型端点"做不了，需要本地代理或 pf）；
+  同用户进程仍能读凭证（笼子只作用在被沙箱包住的执行子进程，worker 自己仍要写桥的库）。
+- 下一步：网络出口（代理/pf）、派单前空间快照用于退回校验。
+
+## 精确领取与拒绝执行（2026-12-09）
+
+- **`events claim --event <id>`**：只领指定事件（不受"面板在线时干活端让路"的宽限约束）；
+  已被别人领走/不存在 → 返回空数组，不改任何状态。用途：面板"复制任务信息"后，人在自己的
+  DSH 会话里精确领走**这一条**（`--lease 14400` 给足干活时间），不会误领队列里的别的活。
+- **`task decline <task_id>`**：拒绝执行的**唯一入口**，一条事务里做完三件事——
+  ① 任务 `state=cancelled`（拒绝原因进 `steps`）；② 关掉该任务**所有** pending/leased `work` 事件
+  （避免下一轮又被领走，也清理恢复/重派遗留的旧事件）；③ 回一句"现在不太方便，晚点我再看。"
+  （走 outbox，同群 `--quiet-seconds` 默认 600 秒节流；`--no-notify` 只取消不回话）。重复调用幂等（不再发第二条）。
+- **`task finish` / `task cancel`**：终态任务不挂 pending/leased work 事件。`task finish` 接受
+  `running`/`blocked`（人工接手后能结案），默认关事件；`--keep-event` 只给面板 `report` 用
+  （它随后还要 `events ack`，顺序仍是 say → finish → ack）。`task cancel` 只接受未终态任务，
+  取消时关掉该任务所有遗留 work 事件；对 `done/failed` 拒绝（返回非零），对 `cancelled` 幂等。
 
 ## 干活端执行入口（workbench，S3a PR-2，2026-11-18）
 
@@ -399,6 +485,17 @@ hints(主人批卡时说的话), attempt, card_source(card|title)}`。
   （这条写进了 `ack_event` 的 SQL 与 CLI 报错文案）
 - **"活有结论" vs "事件没人处理"**：活的结论（超时/锁/凭证/工作目录）→ ack 事件 + 任务落状态 + 交接包；
   只有账本本身写不进去才走 `fail_event` 的重试语义
+- **投递失败重试（2026-12-17）**：`_report` 入队失败时**不先把任务置 failed**（否则重领看到非 running
+  会把事件当 stale ack，已生成的结论永久丢失）。保持 running、记一笔 note，让 30 秒后的重领用
+  `result.json` 补发；只有事件重试到 `dead` 才把任务落 failed。`Worker.run` 同时接住 `sqlite3.Error`，
+  一次库锁不再打崩干活端进程。
+- **任务事件收口（2026-12-17）**：`recover_tasks`/`redispatch_blocked`/`escalate_stale_work`（终态任务）/
+  `task finish`/`task cancel`/`task decline`/`approval.expire_cards` 都通过
+  `Store.close_task_work_events()` 把该任务 pending/leased 的 work 事件收口；`events claim --event`
+  精确领取仍可接 owner 事件（主人接手）。`task finish --keep-event` 供面板 `report` 保留事件给随后的 ack。
+- **attempts 不因多步回复累加**：`_append_step` 只记 steps/state，不再 `attempts+1`；`attempts` 只由
+  `approve_task`（首次派活）、`recover_tasks`（回收）、`redispatch_blocked`（重派）推进，
+  避免正常聊几轮就把 `max_attempts=3` 的重试预算烧光。
 - **绑定闸门（`Worker._binding_gap`，2026-11-30，借 dsh-im 的 Binding Gate）**：结论**投递那一刻**
   再读一次账本，只认 `state='running'`。主人可以在活跑着的时候把它作废（`task state <id> cancelled`），
   而干活端是跑完之后才投递的——这段窗口里"收件人"已经没了。闸门关上时：群里那句与私聊交接单
@@ -425,7 +522,7 @@ hints(主人批卡时说的话), attempt, card_source(card|title)}`。
 （`tests/test_report_back.py::test_outbox_is_written_before_the_event_is_acked`）。
 
 **落盘兜底**：干完先写 `<bridge home>/work/<task_id>/result-a<attempt>.json`（0600）再投递。
-重领同一事件时若发现它已存在，就走"补发"而**不重跑**（重跑会再开一个工作树，结论也可能变了）。
+重领同一事件时若发现它已存在，就走"补发"而**不重跑**（重跑会重写同一工作目录，结论也可能变了）。
 
 **文案只有一处**（`bridge/report.py`）：六种结局的群里那句话（`KIND_LINES`）、被拦住时请人回什么
 （`QUESTIONS`，统一是**回「重试」**）、成功摘要模板、`GROUP_LIMIT=800` 字符上限、
@@ -648,6 +745,34 @@ codex --ask-for-approval never exec --ephemeral --skip-git-repo-check --ignore-u
 - 需要重启（配置在进程启动时读取）
 
 ## 挂起开关（hold / release，2026-11-02）
+
+## 发送侧的环境拒绝（`send_denied_chats`，2026-12-07）
+
+**事实**：2026-12-07 真机发现，**跨租户外部群**里以本人身份发消息会被平台拒：
+`access denied for this operation; possible causes: missing scope, missing user authorization,
+or restricted by tenant policy`。同一天 13 个**内部**群、几百条发送全部成功，只有那个外部群
+（`chat.external=true`，tenant_key 与本站不同）一条都没发出去过——所以它不是 scope 问题、
+不是 token 问题，是**平台对这个会话的拒绝**。
+
+**语义**：这是一条**环境事实**，不是人的意愿，所以记在 `meta.send_denied_chats`（不是 `config.json`），
+并且只在**观测到**拒绝之后才记：
+
+1. sender 命中 `access denied` / `permission denied`（`looks_like_send_denial`，
+   **不认** `rate_limit` 与超时——那些重试有意义）→
+   - 该会话写进 `meta.send_denied_chats`；
+   - 该会话的**待发行全部**收口成 `dropped`（`drop_chat_undeliverable`；同一句话永远送不到，
+     留着只会一串重试 + 一串"没能发出去"的提醒），**不产生待办**；
+   - 给本人私聊说**一次**（`notify_owner`，键 `send-denied:<chat>`），告诉他"这个群要你手动回"。
+2. 此后 details 阶段看到该会话的消息 → `inbox.state=ignored, error=send_denied_chat`：
+   原话照旧入库可查，但**不再产事件**（否则每条都会变成一条永远发不出去的回复）。
+3. 飞书侧放开之后，用 `feishu-bridge chats --allow <oc_…>` 解除（幂等；没这条记录时退出码 1，
+   不假装成功）。
+
+CLI：`feishu-bridge chats`（默认 `--list`，列出会话 id + 群名；`--allow <oc_…>` 解除）。
+`status.json` 的 `send_denied_chats` 是同一个集合的只读投影。
+
+**为什么不用 config 里的"静音名单"**：静音是"我不想回"，这里是"平台不让我回"——两者的触发条件、
+解除方式、该不该提醒人都不一样；混成一个键，下一站就是"到底是我不回还是发不出去"说不清。
 
 **语义**：挂起 = L2 逻辑挂起。进程/心跳/worker 全活（名单见 `bridge/service.py:WORKER_NAMES`），但**零采集、零入队、零回复**；
 恢复时把挂起窗口从 24h 回填时间轴上永久切掉（`apply_release_floor`），不会把下班期间的历史消息
@@ -1139,6 +1264,32 @@ F-06/F-07 补。
 跨语言语料钉的是两个**函数**：`tokens(raw)` 与 `normalize(raw)`（`tokens()` 不去重、不截断；
 去重与上限 64 只属于 Go 侧 `indexTokens`，SPEC §6.2）；流水线用的是 `indexTokens(normalize(text))`，
 两者口径不同、不冲突。文件格式、`norm_impl_hash` 的算法与"哪些改变要重跑"见 `tests/corpus/README.md`。
+
+## 个人知识库（kb-console，2026-12-08）
+
+个人知识的**正本从本机 jsonl 搬到控制台的 PG**（`kb` 库）。这一节取代旧口径里
+"本地 `home/teachings.jsonl` 是唯一真身"那句；**"不进 git" 仍然成立**。
+
+- **正本 / 缓存**：控制台 PG 是唯一权威；每台机器的 `home/teachings.jsonl` 是**缓存**，
+  只能由 `bridge/knowledge_sync.py` 原子重写（与 `teach.py` 共用 `home/teach.lock`）。
+  `teach add` 仍然本机先落盘（离线也即时生效），同时写 `knowledge-report.jsonl` 上报，失败自动重试。
+- **两个入口，按监听器分**：公网 443 只服务网页与飞书扫码登录（`/v1/*` 一律 404）；
+  内网 8480（+ tailnet socket-proxy）才是设备 API（`/v1/sync|report|bootstrap`）。
+  设备身份沿用 `(open_id, label)` 自报白名单，**无 token**，与 KS v1 同一互信级；因此设备 API 绝不上公网。
+- **四档状态**：`pending`（待确认，不下发、不进 prompt）/ `private` / `shared` / `rejected`；
+  **没有编辑、没有删除**，每次变化写一条 append-only 的 `decision`。
+- **不设个人条数上限**（主人 2026-12-08 拍板）；注入规模由 prompt 预算约束（原则每轮 ≤20 条、资料按检索与 4000 字）。
+- **知识库外部链接任务**：网页粘链接 → 任务表（`queued→waiting_machine→running→done|failed|cancelled`）→
+  派给能读它的机器 → 机器**通读整篇提炼**出结论/核心逻辑/核心观点（不切块），每条 ≤500 字、带 `source.url` 原文链接，
+  以 `state=pending` 上报 → 进待确认。
+  任务领取是**原子**的（领走即写 `started_ms`，10 分钟未完成可被重领）；同步客户端拉知识时必须带 `tasks=0`，不抢任务。
+  任务表只存链接/计数/失败原因，**不存正文**；同一链接按 `batch_key`（网址哈希）判重，重新导入只清仍是 `pending` 的旧候选。
+- **唯一写 KS 的路径 = 控制台服务端**（`X-KS-Open-Id: <owner>` + `X-KS-Label: kb`，每人一行白名单）；
+  桥侧不再有 `teach share/unshare/shared`、也没有 `rename`（2026-12-08 删除）。
+- **数据边界**：未共享的候选与私人条目也会落进云主机 PG；能登那台机器的人（root/快照/云控制台）可读。
+  与 KS 的边界同一句话，不另立口径。
+- **判据**：`curl -s https://<域名>/healthz`（`db_ok`/`ks_ok`）、`kb-console-admin status`、
+  部署与回滚见 [docs/ops-kb-console.md](docs/ops-kb-console.md)。
 
 ## 提醒（remind，2026-11-06）
 

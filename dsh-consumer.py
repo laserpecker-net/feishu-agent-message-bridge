@@ -29,6 +29,15 @@ from consumer_safety import (DENIED_TOOL_NAMES, capabilities_report, require_pos
 from consumer_runtime import main, owner_name_at
 from agent_prompt import build_prompt
 
+
+def _boundary_notes(home):
+    """起草提示词里的"以前超纲"记忆；读不到就当没有（起草不能因此失败）。"""
+    try:
+        from bridge.boundary import load_boundary_notes, render_boundary_notes
+        return render_boundary_notes(load_boundary_notes(home)) or None
+    except Exception:  # noqa: BLE001 - 记忆是加分项，坏了不许拖垮起草
+        return None
+
 from bridge import workbench
 
 
@@ -146,7 +155,8 @@ def build_agent(home: Path):
         budget = AGENT_TIMEOUT_SECONDS if timeout is None else float(timeout)
         prompt = build_prompt(payload, workspace, timeout_seconds=budget,
                               owner_name=owner_name_at(home),
-                              teachings=payload.get('teachings'), role=CONSUMER_ROLE)
+                              teachings=payload.get('teachings'), role=CONSUMER_ROLE,
+                              boundary_notes=_boundary_notes(home))
         root = Path(home) / 'consumer-agent-runs' / 'dsh'
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         root.chmod(0o700)

@@ -263,6 +263,28 @@ class CardDraftTests(unittest.TestCase):
         bridge = self.run_process(json.dumps({'answer': '直接答上了'}))
         self.assertEqual(bridge.cards, [])
 
+    def test_card_needs_reach_task_draft(self):
+        """2026-12-17 回归：normalize_task_card 以前把 needs 丢掉，所有卡都变成 owner。"""
+        card = dict(self.CARD, needs=['local-files', 'code'])
+        bridge = self.run_process(json.dumps({'answer': '这活得你点头。', 'task_card': card}))
+        argv, body = bridge.cards[0]
+        self.assertEqual(argv[:2], ['task', 'draft'])
+        self.assertEqual(json.loads(body)['needs'], ['local-files', 'code'])
+        self.assertIn('needs', json.loads(body))
+
+    def test_top_level_needs_is_merged_into_the_card(self):
+        bridge = self.run_process(json.dumps(
+            {'answer': '这活得你点头。', 'task_card': self.CARD,
+             'needs': ['local-files']}))
+        argv, body = bridge.cards[0]
+        self.assertEqual(json.loads(body)['needs'], ['local-files'])
+
+    def test_invalid_card_needs_falls_back_to_owner_not_worker(self):
+        card = dict(self.CARD, needs={'not': 'a list'})
+        bridge = self.run_process(json.dumps({'answer': '这活得你点头。', 'task_card': card}))
+        argv, body = bridge.cards[0]
+        self.assertEqual(json.loads(body)['needs'], [], '形状坏了按空处理 = 边界外')
+
     def test_a_broken_card_is_dropped_and_said_out_loud(self):
         # 丢弃本身不能是静默的：这条消息的回执里必须说"卡片没起草"。
         bridge = self.run_process(json.dumps({'answer': '这活得你点头。',

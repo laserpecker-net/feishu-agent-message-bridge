@@ -16,6 +16,24 @@ whenToUse: 当任务需要「专用会话接管 feishu-bridge 的飞书消息回
 
 本版本协议要求 claim 输出的 `claim_token`；旧消费者必须同步升级，未传令牌的 ack/fail/reply 会失败关闭。external 默认保持关闭。
 
+## 依赖来源（没装过先读这节）
+
+本 skill **不含 bridge 代码**，只说明怎么消费事件；bridge 本体在公开仓库里，先装再谈消费。
+
+- 项目地址：https://github.com/laserpecker-net/feishu-agent-message-bridge （公开）
+- 给 AI 的安装书：仓库根 `AGENT-INSTALL.md` —— 人把仓库地址交给自己的 agent，agent 按该文档装完并自检
+- macOS 细则 `INSTALL-MACOS.md`；Windows 细则 `INSTALL-WINDOWS.md`；协议契约 `CONTRACTS.md`
+- 凭据（`BRIDGE_TOKEN` / `TARGET_OPEN_ID` 等）**不在仓库里**，由管理员单独发
+
+装完必须自检，两条都过才算可用：
+
+```bash
+feishu-bridge doctor --assert; echo rc=$?   # 必须 rc=0
+feishu-bridge status                        # 看 running_release / mode
+```
+
+任一条不过就**不要** claim 事件，回去按 `AGENT-INSTALL.md` 排查。
+
 ## 前置条件
 
 1. bridge 已安装并至少启动过一次（存在 `~/Library/Application Support/FeishuPersonalAgent/state.sqlite3`）。

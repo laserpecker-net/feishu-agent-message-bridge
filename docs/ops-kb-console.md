@@ -1,0 +1,90 @@
+# kb-console 运维（部署 / 回滚 / 证书 / 排障）
+
+> 服务：个人知识库控制台（Go，单二进制）。部署在 KS 那台云主机上，和 KS 同机。
+> 设计见 [superpowers/specs/2026-12-08-personal-knowledge-console-design.md](superpowers/specs/2026-12-08-personal-knowledge-console-design.md)。
+
+## 1. 拓扑
+
+```
+公网 :443  ──► kb-console（HTML/接口，飞书扫码登录）     ← /v1/* 在公网上一律 404
+内网 :8480 ──► kb-console（设备 API：/v1/sync|report|bootstrap）
+tailnet <tailnet-ip>:8480 ──socket-proxyd──► 127.0.0.1:8480   # 真实地址见 tailscale status，不进 git
+PG（本机 unix socket + peer 认证，库 kb，角色 feishu-kb）
+KS 127.0.0.1:8477（回环直连，只用于共享/撤回/报告）
+```
+
+## 2. 文件与单元
+
+| 路径 | 作用 |
+|---|---|
+| `/opt/feishu-kb/releases/<id>/kb-console` | 服务二进制 |
+| `/opt/feishu-kb/releases/<id>/kb-console-admin` | 运维命令（迁移/导入/导出/体检） |
+| `/opt/feishu-kb/current` | 指向当前 release（唯一切换点） |
+| `/etc/feishu-kb/env` | 环境变量（0600 root:feishu-kb）：DSN、飞书应用凭证、回调地址、名单路径、证书路径 |
+| `/etc/feishu-kb/allowed-people` | 允许登录的人：`<open_id> [姓名]` |
+| `/etc/feishu-kb/machines` | 允许同步的机器：`<open_id> <label> [姓名]` |
+| `/etc/feishu-kb/certs/ks.crt`、`ks.key` | 域名证书（acme.sh 续期后自动重装并重启服务） |
+| `kb-console.service` | 服务单元（User=feishu-kb，只读文件系统，256M 上限） |
+| `kb-console-tailnet.socket/.service` | 内网入口（socket-proxyd → 127.0.0.1:8480） |
+
+这两组 unit 的副本在仓库 `deploy/console/`（地址已脱敏成 `<tailnet-ip>`），换机器时照着改。
+
+## 3. 发布与回滚
+
+```bash
+# 发布（在本机交叉编译）
+GOOS=linux GOARCH=amd64 go build -o /tmp/kb-console ./cmd/kb-console
+GOOS=linux GOARCH=amd64 go build -o /tmp/kb-console-admin ./cmd/kb-console-admin
+R=$(date +%Y%m%d%H%M%S)
+ssh root@<host> "mkdir -p /opt/feishu-kb/releases/$R"
+scp /tmp/kb-console /tmp/kb-console-admin root@<host>:/opt/feishu-kb/releases/$R/
+ssh root@<host> "ln -sfn /opt/feishu-kb/releases/$R /opt/feishu-kb/current && systemctl restart kb-console"
+
+# 回滚（换回上一个 release，进程重启才换代码）
+ssh root@<host> "ln -sfn /opt/feishu-kb/releases/<旧id> /opt/feishu-kb/current && systemctl restart kb-console"
+```
+
+**迁移只进不退**：schema 版本高于二进制会拒绝启动；回滚前若已迁移，必须用 `kb-console-admin export` 先取数据。
+
+## 4. 证书
+
+- acme.sh 装在 `/opt/feishu-kb/acme`，cron 自动续期；续期成功会重装证书并 `systemctl restart kb-console`。
+- 手工强制续期：`/opt/feishu-kb/acme/acme.sh --home /opt/feishu-kb/acme --renew -d ks.hingin.com --ecc --force`
+- HTTP-01 校验走 80 端口，**由控制台自己提供**（`KB_ACME_ADDR`、`KB_ACME_DIR`，默认 `0.0.0.0:80` 与 `/var/www/acme`，
+  与 acme.sh 的 `--webroot /var/www/acme` 一致）。80 上的其它路径 301 到 https。
+  所以：**不要再装别的 web 服务器占 80**，否则续期会失败。
+
+## 4.5 共享库那边的两行配置（容易被忘）
+
+控制台代表**条目主人**写 KS，所以 KS 白名单里每人需要一行 `kb` 身份：
+
+```
+<open_id> kb <姓名>     # 控制台以这个 label 直连 8477
+<open_id> <机器名> <姓名>  # 桥自己那台机器
+```
+
+改完 `systemctl reload io.feishu-agent.knowledge` 热载。**少了 `kb` 那行，网页上点「确认并共享」会在后台一直失败**
+（界面显示"投递失败·重试中"，KS 返回 `403 not_allowed`）。
+
+## 5. 体检命令
+
+```bash
+curl -s https://<域名>/healthz          # {"ok":true,"db_ok":true,"ks_ok":true}
+# 登录后：GET /api/health 看投递队列深度、失败投递数、各机器最后同步时间
+systemctl status kb-console kb-console-tailnet.socket
+journalctl -u kb-console -n 50 --no-pager
+sudo -u feishu-kb bash -c 'set -a; . /etc/feishu-kb/env; set +a; /opt/feishu-kb/current/kb-console-admin status'
+```
+
+## 5.5 运维清理测试数据的注意点
+
+产品语义里**没有删除**（只有标记 `rejected`，且会作为墓碑同步给机器）。如果有人用 SQL 硬删条目，
+机器的 `knowledge-sync-state.json` 里 `snapshot` 还留着它 → 会一直是本机缓存里的孤儿。
+清法：删库后把该文件的 `snapshot` 里对应条目去掉（或整个 `snapshot` 置空、`last_rev` 置 0 让它全量重拉）。
+
+## 6. 已知依赖与约束
+
+- **tailnet ACL 必须放行 8480**（2026-12-08 已放行），否则桥的机器同步进不来。
+- 公网开 443（页面/接口）与 80（只供证书校验）；`/v1/*` 在公网监听器上不存在（404），设备 API 只能从内网/tailnet 访问。
+- 数据库角色 `feishu-kb` 与系统用户同名，靠 peer 认证；改用户名要同时改 `KB_DSN` 与单元里的 `User=`。
+- 登录名单 `allowed-people` 改动后 `systemctl reload kb-console`（SIGHUP）即时生效，不用重启。

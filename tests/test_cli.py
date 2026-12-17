@@ -1768,6 +1768,30 @@ class TaskCommandTests(unittest.TestCase):
         self.assertEqual(self.run_cli('list', '--state', 'done')[1]['count'], 1)
         self.assertEqual(self.run_error('list', '--state', 'nonsense').code, 2)
 
+    def test_panel_approval_skips_the_natural_language_judge(self):
+        """`--kind panel`：空 stdin 也成立。
+
+        飞书那条路空答复会判 `ask_again`（"要批就说做"），因为那里输入是自然语言；
+        面板上按的是按钮，没有"他说了什么"可判——不过这一档就等于面板永远批不动。
+        """
+        task = self.seed_task()
+        code, out = self.run_cli('approve', task['id'], '--mid', 'panel:dsh-panel:abc',
+                                 '--kind', 'panel', stdin='')
+        self.assertEqual(code, 0)
+        self.assertTrue(out['applied'])
+        self.assertEqual(out['task']['state'], 'running')
+        self.assertEqual(out['task']['audit']['approval_kind'], 'panel')
+        self.assertEqual(out['task']['audit']['hints'], [], '面板上没有原话可记')
+
+    def test_feishu_approval_still_needs_a_decision_word(self):
+        """对照组：同一条命令不带 `--kind panel` 时，空答复仍然要判成 ask_again（rc 4）。"""
+        task = self.seed_task()
+        code, out = self.run_cli('approve', task['id'], '--mid', 'om_dm_1',
+                                 '--kind', 'command', stdin='')
+        self.assertEqual(code, 4)
+        self.assertFalse(out['ok'])
+        self.assertEqual(self.open_store().get_task(task['id'])['state'], 'open')
+
     def test_cancel_is_the_only_state_write_and_keeps_history(self):
         task = self.seed_task()
         _, cancelled = self.run_cli('cancel', task['id'])
@@ -2198,17 +2222,11 @@ class TeachCommandTests(unittest.TestCase):
         self.assertEqual(payload['name'], '汇报先给结论')
         self.assertEqual(self.teach.state(self.home)['charter'], [])
 
-    def test_rename_changes_only_the_name_and_reports_json(self):
-        added = json.loads(self.run_cli('add', '--kind', 'principle', '--text', '不要称呼我为刘总',
-                                        '--message-id', 'om_8'))
-        payload = json.loads(self.run_cli('rename', added['id'], '称呼宝哥'))
-        self.assertTrue(payload['ok'])
-        self.assertEqual(payload['name'], '称呼宝哥')
-        self.assertIn('「称呼宝哥」', self.run_cli('list'))
-        self.assertIn('不要称呼我为刘总', self.run_cli('list'))
-        # 名称也能当目标（本人只记得名字）
-        payload = json.loads(self.run_cli('rename', '称呼宝哥', '叫我宝哥'))
-        self.assertEqual(payload['name'], '叫我宝哥')
+    def test_rename_command_is_gone(self):
+        # 2026-12-08：改名是唯一一种"编辑"，与"只标记不编辑"冲突，已删除。
+        with self.assertRaises(SystemExit) as caught:
+            self.run_cli('rename', 't-0001', '新名字')
+        self.assertEqual(caught.exception.code, 2)
 
     def test_revert_of_an_unknown_id_reports_why_instead_of_exiting_nonzero(self):
         # 消费者读的是 JSON：失败原因要能写进回复末尾的回执，而不是变成非零退出。
@@ -2523,3 +2541,47 @@ class KnowledgeListCliTests(unittest.TestCase):
         self.assertEqual(payload['count'], 1)
         self.assertTrue(payload['has_more'])
         self.assertEqual(payload['next_after'], '100:k-1')
+
+
+class ChatsCommandTests(unittest.TestCase):
+    """`feishu-bridge chats`：「发不出去」的会话怎么查、怎么解除。
+
+    这条记录是 bridge 观测到的平台事实（跨租户外部群发送被拒），不是人的意愿——
+    所以只有 list / allow，没有 block（block 是平台做的）。
+    """
+
+    def home(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(home), True)
+        store = Store(str(home / 'state.sqlite3'))
+        store.register_groups([{'chat_id': 'oc_partner', 'name': 'Laser Partner'}], time.time())
+        store.set_meta('send_denied_chats', ['oc_partner'])
+        store.close()
+        return home
+
+    def run_chats(self, home, *args):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli._chats(home, list(args))
+        return code, json.loads(buffer.getvalue())
+
+    def test_list_shows_the_recorded_chat_with_its_name(self):
+        code, report = self.run_chats(self.home(), '--list')
+        self.assertEqual(code, 0)
+        self.assertEqual(report['count'], 1)
+        self.assertEqual(report['send_denied_chats'],
+                         [{'chat_id': 'oc_partner', 'name': 'Laser Partner'}])
+
+    def test_allow_clears_the_record_and_is_idempotent(self):
+        home = self.home()
+        code, report = self.run_chats(home, '--allow', 'oc_partner')
+        self.assertEqual((code, report['changed']), (0, True))
+        self.assertEqual(report['send_denied_chats'], [])
+        # 再解一次：没改动，退出码 1（脚本里靠它分支，不假装成功）
+        code, report = self.run_chats(home, '--allow', 'oc_partner')
+        self.assertEqual((code, report['changed']), (1, False))
+
+    def test_allow_refuses_non_oc_ids(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.run_chats(self.home(), '--allow', 'chat_123')
+        self.assertIn('oc_', str(caught.exception))

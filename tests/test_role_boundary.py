@@ -17,8 +17,12 @@ from bridge import report as report_module
 from bridge import workbench
 
 
-def _overlay_lines(role):
-    return workbench.overlay_text('env', role).splitlines()
+def _overlay_lines(role, needs=None):
+    # worker 默认（needs=None）会按"拿不准就关联网"的规则关掉 tool-web；
+    # 这里传 docs（边界内且需要查资料），让两个角色只差沙箱两行。
+    if role == 'worker' and needs is None:
+        needs = ['docs']
+    return workbench.overlay_text('env', role, needs).splitlines()
 
 
 class SandboxByRoleTests(unittest.TestCase):
@@ -126,3 +130,22 @@ class PromptRoleTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class NeedsToolPackageCases(unittest.TestCase):
+    """2026-12-10：按 needs 发工具包——本地文件/测试不给联网工具，文档/报告/代码保留。"""
+
+    def test_local_files_and_tests_disable_web(self):
+        for needs in (['local-files'], ['tests'], ['local-files', 'tests']):
+            text = workbench.overlay_text('env', 'worker', needs)
+            self.assertIn('- id: tool-web\n  disabled: true', text, needs)
+
+    def test_docs_report_code_keep_web(self):
+        for needs in (['docs'], ['report'], ['code'], ['docs', 'local-files']):
+            text = workbench.overlay_text('env', 'worker', needs)
+            self.assertNotIn('- id: tool-web\n  disabled: true', text, needs)
+
+    def test_empty_or_unknown_needs_disable_web(self):
+        for needs in ([], None, ['magic']):
+            text = workbench.overlay_text('env', 'worker', needs)
+            self.assertIn('- id: tool-web\n  disabled: true', text, repr(needs))

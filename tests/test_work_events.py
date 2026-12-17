@@ -161,6 +161,10 @@ class WorkEventServiceCases(TaskCardCase):
         with self.assertRaises(ValueError):
             service.store.claim_events('replier-x', now, kind='work')
         service.store.register_consumer('worker-x', 'dsh', now, role='worker')
+        # 2026-12-09 能力边界：没有 needs 的活默认 scope=owner（留给人），worker 领不到。
+        self.assertEqual(service.store.claim_events('worker-x', now, kind='work'), [])
+        # 把这条标成边界内（worker 可领），再验证"只有 worker 角色能领"这条老判据。
+        service.store.connection.execute("UPDATE events SET scope='worker' WHERE kind='work'")
         claimed = service.store.claim_events('worker-x', now, kind='work')
         self.assertEqual(len(claimed), 1)
         self.assertEqual(json.loads(claimed[0]['payload'])['task_id'], task['id'])

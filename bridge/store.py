@@ -266,7 +266,15 @@ CONSUMERS_V10_COLUMNS = (
 ROLE_EVENT_KINDS = {
     'replier': ('message', 'attention'),
     'worker': ('work',),
+    # panel = 人在环的面板（DSH 插件）：能领 work，且 headless 干活端会为它让路。
+    'panel': ('work',),
 }
+
+#: 面板消费者的"还在线"窗口：超过这么久没有 register/claim，就当作它不在。
+#: 与 ``consumerctl.LIVE_CONSUMER_SECONDS`` 同一个口径（120s），但 store 不能反向依赖它。
+PANEL_LIVENESS_SECONDS = 120
+#: 面板在线时，headless 干活端对**新** work 事件的让路时间（秒）。0 = 关闭。
+PANEL_GRACE_SECONDS = 120
 
 
 #: 库版本落后时该跑哪一步、以及这一步之后还有什么（下界拒绝文案的唯一来源）。
@@ -282,6 +290,8 @@ _MIGRATION_CHAIN = {
         '（迁到 v10 之后跑 tools/migrate-tasks-v11.py、tools/migrate-outbox-v12.py）'),
     10: ('tools/migrate-tasks-v11.py',
          '（迁到 v11 之后跑 python3 tools/migrate-outbox-v12.py）'),
+    12: ('tools/migrate-tasks-v13.py',
+         '（v12→v13：tasks 加 needs、events 加 scope；脚本自动 VACUUM INTO 备份；先停服务）'),
     11: ('tools/migrate-outbox-v12.py',
          '（迁移会重建 outbox，脚本自动 VACUUM INTO 备份；先停服务；迁完**不能**回滚到旧 release，'
          '旧代码读到 v12 会拒绝启动）'),
@@ -314,6 +324,48 @@ def migrate_consumers_to_v10(db):
 #: v11：任务卡正文。批准之后干活端要拿**主人批的那张卡**当任务书，而不是群里那条来源消息——
 #: 来源消息可能是几分钟前毫不相干的一句话（2026-11-19 真机：模型照着它去干了另一件活）。
 TASKS_V11_COLUMNS = (('card', 'TEXT'),)
+
+#: v13：任务的"需要什么能力"（JSON 数组）与事件的"谁能领"（worker/owner）。
+#: 放在模块级是为了让迁移脚本与运行时共用同一个列定义（两处写 = 迟早不一致）。
+TASKS_V13_COLUMNS = (('needs', "TEXT NOT NULL DEFAULT '[]'"),)
+EVENTS_V13_COLUMNS = (('scope', "TEXT NOT NULL DEFAULT 'owner'"),)
+
+
+def migrate_tasks_to_v13(db):
+    """v12→v13：给任务加 ``needs``（能力标签），给事件加 ``scope``（谁能领）。
+
+    边界规则（2026-12-09 主人拍板）：**能力不明确 = 边界外**。所以没有 needs 的任务
+    一律 ``scope='owner'``（留给人），只有 needs 明确且全在能力清单里的才给 worker。
+    """
+    added = []
+
+    def has_table(name):
+        return db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+                          (name,)).fetchone()[0] == 1
+
+    # 极小的历史夹具可能没有 events/tasks（迁移工具也被单测直接调用）：
+    # 表不在就跳过，不要因为"这张表不存在"让迁移失败。
+    if has_table('tasks'):
+        task_columns = {row[1] for row in db.execute('PRAGMA table_info(tasks)')}
+        for name, ddl in TASKS_V13_COLUMNS:
+            if name not in task_columns:
+                db.execute('ALTER TABLE tasks ADD COLUMN %s %s' % (name, ddl))
+                added.append('tasks.' + name)
+    if has_table('events'):
+        event_columns = {row[1] for row in db.execute('PRAGMA table_info(events)')}
+        for name, ddl in EVENTS_V13_COLUMNS:
+            if name not in event_columns:
+                db.execute('ALTER TABLE events ADD COLUMN %s %s' % (name, ddl))
+                added.append('events.' + name)
+    # 遗留的未收口 work 事件：能力不明确 = 边界外。迁移时一律收成 owner，
+    # 否则 worker 的 scope 过滤会把历史活当边界内领走。
+    if has_table('events'):
+        db.execute("UPDATE events SET scope='owner' WHERE kind='work' "
+                   "AND state IN ('pending','leased') AND (scope IS NULL OR scope <> 'owner')")
+    db.execute('PRAGMA user_version=13')
+    columns = ([row[1] for row in db.execute('PRAGMA table_info(tasks)')]
+               if has_table('tasks') else [])
+    return {'added': added, 'columns': columns}
 
 
 def migrate_tasks_to_v11(db):
@@ -348,20 +400,91 @@ class Store:
     #: 审计要能回答「他是怎么批的」，所以这条记在 tasks.approval_kind 单独一列。
     #: 批准是靠哪一档进来的：引用那张卡 / 唯一待批 / 显式命令「批准」 / **主人自己下的写活**
     #: （``owner_direct``：本人下令不必再点头，但必须走干活端——工作树隔离 + 账本 + 审计，
-    #: 这是 2026-11-19 事故后补的口子：主人自己的写活曾被回话端直接干，改完仓库还没有任何痕迹）。
-    APPROVAL_KINDS = ('quoted', 'unique_pending', 'command', 'owner_direct')
+    #: 这是 2026-11-19 事故后补的口子：主人自己的写活曾被回话端直接干，改完仓库还没有任何痕迹）/
+    #: **DSH 面板上点的批准**（``panel``：结构化信号，不过自然语言三态判定——面板上按的是按钮，
+    #: 不是"他说了句像批准的话"；审计据此能把"飞书里发话"和"面板上点击"分开）。
+    APPROVAL_KINDS = ('quoted', 'unique_pending', 'command', 'owner_direct', 'panel')
+    #: worker 的能力边界（2026-12-09 主人拍板）：只有 needs **全部**落在这里面的活才给 worker。
+    INSIDE_NEEDS = frozenset(('local-files', 'tests', 'docs', 'report', 'code'))
+    #: 明确在边界外的标签（写出来是为了让"未知标签"也有可读名字；未知一律按边界外算）。
+    OUTSIDE_NEEDS = frozenset(('browser', 'feishu', 'external-system', 'credentials',
+                               'external-send', 'production', 'judgment'))
+    KNOWN_NEEDS = INSIDE_NEEDS | OUTSIDE_NEEDS
+    #: 派活的领取组：worker=干活端可领；owner=留给人（worker 永远不领）。
+    SCOPES = ('worker', 'owner')
     EVENT_KINDS = ('message', 'attention', 'work')
     EVENT_STATES = ('pending', 'leased', 'done', 'dead')
     #: 当前 schema 版本。加迁移时这里和 ``PRAGMA user_version`` 必须一起改：
     #: 忘了改这里，新库写的版本号会被自己的门禁拒掉（v6 就差点这样）。
-    SCHEMA_VERSION = 12
+    SCHEMA_VERSION = 13
     CONSUMER_KINDS = ('dsh', 'codex', 'other')
     #: 消费者角色（S3a）：回话端 / 干活端。可取的事件类型见模块级 ``ROLE_EVENT_KINDS``。
-    CONSUMER_ROLES = ('replier', 'worker')
+    CONSUMER_ROLES = ('replier', 'worker', 'panel')
 
     DETAIL_FIELDS = frozenset(('chat_id', 'parent_id', 'root_id', 'thread_id',
                               'create_ms', 'version', 'raw_json', 'text',
                               'sender_type', 'sender_id'))
+
+    #: needs 存储形状上限：去重后最多 32 个、单个标签最多 64 字。超限时追加 boundary-outside
+    #: 标记，让路由失败关闭（绝不因为截断把未知标签丢掉而放行 worker）。
+    MAX_NEEDS_TAGS = 32
+    MAX_NEED_TAG_CHARS = 64
+
+    @classmethod
+    def normalize_needs(cls, needs):
+        """把能力标签归一成存储形状：去空白、小写、去重、保留顺序。
+
+        **未知标签原样保留**，不按已知词表过滤——边界判断只有 ``scope_for_needs`` 一处；
+        如果在这里先丢未知标签，``['docs','magic']`` 会变成 ``['docs']`` 被误判给 worker
+        （2026-12-09 圆桌发现、2026-12-17 走查确认仍有 draft/redispatch 两条漏网路径）。
+        空/非法输入返回 []（调用方按空 = 边界外处理）。
+        """
+        if needs is None:
+            return []
+        if isinstance(needs, str):
+            needs = [needs]
+        if not isinstance(needs, (list, tuple)):
+            return []
+        result = []
+        overflow = False
+        for item in needs:
+            tag = ' '.join(str(item or '').split()).lower()[:cls.MAX_NEED_TAG_CHARS]
+            if not tag or tag in result:
+                continue
+            if len(result) >= cls.MAX_NEEDS_TAGS:
+                overflow = True
+                break
+            result.append(tag)
+        if overflow and 'judgment' not in result:
+            result.append('judgment')
+        return result
+
+    @classmethod
+    def scope_for_needs(cls, needs, capabilities=None):
+        """这条活该谁领：``worker`` 或 ``owner``（**不知道就 owner**）。
+
+        规则（只有这一处）：
+        - needs 为空 → owner（能力不明确 = 边界外）；
+        - 任一标签不在 capabilities 里 → owner（含未知标签：未知就是不知道，按边界外算）；
+        - 全部命中 → worker。
+        """
+        caps = frozenset(capabilities) if capabilities is not None else cls.INSIDE_NEEDS
+        if needs is None:
+            raw = []
+        elif isinstance(needs, str):
+            raw = [needs]
+        elif isinstance(needs, (list, tuple)):
+            raw = [str(item or '').strip().lower() for item in needs]
+        else:
+            raw = []
+        raw = [tag for tag in raw if tag]
+        if not raw:
+            return 'owner'
+        # 未知标签必须先判边界外：存储层保留未知标签（见 normalize_needs），
+        # 这里再按原值判一次，避免 ['docs','magic'] 被放到 worker。
+        if any(tag not in cls.KNOWN_NEEDS for tag in raw):
+            return 'owner'
+        return 'worker' if all(tag in caps for tag in raw) else 'owner'
 
     def __init__(self, path):
         self._lock = threading.RLock()
@@ -383,7 +506,7 @@ class Store:
             if version > self.SCHEMA_VERSION:
                 self.close()
                 raise RuntimeError('Unsupported state schema version %s' % version)
-            if version in (7, 8, 9, 10, 11):
+            if version in (7, 8, 9, 10, 11, 12):
                 # 下界拒绝：v7 没有 outbox 的 row_id/inbox_id，v8 没有 tasks 的 hints 等列，
                 # v9 没有 consumers.role——继续跑会在第一条查询/INSERT 上炸成 "no such column"
                 # 或把「没迁移」伪装成「代码有 bug」。v1..v6 不挡：它们在版本链里就地升级
@@ -566,6 +689,10 @@ class Store:
                     # v11→v12：outbox 允许 kind='file' 并加 attach 列（产物回传）。
                     # 全新库已是 v12，这里按"列在不在"幂等；v11 库被门禁拦下要求先跑迁移脚本。
                     migrate_outbox_to_v12(self.connection)
+                if version < 13:
+                    # v12→v13：tasks.needs（能力标签）+ events.scope（谁能领）。
+                    # v12 库就地升级（不锁库、幂等）；这是"能力边界"的数据地基。
+                    migrate_tasks_to_v13(self.connection)
                 # 卡号回填（幂等，不需要提 schema 版本）：v12 之前建的卡没有 cards 行，
                 # 按 creation 顺序一次性补号；之后每个新任务在建卡时分配（见 `_assign_card_no`）。
                 self._backfill_card_numbers(self.connection)
@@ -1237,6 +1364,31 @@ class Store:
                            (error, row['inbox_id']))
             return True
 
+    def drop_chat_undeliverable(self, chat_id, now, error):
+        """这个会话已被证明发不出去：把它的待发行**按会话**全部收口成 dropped。
+
+        与 :meth:`drop_outbox` 的分工：那条要一份活租约（只收"正在发的这一行"），
+        这条是会话级清理——同一个会话里排着的其它行同样永远发不出去，留着它们只会
+        一串串重试、一串串"没能发出去"的提醒。**不产生待办**（人要做的是去群里手动回，
+        不是逐行处理这些已经不可能送达的内容）。
+        """
+        if not isinstance(chat_id, str) or not chat_id:
+            return 0
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT row_id, inbox_id FROM outbox WHERE chat_id=? AND state IN "
+                "('queued','retry_wait','send_started','verifying','needs_attention')",
+                (chat_id,)).fetchall()
+            for row in rows:
+                db.execute(
+                    "UPDATE outbox SET state='dropped',error=?,next_due=0,attempt_id=NULL,"
+                    "lease_until=NULL WHERE row_id=?", (str(error)[:500], row['row_id']))
+                if row['inbox_id']:
+                    db.execute(
+                        "UPDATE inbox SET state='completed',error=?,next_due=0 WHERE id=?",
+                        ('send denied for this chat: %s' % str(error)[:200], row['inbox_id']))
+            return len(rows)
+
     def drop_outbox(self, row_id, attempt, now, error, inbox_error):
         """明确的终态：这条回复本来就不该发（来源消息被撤回或改写）。
 
@@ -1494,7 +1646,8 @@ class Store:
         with self._transaction() as db:
             return self._insert_event(db, row, now)
 
-    def claim_events(self, consumer, now, limit=5, lease_seconds=120, kind=None, next_attempt_cap=5):
+    def claim_events(self, consumer, now, limit=5, lease_seconds=120, kind=None, next_attempt_cap=5,
+                     panel_grace_seconds=PANEL_GRACE_SECONDS, event_id=None):
         """领事件。**能领什么由消费者角色决定**（S3a 设计 §5.3），不看消费者名字。
 
         角色规则只有一处：模块级 ``ROLE_EVENT_KINDS``。``kind`` 是调用方的"我这次只想要
@@ -1508,6 +1661,8 @@ class Store:
             raise ValueError('limit must be 1..50')
         if kind is not None and kind not in self.EVENT_KINDS:
             raise ValueError('Unsupported event kind')
+        if event_id is not None and not isinstance(event_id, int):
+            raise ValueError('event_id must be an integer')
         with self._transaction() as db:
             row = db.execute('SELECT role FROM consumers WHERE name=?', (consumer,)).fetchone()
             if row is None:
@@ -1531,9 +1686,33 @@ class Store:
                            ('Attempt limit reached before ack', row['id']))
                 self._event_attention(db, row['payload'], 'External consumer attempt limit reached', now)
                 self._queue_turn(row, 'failed', 'Attempt limit reached before ack')
+            # 面板优先（P2）：面板消费者在线时，headless 干活端让路 PANEL_GRACE_SECONDS，
+            # 先让"人在环"的面板有机会领走新活；面板离线（心跳过期）则让路自动失效。
+            # 让路只针对**新出现**的 work 事件：被 fail 退回/租约过期放回 pending 的事件
+            # created_at 是旧的，任何消费者都能立刻领——这才是"面板放手、机器立刻接"。
+            defer = ''
+            defer_args = []
+            # 精确领取（`--event`）不受面板宽限约束：调用方已经点名要哪一条，再等宽限只会让人干等。
+            if event_id is None and role == 'worker' and 'work' in kinds and panel_grace_seconds:
+                live_panel = db.execute(
+                    "SELECT 1 FROM consumers WHERE role='panel' AND last_seen_at > ? LIMIT 1",
+                    (now - PANEL_LIVENESS_SECONDS,)).fetchone()
+                if live_panel is not None:
+                    # attempts>0 = 已经被领过又放回（退回/租约过期）：这类"二手活"不该再等宽限，
+                    # 让 headless 立刻接手；宽限只保护**从未被领过**的新活。
+                    defer = " AND (kind <> 'work' OR attempts > 0 OR created_at <= ?)"
+                    defer_args = [now - float(panel_grace_seconds)]
             query = '''SELECT * FROM events WHERE ((state='pending' AND next_due<=?)
                 OR (state='leased' AND lease_until<=?)) AND kind IN (%s)''' % marks
-            args = [now, now] + list(kinds)
+            query += defer
+            if event_id is None and role in ('worker', 'panel') and 'work' in kinds:
+                # 能力边界：owner 组（能力不明确/超纲）永远不给自动干活端；人工精确领取不受限。
+                query += " AND (kind <> 'work' OR scope = 'worker')"
+            if event_id is not None:
+                query += ' AND id=?'
+            args = [now, now] + list(kinds) + defer_args
+            if event_id is not None:
+                args.append(event_id)
             query += ' ORDER BY id LIMIT ?'
             args.append(limit)
             rows = db.execute(query, args).fetchall()
@@ -2105,7 +2284,7 @@ class Store:
         if row is None:
             return None
         task = dict(row)
-        for key in ('steps', 'artifacts', 'hints'):
+        for key in ('steps', 'artifacts', 'hints', 'needs'):
             try:
                 value = json.loads(task.get(key) or '[]')
             except ValueError:
@@ -2115,7 +2294,8 @@ class Store:
         # 不要再从 hints 元素里推——那是把审计事实塞进"主人原话"，截断时会被污染。
         return task
 
-    def draft_task(self, chat_id, title, now, *, origin_mid=None, message_id=None, card=None):
+    def draft_task(self, chat_id, title, now, *, origin_mid=None, message_id=None, card=None,
+                   needs=None):
         """起草一张任务卡：建任务，状态 ``open``，等主人批准。返回 task dict。
 
         ``origin_mid`` 是哪条飞书消息提出来的（审计里回答"这活是谁的话引出来的"）；
@@ -2129,12 +2309,14 @@ class Store:
         if not isinstance(title, str) or not title.strip():
             raise ValueError('task title is required')
         task_id = 'tsk_' + uuid.uuid4().hex[:12]
+        clean_needs = self.normalize_needs(needs)
         with self._transaction() as db:
             db.execute("""INSERT INTO tasks(id,chat_id,title,state,steps,artifacts,hints,
-                origin_mid,open_question,attempts,created_at,updated_at,card)
-                VALUES (?,?,?,'open','[]','[]','[]',?,NULL,0,?,?,?)""",
+                origin_mid,open_question,attempts,created_at,updated_at,card,needs)
+                VALUES (?,?,?,'open','[]','[]','[]',?,NULL,0,?,?,?,?)""",
                        (task_id, chat_id, title.strip()[:200], origin_mid, now, now,
-                        (card or None) if isinstance(card, str) else None))
+                        (card or None) if isinstance(card, str) else None,
+                        json.dumps(clean_needs, ensure_ascii=False)))
             if isinstance(message_id, str) and message_id:
                 db.execute('INSERT OR IGNORE INTO task_messages(message_id,task_id) VALUES (?,?)',
                            (message_id, task_id))
@@ -2196,7 +2378,8 @@ class Store:
         row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
         return {'ok': ok, 'applied': applied, 'duplicate': duplicate, 'task': self._task(db, row)}
 
-    def approve_task(self, task_id, *, approval_mid, approval_kind, hints_text, now, executor=None):
+    def approve_task(self, task_id, *, approval_mid, approval_kind, hints_text, now, executor=None,
+                     capabilities=None, needs=None):
         """主人批准：``open → running``，并把他的原话**整段**追加进 ``hints``。
 
         返回 ``{'ok', 'applied', 'duplicate', 'task'}``：
@@ -2227,7 +2410,9 @@ class Store:
                 return self._approval_result(db, task_id, ok=False, applied=False, duplicate=False)
             hints = self._task(db, row)['hints']
             #: 审计字段单独一列：hints 元素只装主人原话 ``{text, at, mid}``，不夹带 kind。
-            if not any(isinstance(item, dict) and item.get('mid') == approval_mid for item in hints):
+            #: 空原话**不记**：面板批准（``approval_kind='panel'``）没有原话，记一条 ``text:''``
+            #: 会让下游以为"他说了句空的"。谁批的这件事由 approval_kind 那列回答。
+            if text and not any(isinstance(item, dict) and item.get('mid') == approval_mid for item in hints):
                 hints.append({'text': text, 'at': now, 'mid': approval_mid})
             cursor = db.execute("""UPDATE tasks SET state='running',hints=?,approval_mid=?,
                 approval_kind=?,approved_at=?,started_at=?,executor=COALESCE(?,executor),
@@ -2239,7 +2424,20 @@ class Store:
                 # CAS 没命中（并发下被别人先批了）：不改任何东西，按"没批成"回答。
                 return self._approval_result(db, task_id, ok=False, applied=False, duplicate=False)
             # 批准即派活：work 事件和状态改动同一个事务，避免"账上 running、却没人有活可领"。
-            event_id, queued = self._enqueue_work(db, task_id, now)
+            # 能力边界在这里落地：needs 明确且在能力清单内 → worker，否则 owner（留给人）。
+            raw_needs = needs if needs is not None else self._task(db, db.execute(
+                'SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()).get('needs')
+            chosen_needs = self.normalize_needs(raw_needs)
+            # 主人自己下的令（owner_direct）语义是"去干"，没标 needs 时按边界内处理；
+            # 别人提的活仍按"能力不明确 = 边界外"——这是主人拍板的规则，不能一刀切。
+            if approval_kind == 'owner_direct' and not self.normalize_needs(raw_needs):
+                scope = 'worker'
+            else:
+                scope = self.scope_for_needs(raw_needs, capabilities)
+            if needs is not None:
+                db.execute('UPDATE tasks SET needs=? WHERE id=?',
+                           (json.dumps(chosen_needs, ensure_ascii=False), task_id))
+            event_id, queued = self._enqueue_work(db, task_id, now, scope=scope)
             result = self._approval_result(db, task_id, ok=True, applied=True, duplicate=False)
             result['work_event_id'], result['work_queued'] = event_id, queued
             return result
@@ -2260,7 +2458,44 @@ class Store:
                          (self.work_dedupe_key(task_id, attempt),)).fetchone()
         return row['id'] if row is not None else None
 
-    def _enqueue_work(self, db, task_id, now):
+    def _latest_work_event_id(self, db, task_id):
+        """这条任务**最新**的一条 work 事件（重派后 attempt≥2；别再认死 attempt=1）。
+
+        2026-12-09 圆桌：decline/release 用 attempt=1 去关事件，任务被重试过后会关错一条——
+        该关的还在跑、已经收口的反而被"复活"。
+        """
+        row = db.execute(
+            "SELECT id FROM events WHERE kind='work' AND dedupe_key LIKE ? ORDER BY id DESC LIMIT 1",
+            ('work:%s%%' % task_id,)).fetchone()
+        return row['id'] if row is not None else None
+
+    @staticmethod
+    def _close_work_events(db, task_id, now, error):
+        """把这条任务所有 pending/leased 的 work 事件收口；返回关掉的条数。
+
+        为什么按任务收、不只按 latest：恢复/重派一旦留下多轮事件，只关最新一条会让旧事件
+        在租约到期后重新可领（2026-12-17 走查：recover 后重批会同时出现两条可领事件）。
+        保留 consumer 字段供审计，清掉 claim_token/lease 防止旧持有者继续 ack。
+        """
+        rows = db.execute(
+            "SELECT id FROM events WHERE kind='work' AND dedupe_key LIKE ? "
+            "AND state IN ('pending','leased')",
+            ('work:%s%%' % task_id,)).fetchall()
+        for row in rows:
+            db.execute(
+                "UPDATE events SET state='done',claim_token=NULL,lease_until=NULL,"
+                "acked_at=COALESCE(acked_at,?),error=? WHERE id=?",
+                (now, (error or 'superseded')[:500], row['id']))
+        return len(rows)
+
+    def close_task_work_events(self, task_id, now, error='superseded'):
+        """公开入口：任务进入终态/恢复/重派时收口它遗留的 work 事件。"""
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError('task_id is required')
+        with self._transaction() as db:
+            return self._close_work_events(db, task_id, now, error)
+
+    def _enqueue_work(self, db, task_id, now, scope=None, capabilities=None):
         """批准时派活：``work`` 事件落库（幂等）。返回 ``(event_id, queued)``。
 
         payload 是一份**完整的任务包**：干活端不该再去翻群消息或者猜主人补了什么。
@@ -2291,9 +2526,19 @@ class Store:
                               'hints': hints,
                               'attempt': attempt, 'card_source': 'card' if card else 'title'},
                              ensure_ascii=False)
+        if scope is None:
+            # 忘了传 scope 的调用点（重派等）也不能默认放行给 worker：按任务的 needs 现算。
+            needs_row = db.execute('SELECT needs FROM tasks WHERE id=?', (task_id,)).fetchone()
+            raw_needs = []
+            if needs_row is not None and needs_row['needs']:
+                try:
+                    raw_needs = json.loads(needs_row['needs'])
+                except ValueError:
+                    raw_needs = []
+            scope = self.scope_for_needs(raw_needs, capabilities)
         key = self.work_dedupe_key(task_id, attempt)
-        queued = db.execute('''INSERT OR IGNORE INTO events(kind,dedupe_key,payload,created_at)
-            VALUES ('work',?,?,?)''', (key, payload, now)).rowcount
+        queued = db.execute('''INSERT OR IGNORE INTO events(kind,dedupe_key,payload,created_at,scope)
+            VALUES ('work',?,?,?,?)''', (key, payload, now, scope)).rowcount
         return self._work_event_id(db, task_id, attempt), bool(queued)
 
     def set_task_executor(self, task_id, executor, now):
@@ -2358,6 +2603,125 @@ class Store:
             db.execute('UPDATE tasks SET card=?, updated_at=? WHERE id=?',
                        (card, float(now), task_id))
             return bool(db.total_changes)
+
+    def decline_task(self, task_id, now, *, reason='', notify=True, quiet_seconds=600,
+                     message=None, chat_override=None):
+        """主人拒绝执行：取消任务 + 回一句"现在不方便" + 关掉对应 work 事件（一条事务）。
+
+        为什么做成**一个方法**：这三件事必须一起发生——只取消不回话，群里的人还在等；
+        只回话不关事件，面板/干活端下一轮又会把它当成新活领走。分开调用一定会出现"半成品"。
+        幂等：重复调用不会再发第二条（outbox 幂等键）+ 已终态直接返回 already。
+        节流：同一个群 ``quiet_seconds`` 内最多发一条"不方便"，避免人不在时刷屏。
+        """
+        from hashlib import sha256 as _sha256
+        with self._transaction() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None:
+                raise LookupError('task not found: %s' % task_id)
+            if row['state'] in ('done', 'failed', 'cancelled'):
+                return {'ok': True, 'already': True, 'state': row['state'],
+                        'event_closed': False, 'message_queued': False}
+            event_id = self._latest_work_event_id(db, task_id)
+            # 关掉这条任务**所有**未收口的 work 事件：恢复/重派可能留下多轮事件，
+            # 只关最新一条会让旧事件在租约到期后重新可领。
+            event_closed = self._close_work_events(db, task_id, now, 'declined by owner') > 0
+            steps = self._task(db, row)['steps']
+            note = (reason or '主人拒绝执行').strip()[:500]
+            steps.append({'n': len(steps) + 1, 'message_id': 'decline:' + uuid.uuid4().hex[:8],
+                          'outcome': 'note', 'note': note, 'at_ms': int(now * 1000)})
+            db.execute("UPDATE tasks SET state='cancelled',steps=?,updated_at=? WHERE id=?",
+                       (json.dumps(steps, ensure_ascii=False), now, task_id))
+            message_queued = False
+            if notify:
+                chat_id = chat_override or row['chat_id']
+                body = (message or '这会儿不太方便，这条我先不办了。').strip()
+                if chat_id and body:
+                    uid = self.safe_outbox_uuid('task-decline:%s' % task_id)
+                    existing = db.execute('SELECT row_id FROM outbox WHERE uuid=?',
+                                          (uid,)).fetchone()
+                    throttled = False
+                    if existing is None and quiet_seconds:
+                        recent = db.execute(
+                            "SELECT MAX(created_at) AS seen FROM outbox WHERE chat_id=? "
+                            "AND uuid LIKE 'task-decline:%'", (chat_id,)).fetchone()
+                        throttled = bool(recent and recent['seen']
+                                         and now - recent['seen'] < quiet_seconds)
+                    if existing is None and not throttled:
+                        self._insert_outbox_row(
+                            db, inbox_id=None, chat_id=chat_id, kind='say', body=body,
+                            body_hash=_sha256(body.encode('utf-8')).hexdigest(),
+                            uid=uid, now=now)
+                        message_queued = True
+            return {'ok': True, 'already': False, 'state': 'cancelled',
+                    'event_id': event_id, 'event_closed': event_closed,
+                    'message_queued': message_queued}
+
+    def release_to_owner(self, task_id, now, *, reason, needs=None, message=None,
+                         no_actions_taken=False, chat_override=None):
+        """干活端退回：这活超出能力（一条事务完成"退回队列 + 标给主人 + 记原因"）。
+
+        为什么允许退回：能力边界不可能一次划对；**先声明没动任何东西**再退回，比硬着头皮
+        干一半好。退回后事件变成 ``pending`` 且 ``scope='owner'``——自动干活端永远不再领，
+        面板/人能看到它。
+
+        边界记忆：原因与 needs 追加到 ``<home>/worker-boundary.jsonl``，供之后起草任务卡时
+        参考（"这类活以前超纲"）。
+        """
+        if not no_actions_taken:
+            raise ValueError('退回前必须自证没动任何东西（--no-actions-taken）')
+        reason = (reason or '').strip()[:300]
+        if not reason:
+            raise ValueError('退回必须给原因（--reason）')
+        with self._transaction() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None:
+                raise LookupError('task not found: %s' % task_id)
+            if row['state'] != 'running':
+                return {'ok': False, 'state': row['state'], 'released': False,
+                        'reason': 'only a running task can be released'}
+            try:
+                existing_needs = json.loads(row['needs'] or '[]')
+            except ValueError:
+                existing_needs = []
+            merged = self.normalize_needs(existing_needs)
+            for tag in self.normalize_needs(needs):
+                if tag not in merged:
+                    merged.append(tag)
+            if not merged:
+                merged = ['judgment']  # 退回但说不出类别：按"要人判断"记，避免下次又被派给 worker
+            event_id = self._latest_work_event_id(db, task_id)
+            if event_id is not None:
+                db.execute("""UPDATE events SET state='pending',scope='owner',consumer=NULL,
+                    claim_token=NULL,claimed_at=NULL,lease_until=NULL,next_due=?,error=?
+                    WHERE id=?""", (now, 'released: beyond capability', event_id))
+            steps = self._task(db, row)['steps']
+            steps.append({'n': len(steps) + 1, 'message_id': 'release:' + uuid.uuid4().hex[:8],
+                          'outcome': 'note',
+                          'note': '超出能力边界，退回给主人：%s（自证：未动任何东西）' % reason,
+                          'at_ms': int(now * 1000)})
+            db.execute("""UPDATE tasks SET state='blocked',needs=?,open_question=?,steps=?,
+                updated_at=? WHERE id=? AND state IN ('running','open','blocked')""",
+                       (json.dumps(merged, ensure_ascii=False), reason,
+                        json.dumps(steps, ensure_ascii=False), now, task_id))
+            chat_id = chat_override or row['chat_id']
+            body = message or ('这活超出我能力了：%s。我没动任何东西，等你来。' % reason)
+            if chat_id:
+                # 用同一事务里的 _publish_say：announce 会再开一个事务（嵌套会抛错）。
+                self._publish_say(db, now, body,
+                                  self.safe_outbox_uuid('task-release:%s' % task_id),
+                                  chat_id=chat_id, inbox_id=None)
+            record = {'at': int(now * 1000), 'task_id': task_id, 'needs': merged,
+                      'reason': reason, 'title': row['title']}
+        try:
+            path = self.home / 'worker-boundary.jsonl'
+            with path.open('a', encoding='utf-8') as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+        except OSError:
+            pass  # 记忆写不进去不能影响退回本身
+        result = {'ok': True, 'released': True, 'state': 'blocked', 'needs': merged,
+                  'event_id': event_id, 'chat_id': chat_override or row['chat_id']}
+        result['task'] = self.get_task(task_id)
+        return result
 
     def note_task(self, task_id, text, now):
         """在账本上记一笔（**不推进状态**）：主人补充说明、或干活端的中途交代。
@@ -2613,8 +2977,9 @@ class Store:
 
         ``outcome`` 是桥自己观察到的事实（sent/failed/timeout），``update`` 是消费者报上来的
         判断（state/note/artifacts/open_question/task_id）。没有任务的消息返回 None。
-        默认语义：这一步回复发出去了 = 这个任务做完了；要继续的任务，消费者必须显式报
-        state='running' 或 'blocked'。
+        默认语义：**已批准**（running）的单步任务，这一步回复发出去了 = 这个任务做完了；
+        要继续的任务，消费者必须显式报 state='running' 或 'blocked'。``open`` 的活一个字都不动：
+        它是在等主人批的卡，回一句群消息不等于批准（判据在 ``_append_step``）。
         """
         clean = self._clean_task_update(update or {})
         with self._transaction() as db:
@@ -2657,12 +3022,19 @@ class Store:
         if state is None:
             # 消费者没有回填台账时，桥不替它猜"这活做完了"：
             # - 失败的步骤：这一步确实失败了，任务进 failed（事实）；
-            # - 只有一个消息的单步任务且回复发出去了：这句话就是整个活，收口成 done；
+            # - **已批准**的单步任务（state=running）且回复发出去了：这句话就是整个活，收口成 done；
             # - 其余（多步任务的中途一步）：状态原样不动，交给 recover_tasks 按停滞处理，
             #   宁可显示"还在做"也不要谎报做完（真机事故：默认 done 会让长活被悄悄结案）。
+            #
+            # `open` **不在**这张名单里：`draft_task` 建出来的是待批卡，只有主人批准才进
+            # running（`approval_queue` 只认 open）。以前这里写的是 `task['state'] == 'open'`，
+            # 而卡片任务把来源消息也挂成了自己的 task_messages，于是"桥回了来源消息那句话"
+            # 就等于"批准"——卡在 1 秒内被静默收口成 done，之后 `批准 N` 一律回"没有这张待批的卡"，
+            # 永远不会派 work 事件，DSH 面板上也永远没有这张卡（2026-12-06 #26 真机事故，
+            # 2026-11-18 #4/#5 同因）。
             if outcome != 'sent':
                 state = 'failed'
-            elif prior_steps == 0 and task['state'] == 'open':
+            elif prior_steps == 0 and task['state'] == 'running':
                 state = 'done'
             else:
                 state = None
@@ -2676,10 +3048,13 @@ class Store:
                        (json.dumps(steps, ensure_ascii=False),
                         json.dumps(artifacts, ensure_ascii=False), now, task_id))
         else:
-            db.execute('''UPDATE tasks SET steps=?,artifacts=?,state=?,open_question=?,updated_at=?,
-                attempts=attempts+? WHERE id=?''',
+            # attempts 只记"派活/恢复轮次"（approve_task / recover_tasks / redispatch_blocked
+            # 各加一次），**不因多步回复而膨胀**：否则一条正常聊了 3 步的活会凭空烧掉
+            # 重试预算，blocked 后「重试」会被误判成"试满 3 次"直接 failed（2026-12-17 走查）。
+            db.execute('''UPDATE tasks SET steps=?,artifacts=?,state=?,open_question=?,updated_at=?
+                WHERE id=?''',
                        (json.dumps(steps, ensure_ascii=False), json.dumps(artifacts, ensure_ascii=False),
-                        state, question, now, 1 if state == 'running' else 0, task_id))
+                        state, question, now, task_id))
         return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
 
     def set_task_state(self, task_id, state, now, open_question=None):
@@ -2693,9 +3068,34 @@ class Store:
                 # 批准/恢复之外没有"再进 running"的路：已经在跑的、以及 done/failed/cancelled
                 # 都不能被一次迟到或重复的调用翻回来。批准本身要走 approve_task（它写审计字段）。
                 return None
+            if state == 'open':
+                # 不变量：open ⇔ 等主人批。重开一张已结案/已批过的卡时必须把上一轮的
+                # 批准字段清掉，否则 approval_queue 的 `approval_mid IS NULL` 会把它排除，
+                # 任务既不在待批队列、也没有 work 事件，永久卡死（2026-12-17 走查）。
+                db.execute("UPDATE tasks SET state='open',open_question=NULL,approval_mid=NULL,"
+                           "approval_kind=NULL,updated_at=? WHERE id=?", (now, task_id))
+                return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?',
+                                                 (task_id,)).fetchone())
             question = open_question if state == 'blocked' else None
             db.execute('UPDATE tasks SET state=?,open_question=?,updated_at=? WHERE id=?',
                        (state, question, now, task_id))
+            return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
+
+    def set_task_artifacts(self, task_id, artifacts, now):
+        """登记一次产出的产物清单（外部执行方收尾时用）。
+
+        只写 ``artifacts`` 与 ``updated_at``，不动 state/steps —— 状态归 ``set_task_state``。
+        收尾后补登产物（例如崩溃后重放）也要能用，所以不要求任务在 running。
+        """
+        if not isinstance(artifacts, list):
+            raise ValueError('artifacts must be a list')
+        payload = json.dumps(list(artifacts), ensure_ascii=False)
+        with self._transaction() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None:
+                return None
+            db.execute('UPDATE tasks SET artifacts=?, updated_at=? WHERE id=?',
+                       (payload, now, task_id))
             return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
 
     def recover_tasks(self, now, lease_seconds=900, max_attempts=3):
@@ -2703,12 +3103,33 @@ class Store:
 
         回合制里"进程被杀"是常态而不是异常：消费者领走事件后被 kill，任务就会永远停在
         running。这里按 updated_at 判死，attempts 记"一共起过几轮"，不给无限重试。
+
+        边界（2026-12-17 走查）：
+        - owner 组留给人做，事件 pending/leased 都算"有人在看/在做"，不回收；
+        - worker 组的事件还 **pending**（没人领过）也不回收——那是 `escalate_stale_work`
+          的职责（改成留给人）。若在这里先翻回 open，会与 escalate/expire 连击把已批准的
+          任务误作废；
+        - 真正回收（worker 已领/租约过期，或事件已收口但任务仍 running）时，把该任务
+          所有 pending/leased work 事件一起收口，避免重批后出现两条可领事件。
         """
         cutoff = now - max(0.0, float(lease_seconds))
         with self._transaction() as db:
             rows = db.execute("SELECT * FROM tasks WHERE state='running' AND updated_at<=?",
                               (cutoff,)).fetchall()
+            recovered = 0
             for row in rows:
+                event_id = self._latest_work_event_id(db, row['id'])
+                if event_id is not None:
+                    event = db.execute('SELECT state,scope FROM events WHERE id=?',
+                                       (event_id,)).fetchone()
+                    if event is not None:
+                        if event['scope'] == 'owner':
+                            continue
+                        if event['state'] == 'pending':
+                            # 还没人领的 worker 活交给 escalate_stale_work；这里不抢。
+                            continue
+                # 超限也要先把旧事件收口，否则 blocked/failed 的任务仍挂着可领事件。
+                self._close_work_events(db, row['id'], now, 'superseded by recover_tasks')
                 attempts = int(row['attempts'] or 0) + 1
                 if attempts >= max_attempts:
                     db.execute('''UPDATE tasks SET state='blocked',attempts=?,updated_at=?,
@@ -2722,7 +3143,57 @@ class Store:
                     db.execute('UPDATE tasks SET state=?,attempts=?,updated_at=?,approval_mid=NULL,'
                                'approval_kind=NULL WHERE id=?',
                                ('open', attempts, now, row['id']))
-            return len(rows)
+                recovered += 1
+            return recovered
+
+    def escalate_stale_work(self, now, grace_seconds=1800, notify=True):
+        """worker 组长时间没人接 → 改成"留给人"，并回群里说一句。
+
+        为什么需要：面板不领活，worker 挂了/卡住时事件会一直 pending，主人既看不到
+        （面板只显示 owner 组）也没提醒——这是"没人干也没人知道"。超过宽限就升级给人。
+
+        只升级仍在 running 的任务：已取消/已完成任务遗留的 pending 事件直接收口，不追加
+        "机器没接上"的步骤、不发误导性群消息（2026-12-17 走查）。
+        """
+        cutoff = now - max(0.0, float(grace_seconds))
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT id,payload FROM events WHERE kind='work' AND state='pending' "
+                "AND scope='worker' AND created_at<=?", (cutoff,)).fetchall()
+            escalated = 0
+            for row in rows:
+                try:
+                    payload = json.loads(row['payload'])
+                except ValueError:
+                    payload = {}
+                task_id = payload.get('task_id') if isinstance(payload, dict) else None
+                task_row = (db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+                            if isinstance(task_id, str) and task_id else None)
+                if task_row is None or task_row['state'] != 'running':
+                    # 终态任务（或坏 payload）不该再被"升级"：收口事件，避免永久 pending。
+                    db.execute(
+                        "UPDATE events SET state='done',claim_token=NULL,lease_until=NULL,"
+                        "acked_at=COALESCE(acked_at,?),error=? WHERE id=?",
+                        (now, 'task not running: %s' % ((task_row['state'] if task_row else 'missing')),
+                         row['id']))
+                    continue
+                db.execute("UPDATE events SET scope='owner',next_due=? WHERE id=?", (now, row['id']))
+                steps = self._task(db, task_row)['steps']
+                steps.append({'n': len(steps) + 1,
+                              'message_id': 'stale:' + uuid.uuid4().hex[:8],
+                              'outcome': 'note',
+                              'note': '机器 %d 秒没接这条活，已改成留给人' % int(grace_seconds),
+                              'at_ms': int(now * 1000)})
+                db.execute('UPDATE tasks SET steps=?,updated_at=? WHERE id=?',
+                           (json.dumps(steps, ensure_ascii=False), now, task_id))
+                chat_id = payload.get('chat_id') if isinstance(payload, dict) else None
+                if notify and isinstance(chat_id, str) and chat_id:
+                    self._publish_say(db, now,
+                                      '这活机器那边没接上，先留给我本人，稍后我处理。',
+                                      self.safe_outbox_uuid('work-stale:%s' % row['id']),
+                                      chat_id=chat_id, inbox_id=None)
+                escalated += 1
+            return escalated
 
     def approval_queue(self, limit=20):
         """等主人批的卡，按发出先后排（``created_at`` 升序，同刻按 id）。
@@ -2755,12 +3226,13 @@ class Store:
                 (int(limit),)).fetchall()
             return [self._task(self.connection, row) for row in rows]
 
-    def redispatch_blocked(self, task_id, *, now, max_attempts=3):
+    def redispatch_blocked(self, task_id, *, now, max_attempts=3, capabilities=None):
         """被拦住的活重派一次：``blocked → running`` + 新的 ``work`` 事件。
 
         * ``blocked`` 是"人还能做点什么"的状态，所以重派由主人触发（回「重试」），不自动重试；
         * 最多 ``max_attempts`` 次（含首次），到顶就把任务落 ``failed`` 并说清"别派了"——
           反复撞同一堵墙只会烧时间；
+        * ``capabilities`` 由调用方传本机能力清单（与批准同一份）；不传才退回默认边界。
         * 返回 ``{'ok','applied','exhausted','attempt','work_event_id','work_queued','task'}``。
         """
         max_attempts = max(1, int(max_attempts or 3))
@@ -2779,6 +3251,7 @@ class Store:
                 db.execute("""UPDATE tasks SET state='failed',steps=?,open_question=NULL,updated_at=?
                     WHERE id=? AND state='blocked'""",
                            (json.dumps(steps, ensure_ascii=False), now, task_id))
+                self._close_work_events(db, task_id, now, 'redispatch exhausted')
                 return {'ok': True, 'applied': False, 'exhausted': True,
                         'attempt': int(row['attempts'] or 0),
                         'task': self._task(db, db.execute('SELECT * FROM tasks WHERE id=?',
@@ -2789,7 +3262,9 @@ class Store:
             if cursor.rowcount != 1:
                 return {'ok': False, 'applied': False, 'exhausted': False,
                         'task': self._task(db, row)}
-            event_id, queued = self._enqueue_work(db, task_id, now)
+            # 重派前把这条任务遗留的 pending/leased 事件收口，避免同任务两条活并存。
+            self._close_work_events(db, task_id, now, 'superseded by redispatch')
+            event_id, queued = self._enqueue_work(db, task_id, now, capabilities=capabilities)
             fresh = self._task(db, db.execute('SELECT * FROM tasks WHERE id=?',
                                              (task_id,)).fetchone())
             return {'ok': True, 'applied': True, 'exhausted': False,
@@ -2862,6 +3337,15 @@ class Store:
                 'oldest_external_at': self.connection.execute(
                     "SELECT MIN(received_at) FROM inbox WHERE state='external_queued'").fetchone()[0],
             }
+
+    def approval_mid_in_use(self, mid, task_id=None):
+        """这条批准消息是否已经用于**别的**任务（同一条消息只能代表一次点头）。"""
+        if not isinstance(mid, str) or not mid:
+            return False
+        with self._lock:
+            row = self.connection.execute(
+                'SELECT id FROM tasks WHERE approval_mid=? LIMIT 1', (mid,)).fetchone()
+        return bool(row is not None and (task_id is None or row['id'] != task_id))
 
     def get_message(self, mid):
         with self._lock:

@@ -15,6 +15,14 @@ from bridge.store import TASKS_V11_COLUMNS, Store
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def load_v13_tool():
+    spec = importlib.util.spec_from_file_location(
+        'migrate_tasks_v13_tool', ROOT / 'tools' / 'migrate-tasks-v13.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def load_v12_tool():
     spec = importlib.util.spec_from_file_location(
         'migrate_outbox_v12', ROOT / 'tools' / 'migrate-outbox-v12.py')
@@ -108,10 +116,11 @@ class TasksV11MigrationCases(unittest.TestCase):
             self.assertEqual(store.connection.execute('PRAGMA user_version').fetchone()[0],
                              Store.SCHEMA_VERSION)
             columns = [row[1] for row in store.connection.execute('PRAGMA table_info(tasks)')]
-            self.assertEqual(len(columns), 19, 'v10 的 18 列 + card')
+            self.assertEqual(len(columns), 20, 'v10 的 18 列 + card + needs(v13)')
             for name, _ in TASKS_V11_COLUMNS:
                 self.assertIn(name, columns)
-            self.assertEqual(columns[-1], 'card', '加列位置在表尾，两条路才对得上')
+            self.assertEqual(columns[-2], 'card')
+            self.assertEqual(columns[-1], 'needs', 'v13 的列加在表尾，两条路才对得上')
         finally:
             store.close()
 
@@ -145,7 +154,10 @@ class TasksV11MigrationCases(unittest.TestCase):
 
         fresh_path = self.home / 'fresh.sqlite3'
         Store(fresh_path).close()
-        self.assertEqual(self.columns(self.path), self.columns(fresh_path))
+        # 全新库已建到当前版本（v13，多一列 needs）；本工具只负责到 v11，
+        # 所以比的是"去掉后续迁移追加列之后"的同一张表。
+        fresh_columns = [row for row in self.columns(fresh_path) if row[1] != 'needs']
+        self.assertEqual(self.columns(self.path), fresh_columns)
         self.assertEqual(self.version(), 11)
 
         after_rows = sqlite3.connect(str(self.path)).execute(
@@ -180,8 +192,9 @@ class TasksV11MigrationCases(unittest.TestCase):
         """迁移之后的库能正常记卡片，且批准派活时任务书来自卡片。"""
         self.seed_v10()
         self.assertEqual(self.tool.main(['--db', str(self.path)]), 0)
-        # v11 之后还有 v12（产物回传改 outbox）：只迁一步的库会被下界门禁挡住。
+        # v11 之后还有 v12（产物回传改 outbox）与 v13（能力边界）：只迁一步会被下界门禁挡住。
         self.assertEqual(load_v12_tool().main(['--db', str(self.path)]), 0)
+        self.assertEqual(load_v13_tool().main(['--db', str(self.path)]), 0)
         store = Store(self.path)
         try:
             task = store.draft_task('oc_a', '写个说明文件', 200, origin_mid='om_src',

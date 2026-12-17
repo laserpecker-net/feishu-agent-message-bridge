@@ -15,6 +15,8 @@
 - **人装（双击）**：管理员打一个 `feishu-onboard-<label>.zip`，同事双击 `开始安装.command`（mac）
   或 `开始安装.cmd`（Windows），输一次密码/UAC 即可。见
   [docs/onboard-colleague-host.md](docs/onboard-colleague-host.md)。
+- **个人知识库网页（已上线）**：`kb-console`——飞书扫码登录后，四档标记自己的知识（待确认/已私有/已共享/不入库）、
+  一键共享到团队库、丢外部链接变成候选。部署与回滚见 [docs/ops-kb-console.md](docs/ops-kb-console.md)。
 - **网页自服务（规划中）**：KS 上跑一个安装门户，同事打开链接 → 生成并下载自己的安装包 → 双击装 →
   页面显示"已登记"。流程与安全清单见 [docs/portal.md](docs/portal.md)。
 - **agent 装**：把仓库地址和三个凭据文件交给同事的 agent，让它照
@@ -126,6 +128,8 @@ agentkit/        把"起进程/读流/超时/杀进程组"收成平台层（多�
 install.py       安装与升级（release 快照 + 服务定义 + 激活）
 dist/wsl2/       Windows(WSL2) 发行包与安装脚本
 tools/           迁移、体检、导出公开快照等一次性工具
+dsh-plugin/      可选的 DSH 面板插件：在 DSH 里领活、干活、回填飞书（需要 panel 角色与 task finish；
+                 更新不必重启 dsh-web，见 dsh-plugin/README.md「更新（不重启 DSH）」）
 docs/            设计、历史与运维文档
 ```
 
@@ -145,6 +149,15 @@ docs/            设计、历史与运维文档
 | `worker.work_root` | 干活目录根（Windows 上要放在 `/mnt/c/...`，即 `C:\...`） |
 
 命令与说明书：私聊发 `help` 会返回完整使用说明；常用命令 `状态` / `上班` / `下班` / `执行` / `清单` / `撤回`。
+
+**发不出去的会话（外部群）**：跨租户外部群里以本人身份发消息会被平台拒（`access denied … restricted
+by tenant policy`）。bridge 会在**第一次撞上**时记下这个会话：该群的待发行收口、消息只入库不回复、
+给你私聊提醒一次（不写 `config.json`——这是平台事实，不是你的意愿）。飞书侧权限放开之后：
+
+```bash
+feishu-bridge chats --list            # 哪些会话发不出去（含群名）
+feishu-bridge chats --allow <oc_…>    # 解除某个会话的标记
+```
 
 ---
 

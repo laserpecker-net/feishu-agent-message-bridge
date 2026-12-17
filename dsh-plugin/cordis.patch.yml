@@ -1,0 +1,42 @@
+# 飞书 Bridge 任务收件箱：只插入一行，不覆盖任何现有配置。
+# 停用 = 把 disabled 改成 true（或删掉这一行，或在 DSH Plugins 页面关掉）。
+# 卸载 = `dsh plugin --profile web remove @local/dsh-feishu-bridge`。
+# 这里列的是**全部**配置键；默认值就是不改时的行为（改之前先读 dsh-plugin/README.md）。
+- insert:
+    - id: feishu-bridge-inbox
+      name: '@local/dsh-feishu-bridge'
+      config:
+        # bridge 状态目录；留空 = 按平台取默认值：
+        #   macOS      ~/Library/Application Support/FeishuPersonalAgent
+        #   Linux/WSL2 ~/.feishu-personal-agent
+        # 也可用环境变量 FEISHU_BRIDGE_HOME 覆盖（插件只读这个目录里的账本）。
+        bridgeHome: ''
+        # 可选：直接指定 feishu-bridge 可执行文件（留空 = 按 PATH 常见位置找）。
+        bridgeBin: ''
+        # 可选命令前缀：需要包一层才够得着 bridge 时才填（默认空 = 直接调 feishu-bridge）。
+        # 例：bridgeCommand: ['wsl.exe', '-d', 'Ubuntu', '--', 'feishu-bridge']
+        bridgeCommand: []
+        # 面板作为 panel 角色的消费者名（要先用 events register 注册；插件会自己注册/心跳）。
+        consumer: dsh-panel
+        pollMs: 1500            # 兜底轮询节奏（正常走文件监听，百毫秒级）
+        presenceMs: 15000       # 多久没有面板请求就算"没人看"，停止领活（人不在时让机器干）
+        reserveLimit: 2         # 同时最多占住几条
+        reserveSeconds: 300     # 单条保留多久（超时自动退回给机器）
+        workLeaseSeconds: 7200  # 事件租约上限（bridge 不支持续租，只能一次给足）
+        keepAliveSeconds: 600   # 在办期间刷新任务 updated_at 的间隔（防被 recover_tasks 判死）
+        workRoot: ''            # 空 = 读 bridge config.json 的 worker.work_root，再退回 <bridgeHome>/work
+        # bridge=任务目录建在 bridge 的 worker.work_root 下（本次设为 ~/feishu-work/feishu-bridge-worker），
+        # 这样飞书任务的产物都落在同一个"工作组"目录里，也不会长在你会话的工作区里。
+        workRootMode: bridge
+        taskSubdir: .dsh-feishu-tasks  # workRootMode=session 时的子目录名
+        cwdMode: taskSpace      # taskSpace=开工时切会话 cwd 到任务目录；current=不切
+        # 是否在 DSH 里确保"feishu-bridge-worker"工作区存在。
+        # 2026-12-09 事故：用错 create 签名（对象/对象的 title）写出坏记录，把 GUI 工作区列表搞崩。
+        # 现在只按文档签名 create(path, title?)，并在隔离环境实测通过；返回形状不对就放弃写入。
+        ensureWorkspace: false
+        # 2026-12-09「三动作面板」：默认开 lite。
+        # 面板只显示任务信息 + 复制 / 拒绝执行 / 不予处理（60 秒不动作 = 默认不予处理）；
+        # 不领活、不注入会话、不切 cwd、不写宿主存储——DSH 升级影响面只剩路由与槽位。
+        lite: true
+        # 旧模式残留开关（lite 打开时不生效）：是否允许在当前会话里开工。
+        sessionWork: false

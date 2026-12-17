@@ -12,7 +12,8 @@ class GatewayTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.home = Path(self.temp.name)
-        (self.home / 'config.json').write_text(json.dumps({'app_daily_reply_cap': 20}))
+        (self.home / 'config.json').write_text(json.dumps(
+            {'app_daily_reply_cap': 20, 'target_open_id': 'ou_owner'}))
         self.store = Store(self.home / 'state.sqlite3')
         self.store.register_consumer('win-main', 'other', 10)
         self.token = 'a' * 48
@@ -44,6 +45,13 @@ class GatewayTests(unittest.TestCase):
             state='external_queued',
             event={'kind': 'message', 'dedupe_key': 'message:' + mid, 'payload': payload}))
 
+    def owner_message(self, mid, sender_id='ou_owner'):
+        """网关批准/拒绝要求 mid 是**本人发的真实消息**（2026-12-09 红队修复）。"""
+        self.store.connection.execute(
+            "INSERT OR REPLACE INTO inbox(id,state,received_at,chat_id,text,sender_type,sender_id) "
+            "VALUES (?,'done',?,?,?,?,?)", (mid, self.now, 'g1', '做', 'user', sender_id))
+        return mid
+
     def claim(self, kind=None):
         payload = {'consumer': 'win-main', 'limit': 5, 'lease_seconds': 600}
         if kind:
@@ -69,6 +77,7 @@ class GatewayTests(unittest.TestCase):
     def test_gateway_approve_matches_the_cli_state_machine(self):
         """G1：网关与 CLI 调同一个 store 方法——同一份账、同一组前置条件、同一个结果。"""
         task = self.draft()
+        self.owner_message('om_win')
         status, body = self.call('POST', '/v1/tasks/%s/approve' % task['id'],
                                  {'mid': 'om_win', 'kind': 'quoted', 'body': '做，但只做①'})
         self.assertEqual(status, 200, body)
@@ -89,6 +98,7 @@ class GatewayTests(unittest.TestCase):
         task = self.draft()
         status, body = self.call('POST', '/v1/tasks/%s/note' % task['id'], {'body': '先问清楚再动'})
         self.assertEqual(status, 200, body)
+        self.owner_message('om_no')
         status, body = self.call('POST', '/v1/tasks/%s/reject' % task['id'],
                                  {'mid': 'om_no', 'body': '不做'})
         self.assertEqual(status, 200, body)
@@ -96,6 +106,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_gateway_rejects_an_unknown_task_with_404(self):
         """G2：不存在的任务给 404，而不是"操作成功"（静默成功比报错更难查）。"""
+        self.owner_message('om_x')
         status, body = self.call('POST', '/v1/tasks/tsk_doesnotexist/approve',
                                  {'mid': 'om_x', 'kind': 'quoted', 'body': '做'})
         self.assertEqual(status, 404, body)
@@ -104,10 +115,73 @@ class GatewayTests(unittest.TestCase):
 
     def test_gateway_refuses_an_unknown_approval_kind(self):
         task = self.draft()
+        self.owner_message('om_x')
         status, body = self.call('POST', '/v1/tasks/%s/approve' % task['id'],
                                  {'mid': 'om_x', 'kind': 'vibes', 'body': '做'})
         self.assertEqual(status, 400, body)
         self.assertEqual(self.store.get_task(task['id'])['state'], 'open')
+
+    # -- 授权：共享 token 不能替主人批卡 ------------------------------------
+    def test_gateway_approve_rejects_a_mid_that_is_not_the_owners(self):
+        task = self.draft()
+        self.owner_message('om_other', sender_id='ou_someone_else')
+        status, body = self.call('POST', '/v1/tasks/%s/approve' % task['id'],
+                                 {'mid': 'om_other', 'kind': 'quoted', 'body': '做'})
+        self.assertEqual(status, 403, body)
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'open')
+
+    def test_gateway_approve_rejects_an_unknown_mid(self):
+        task = self.draft()
+        status, body = self.call('POST', '/v1/tasks/%s/approve' % task['id'],
+                                 {'mid': 'om_nope', 'kind': 'quoted', 'body': '做'})
+        self.assertEqual(status, 403, body)
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'open')
+
+    def test_gateway_approve_rejects_a_stale_mid(self):
+        task = self.draft()
+        self.owner_message('om_old')
+        self.store.connection.execute('UPDATE inbox SET received_at=? WHERE id=?',
+                                      (self.now - 7200, 'om_old'))
+        status, body = self.call('POST', '/v1/tasks/%s/approve' % task['id'],
+                                 {'mid': 'om_old', 'kind': 'quoted', 'body': '做'})
+        self.assertEqual(status, 403, body)
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'open')
+
+    def test_gateway_mid_can_only_decide_one_card(self):
+        first = self.draft()
+        self.owner_message('om_once')
+        status, body = self.call('POST', '/v1/tasks/%s/approve' % first['id'],
+                                 {'mid': 'om_once', 'kind': 'quoted', 'body': '做'})
+        self.assertEqual(status, 200, body)
+        second = self.draft(origin='m2', title='第二件事')
+        status, body = self.call('POST', '/v1/tasks/%s/approve' % second['id'],
+                                 {'mid': 'om_once', 'kind': 'quoted', 'body': '做'})
+        self.assertEqual(status, 403, body)
+        self.assertEqual(self.store.get_task(second['id'])['state'], 'open')
+
+    def test_gateway_refuses_owner_direct_kind(self):
+        task = self.draft()
+        self.owner_message('om_direct')
+        status, body = self.call('POST', '/v1/tasks/%s/approve' % task['id'],
+                                 {'mid': 'om_direct', 'kind': 'owner_direct', 'body': '做'})
+        self.assertEqual(status, 403, body)
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'open')
+
+    def test_gateway_approval_honors_configured_worker_capabilities(self):
+        """2026-12-17 回归：远端批准也必须用本机 worker.capabilities，不能退回默认五标签。"""
+        (self.home / 'config.json').write_text(json.dumps({
+            'app_daily_reply_cap': 20, 'target_open_id': 'ou_owner',
+            'worker': {'capabilities': ['tests']}}))
+        task = self.store.draft_task('g1', '要读文档的活', self.now, origin_mid='m1',
+                                     message_id='m1', card='读文档', needs=['docs'])
+        self.owner_message('om_cap')
+        status, body = self.call('POST', '/v1/tasks/%s/approve' % task['id'],
+                                 {'mid': 'om_cap', 'kind': 'quoted', 'body': '做'})
+        self.assertEqual(status, 200, body)
+        event = self.store.connection.execute(
+            "SELECT scope FROM events WHERE kind='work'").fetchone()
+        self.assertEqual(event['scope'], 'owner',
+                         'docs 不在本机允许的 tests 清单里，必须留给主人')
 
     # -- tests --------------------------------------------------------------
     def test_health_is_public_but_data_requires_token(self):
@@ -401,7 +475,8 @@ class EventViewTeachingsTests(unittest.TestCase):
         self.teach = teach_log
         self.temp = tempfile.TemporaryDirectory()
         self.home = Path(self.temp.name)
-        (self.home / 'config.json').write_text(json.dumps({'app_daily_reply_cap': 20}))
+        (self.home / 'config.json').write_text(json.dumps(
+            {'app_daily_reply_cap': 20, 'target_open_id': 'ou_owner'}))
         self.store = Store(self.home / 'state.sqlite3')
         self.store.register_consumer('win-main', 'other', 10)
         self.token = 'b' * 48

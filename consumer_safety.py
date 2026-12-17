@@ -883,6 +883,53 @@ def _card_line(value, limit):
     return text or None
 
 
+#: 任务卡需要能力标签（needs）的数量/长度上限。这里只做**形状**校验：
+#: 未知标签必须原样保留——边界判断的唯一实现在 `bridge/store.py:Store.scope_for_needs`，
+#: 过滤器绝不能在这里先把未知标签丢掉（否则 `['docs','magic']` 会被判成 worker）。
+MAX_NEEDS_TAGS = 16
+MAX_NEED_TAG_CHARS = 40
+
+
+def normalize_needs_tags(value):
+    """归一化 ``needs`` 的形状，返回 ``(tags, ok)``。
+
+    ``None``/缺省/空数组都等于"没有声明能力"（空 = 边界外，留给人）。非字符串元素、
+    超长标签、超过上限都按 ``ok=False`` 处理：调用方据此失败关闭，不能把坏形状当成"没限制"。
+    **不按已知词表过滤**：未知标签要让路由层看见并判边界外。
+    """
+    if value is None:
+        return [], True
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or len(value) > MAX_NEEDS_TAGS:
+        return [], False
+    tags = []
+    for item in value:
+        if not isinstance(item, str):
+            return [], False
+        tag = ' '.join(item.split()).lower()
+        if not tag:
+            continue
+        if len(tag) > MAX_NEED_TAG_CHARS:
+            return [], False
+        if tag not in tags:
+            tags.append(tag)
+    return tags, True
+
+
+def _with_top_level_needs(raw, value):
+    """容忍模型把 ``needs`` 写在 ``task_card``/``direct_work`` 外面。
+
+    协议要求 needs 在卡片对象里（prompt 也这么写）；但真机模型经常把"再给一个 needs 数组"
+    理解成顶层字段。把它并进对象再走同一套校验，避免整张卡因为位置不同而丢掉边界信息。
+    """
+    if isinstance(raw, dict) and 'needs' not in raw and 'needs' in value:
+        merged = dict(raw)
+        merged['needs'] = value.get('needs')
+        return merged
+    return raw
+
+
 def normalize_task_card(value):
     """把答复里的 ``task_card`` 收敛成"能不能起草"；不成立返回 None。
 
@@ -912,8 +959,10 @@ def normalize_task_card(value):
         return None
     if len(steps) > MAX_CARD_STEPS:
         return None
+    # needs 形状坏了按空处理：卡片仍然可以发（空 = 边界外 = 留给人），只是不自动派给 worker。
+    needs, _ok = normalize_needs_tags(value.get('needs'))
     return {'summary': summary, 'why_me': why_me, 'steps': steps,
-            'touches': touches, 'done_when': done_when}
+            'touches': touches, 'done_when': done_when, 'needs': needs}
 
 
 def normalize_direct_work(value):
@@ -923,6 +972,14 @@ def normalize_direct_work(value):
     ``touches``（要动什么）与 ``done_when``（怎么算做完）不能省——它们决定这活能不能派、
     派出去怎么收尾。缺了就不是"派活失败"，而是"还没想清楚"，运行时据此回一句人话。
     """
+    if not isinstance(value, dict):
+        return None
+    # needs 写坏时整张 direct_work 丢弃：owner_direct 的"空 needs = 派给 worker"例外
+    # 不能把"解析失败"误当成"主人确认不需要能力"。丢弃会进 dropped 并在回执里明说。
+    if value.get('needs') is not None:
+        _tags, ok = normalize_needs_tags(value.get('needs'))
+        if not ok:
+            return None
     card = normalize_task_card(value)
     if card is None:
         return None
@@ -996,13 +1053,13 @@ def finalize_reply(text, limit=MAX_ANSWER_CHARS, allow_skip=False):
                                             ('remind', raw_remind, remind),
                                             ('remind_cancel', raw_cancel, cancel))
                if raw is not None and kept is None]
-    raw_card = value.get('task_card')
+    raw_card = _with_top_level_needs(value.get('task_card'), value)
     card = normalize_task_card(raw_card)
-    if raw_card is not None and card is None:
+    if value.get('task_card') is not None and card is None:
         dropped.append('task_card')
-    raw_direct = value.get('direct_work')
+    raw_direct = _with_top_level_needs(value.get('direct_work'), value)
     direct = normalize_direct_work(raw_direct)
-    if raw_direct is not None and direct is None:
+    if value.get('direct_work') is not None and direct is None:
         dropped.append('direct_work')
     if card is not None and direct is not None:
         # 一张卡 + 一个直接派活是自相矛盾的：让他点头还是不问，只能有一个答案。

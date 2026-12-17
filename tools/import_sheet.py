@@ -688,6 +688,5 @@ def main(argv=None):
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     return 0 if 'error' not in stats else (stats.get('exit_code') or 2)
 
-
-if __name__ == '__main__':
-    raise SystemExit(main())
+# 2026-12-08：本脚本的**人用入口已删除**（共享/导入/审核搬到知识库网页，见 docs/ops-kb-console.md）。
+# 保留的是模块函数（抽取/过滤/评分），供测试与机器侧执行器复用；不要再加 argparse 或 __main__。

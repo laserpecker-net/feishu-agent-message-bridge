@@ -103,6 +103,34 @@ def scan_bounds(epoch, position, target, width, origin=None):
     return start, end
 
 
+#: 「这个会话发不出去」的记账键（meta，不是 config.json）。
+#:
+#: 2026-12-07 真机：跨租户**外部群**里以用户身份发消息被平台拒（``access denied ... restricted
+#: by tenant policy``）；同一天 13 个**内部**群、几百条发送全部成功，只有那个外部群一条都发不出去。
+#: 这类拒绝是**环境事实**，不是攒几次就能好的：继续重试只会得到一串 ``needs_attention`` 和
+#: 一串"没能发出去"的提醒。所以记进 meta（观测结果），人用 ``feishu-bridge chats --allow`` 清掉
+#: （飞书侧放开之后）。放 config.json 会把它伪装成"人的意愿"，而且每次都要重启才生效。
+SEND_DENIED_KEY = 'send_denied_chats'
+
+
+def send_denied_chats(store):
+    """这个桥记录过的「发送被平台拒绝」会话集合（读不出/形状不对一律当空集）。"""
+    raw = store.meta(SEND_DENIED_KEY) or []
+    if not isinstance(raw, (list, tuple)):
+        return set()
+    return {item for item in raw if isinstance(item, str) and item.startswith('oc_')}
+
+
+def looks_like_send_denial(error):
+    """这条错误是不是"平台不让发"（权限/租户策略），而不是网络抖动或限流。
+
+    只认平台的原话：``access denied`` / ``permission denied``。**不认** rate_limit、
+    不认超时——那些重试是有意义的，把它们当永久拒绝会让一次抖动永久闭嘴。
+    """
+    message = str(error or '').lower()
+    return 'access denied' in message or 'permission denied' in message
+
+
 def self_chat_ids(config):
     """Chats where the owner's own @-mentions are treated as commands (opt-in).
 
@@ -480,11 +508,13 @@ class Service:
         """对**一张确定的卡**执行：批准（pending）或重派（blocked）。卡号只用于回执文案。"""
         target_scope = dict(target_scope or {'inbox_id': mid})
         title = (target.get('title') or '')[:40]
+        from .boundary import worker_capabilities
         if scope == 'pending':
             result = self.store.approve_task(target['id'], approval_mid=mid, approval_kind='command',
+                                             capabilities=worker_capabilities(self.config),
                                              hints_text=(text or '批准'), now=now)
             if result.get('applied'):
-                body = '已批准 #%d：%s。我把它推到"开始干"了。' % (card_no, title)
+                body = '已批准 #%d：%s。' % (card_no, title)
             elif result.get('duplicate'):
                 body = '#%d 已经执行过了：%s' % (card_no, title)
             else:
@@ -492,7 +522,8 @@ class Service:
             self.store.announce(now, body, **target_scope, uuid='cmd:%s:approve:%d' % (mid, card_no))
             return
         result = self.store.redispatch_blocked(target['id'], now=now,
-                                               max_attempts=self._max_attempts())
+                                               max_attempts=self._max_attempts(),
+                                               capabilities=worker_capabilities(self.config))
         if result.get('exhausted'):
             body = '#%d 已经试满 %d 次还是卡住，我先把它标成没做成：%s' % (
                 card_no, self._max_attempts(), title)
@@ -612,6 +643,7 @@ class Service:
                                            open_question=None)
         if result is None:
             return '#%d 现在没法取消（当前：%s）：%s' % (number, state, title)
+        self.store.close_task_work_events(target['id'], now, 'task cancelled by owner')
         try:
             self.store.note_task(target['id'], '本人取消（卡号 #%d）' % number, now)
         except Exception:  # noqa: BLE001 - 备注失败不影响取消本身
@@ -917,8 +949,10 @@ class Service:
                 % len(cards))
             return True
         if verdict == 'approve':
+            from .boundary import worker_capabilities
             result = self.store.approve_task(
                 task['id'], approval_mid=mid, approval_kind=decision['kind'],
+                capabilities=worker_capabilities(self.config),
                 hints_text=decision['hints'], now=now)
             if result.get('ok'):
                 self._announce_card(task, 'approve', decision['hints'],
@@ -1113,13 +1147,19 @@ class Service:
                 existing = self.store.task_by_message(candidate)
                 if existing is None:
                     continue
+                if existing['state'] == 'cancelled':
+                    # 取消是永久的：引用一条已取消任务的消息不能把它复活成待批/在办。
+                    # 需要继续就新起草一张卡，旧账本保持 cancelled。
+                    continue
                 if not self.store.attach_task_message(existing['id'], mid, now,
                                                       chat_id=message.get('chat_id')):
                     continue
                 if existing['state'] not in Store.TASK_ACTIVE_STATES:
-                    # 引用一个已经结案的任务说话 = 本人要接着做（真机踩过：消费者在第 2 步
+                    # 引用一个 done/failed 的任务说话 = 本人要接着做（真机踩过：消费者在第 2 步
                     # 就报了 done，第 3 步的回复于是被"结案任务不吃新步骤"的守卫丢掉）。
                     # 重开账本继续记，而不是另开一个新任务——同一个活的步骤应该在一本账上。
+                    # set_task_state('open') 会清掉上一轮的 approval_mid/kind，否则这张卡
+                    # 既不在待批队列、也没有 work 事件（2026-12-17 走查）。
                     reopened = self.store.set_task_state(existing['id'], 'open', now)
                     existing = reopened or existing
                 step = len(existing.get('steps') or []) + 1
@@ -1286,6 +1326,7 @@ class Service:
         next_identity = next_inventory = next_live = 0
         next_backfill = 0  # P2-14: run the 24h safety-net sweep as soon as the service starts.
         next_self = 0  # 教材私聊：启用教学之后才真正参与调度。
+        next_knowledge_sync = 0  # 控制台同步（2026-12-08 起：本地教材是缓存，正本在控制台）。
         failures = {'live': 0, 'backfill': 0, 'self': 0}
         last_success_at = None
         while not self.stop.is_set():
@@ -1322,6 +1363,15 @@ class Service:
                     next_inventory = now + 60
                     self.store.register_groups(self.transport.inventory(), time.time())
                     self.success('inventory', 'last_inventory_at')
+                if now >= next_knowledge_sync:
+                    next_knowledge_sync = now + max(5, self.config_seconds('knowledge_sync_seconds', 15))
+                    try:
+                        from . import knowledge_sync
+                        knowledge_sync.sync_once(self.home)
+                        from . import knowledge_tasks
+                        knowledge_tasks.run_once(self.home)
+                    except Exception as error:  # noqa: BLE001 - 同步/任务失败不许影响采集/回复
+                        self.error('knowledge_sync', error)
                 # Pick the most overdue scan so a struggling scan cannot starve the others.
                 self.ensure_self_channel()
                 self.sync_self_scan()
@@ -1659,6 +1709,10 @@ class Service:
                     reason = 'unsupported_sender'
                 elif int(message['create_time']) < self.store.meta('service_epoch_ms'):
                     reason = 'before_service_activation'
+                elif chat_id in send_denied_chats(self.store):
+                    # 这个会话平台不让发（外部群）。照旧入库（`ignored` 里查得到原话），
+                    # 但不再产事件：入队只会得到一条永远发不出去的回复 + 一条"没能发出去"的提醒。
+                    reason = 'send_denied_chat'
                 elif chat_id not in groups and not self_chat:
                     reason = 'not_joined_group'
                 fields = {'chat_id': message.get('chat_id'), 'parent_id': message.get('parent_id'),
@@ -1824,6 +1878,27 @@ class Service:
                 self.stop.wait(1)
             except Exception as error:
                 self.error('sender', error)
+                if outgoing and looks_like_send_denial(error):
+                    # 平台不让在这个会话发消息：重试无意义，且每次重试都会换一条提醒。
+                    # 记下会话（此后 details 直接判 `send_denied_chat`）+ 把本行收口成 dropped
+                    # （不产生待办：这条内容已经不可能发出，人要做的是"去群里手动回"）。
+                    try:
+                        chat_id = outgoing.get('chat_id') or ''
+                        first = self.mark_send_denied(chat_id, error)
+                        # 按会话收口（连当前这一行一起）：同群其它待发行同样永远发不出去。
+                        self.store.drop_chat_undeliverable(chat_id, time.time(), str(error))
+                        if first:
+                            self.notify_owner(
+                                '「%s」这个会话我发不出去（飞书侧拒绝：权限或租户策略）。'
+                                '以后这个群的消息我只记录、不再尝试回复，请你在飞书里手动回。'
+                                '要恢复自动回复：feishu-bridge chats --allow %s'
+                                % (self._chat_label(chat_id), chat_id),
+                                key='send-denied:%s' % chat_id)
+                    except Exception as bookkeeping_error:  # noqa: BLE001 - 记账失败不能打死发送线程
+                        logging.warning('send-denied bookkeeping failed row=%s %s',
+                                        outgoing.get('row_id'), bookkeeping_error)
+                    self.stop.wait(2)
+                    continue
                 if outgoing:
                     permanent = isinstance(error, TransportError) and not error.retryable and error.kind != 'authorization'
                     try:
@@ -2348,8 +2423,31 @@ class Service:
                       pending_approval=self._pending_approval_status(),
                       capabilities=self.capability_snapshot(),
                       control_channel='polling' if self_chat_ids(self.config) else 'unconfigured',
+                      send_denied_chats=sorted(send_denied_chats(self.store)),
                       teach_channel=self.teach_channel_status())
         atomic_json(self.home / 'status.json', health)
+
+    def mark_send_denied(self, chat_id, reason):
+        """记下「这个会话发不出去」；返回是否**第一次**记（决定要不要提醒人）。"""
+        if not isinstance(chat_id, str) or not chat_id.startswith('oc_'):
+            return False
+        denied = send_denied_chats(self.store)
+        if chat_id in denied:
+            return False
+        denied.add(chat_id)
+        self.store.set_meta(SEND_DENIED_KEY, sorted(denied))
+        logging.warning('send denied for chat %s：%s', chat_id, str(reason)[:200])
+        return True
+
+    def _chat_label(self, chat_id):
+        """会话叫什么：群册里查名字，查不到就退回 id（提醒里给人看，不猜）。"""
+        try:
+            for group in self.store.groups():
+                if group.get('chat_id') == chat_id:
+                    return group.get('name') or chat_id
+        except Exception:  # noqa: BLE001 - 只是取个名字
+            pass
+        return chat_id
 
     def notify_owner(self, body, key):
         """给本人私聊说一句：去重 + 每小时上限 + **绝不抛错**。
@@ -2466,6 +2564,12 @@ class Service:
                             # 只记日志不够：至少让状态文件里能看到"这一拍恢复了几个任务"。
                             logging.warning('recover_tasks: %d 个停滞任务已重新排队（已清 approval_mid）',
                                             recovered)
+                        try:
+                            stale = self.store.escalate_stale_work(time.time())
+                            if stale:
+                                logging.warning('escalate_stale_work: %d 个机器没接的活已改成留给人', stale)
+                        except Exception:  # noqa: BLE001 - 升级失败不能拖垮主循环
+                            logging.exception('escalate_stale_work failed; service continues')
                         self.expire_task_cards(time.time())
                         # 挂起期间不响：恢复后这一批会带着"晚了多少分钟"补发（见 remind.body_for）。
                         self.fire_reminders()

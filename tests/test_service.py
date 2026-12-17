@@ -8,8 +8,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bridge.store import reply_uuid
-from bridge.service import (MAX_SCAN_FAILURES, WINDOW_DEFAULT_MS, WINDOW_FLOOR_MS, WINDOW_GROWTH_SUCCESSES,
-                            Service, running_release, scan_bounds, self_chat_ids)
+from bridge.service import (MAX_SCAN_FAILURES, SEND_DENIED_KEY, WINDOW_DEFAULT_MS, WINDOW_FLOOR_MS,
+                            WINDOW_GROWTH_SUCCESSES, Service, looks_like_send_denial,
+                            running_release, scan_bounds, self_chat_ids, send_denied_chats)
 from bridge.transport import TransportError
 
 def _row(store, mid):
@@ -112,6 +113,21 @@ def queue_reply(service, mid='om_input', body='reply body', consumer='dsh-test')
         assert result.get('ok'), result
         return now
     raise AssertionError('message event was not claimable')
+
+
+class SendDenialRuleTests(unittest.TestCase):
+    """`looks_like_send_denial`：只认平台的原话，不把抖动当永久拒绝。"""
+
+    def test_platform_refusals_are_recognized(self):
+        for text in ('access denied for this operation; possible causes: missing scope',
+                     'Access Denied', 'permission denied: external chat'):
+            self.assertTrue(looks_like_send_denial(text), text)
+
+    def test_transient_errors_are_not_refusals(self):
+        for text in ('rate limited', 'Lark request timed out', 'network unreachable',
+                     'invalid receive_id', ''):
+            self.assertFalse(looks_like_send_denial(text), text)
+        self.assertFalse(looks_like_send_denial(None))
 
 
 class PipelineTests(unittest.TestCase):
@@ -822,6 +838,20 @@ class SelfChatTests(unittest.TestCase):
         message = self.run_details(service)
         self.assertEqual((message['state'], message['error']), ('ignored', 'own_message'))
 
+    def test_a_chat_recorded_as_send_denied_is_ignored_with_a_reason(self):
+        """记过的会话：消息照旧入库（查得到原话），但**不再产事件**。
+
+        否则每条都会变成一条永远发不出去的回复 + 一条"没能发出去"的提醒（2026-12-07 真机：
+        外部群里连着几条回执全部 access denied，主人那边一直弹同一个错）。
+        """
+        service = self.service(sender={'id': 'cli_bot', 'sender_type': 'app'})
+        service.store.set_meta(SEND_DENIED_KEY, ['oc_self'])
+        message = self.run_details(service)
+        self.assertEqual((message['state'], message['error']), ('ignored', 'send_denied_chat'))
+        queued = service.store.connection.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='message'").fetchone()[0]
+        self.assertEqual(queued, 0, '发不出去的会话不许再产事件')
+
     def test_other_bot_messages_are_processed_by_default(self):
         # 默认保持旧契约：sender_type=app 的消息照旧进分析队列（有人靠应用消息做集成）。
         service = self.service(config={'self_chat_ids': ['oc_self']},
@@ -1325,6 +1355,34 @@ class SenderKindCases(unittest.TestCase):
         self.assertTrue(self.drive(service, row_id, ('needs_attention',)))
         self.assertEqual(service.store.get_outbox(row_id)['state'], 'needs_attention')
         self.assertEqual(service.store.get_message('om_input')['state'], 'external_queued')
+
+    # --- 平台不让发（跨租户外部群）-------------------------------------
+    def test_send_denied_drops_the_row_and_remembers_the_chat(self):
+        """平台拒绝发送 = 环境事实：本行收口（不产生待办）、会话记进 meta、只提醒一次。"""
+        service = self.build()
+        # 夹具里的会话 id 是 'c'；真实会话一律 oc_…（记账只认这种形状，防脏值）。
+        service.store.connection.execute(
+            "UPDATE inbox SET chat_id='oc_external' WHERE id='om_input'")
+        service.store.connection.commit()
+        service.transport.reply_error = TransportError(
+            'access denied for this operation; possible causes: missing scope, '
+            'missing user authorization, or restricted by tenant policy', 'api')
+        row_id, _ = service.store.append_outbox('om_input', 'say', '收到')
+        # 同群还有一条排队的回复：它同样永远发不出去，要一起收口（否则会一直重试+一直提醒）
+        other_row, _ = service.store.append_outbox('om_input', 'say', '稍等')
+        self.assertTrue(self.drive(service, row_id, ('dropped',)))
+        self.assertEqual(service.store.get_message('om_input')['state'], 'completed')
+        self.assertEqual(send_denied_chats(service.store), {'oc_external'})
+        self.assertEqual(service.store.meta(SEND_DENIED_KEY), ['oc_external'])
+        self.assertEqual(service.store.get_outbox(other_row)['state'], 'dropped')
+
+    def test_send_denied_is_not_confused_with_rate_limit_or_timeout(self):
+        """限流/超时重试是有意义的：不许被当成"永久拒绝"而闭嘴。"""
+        service = self.build()
+        service.transport.reply_error = TransportError('rate limited', 'rate_limit')
+        row_id, _ = service.store.append_outbox('om_input', 'say', '收到')
+        self.assertTrue(self.drive(service, row_id, ('retry_wait',)))
+        self.assertEqual(send_denied_chats(service.store), set())
 
     # --- retract --------------------------------------------------------
     def test_retract_deletes_the_original_and_marks_it(self):

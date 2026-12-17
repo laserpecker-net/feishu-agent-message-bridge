@@ -37,6 +37,14 @@ def load_tasks_v11_tool():
     return module
 
 
+def load_tasks_v13_tool():
+    spec = importlib.util.spec_from_file_location(
+        'migrate_tasks_v13_tool', ROOT / 'tools' / 'migrate-tasks-v13.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def load_outbox_v12_tool():
     spec = importlib.util.spec_from_file_location(
         'migrate_outbox_v12', ROOT / 'tools' / 'migrate-outbox-v12.py')
@@ -578,6 +586,7 @@ class MigrationCases(unittest.TestCase):
             Store(self.path)
         self.assertIn('migrate-outbox-v12', str(caught.exception))
         self.assertEqual(load_outbox_v12_tool().main(['--db', str(self.path)]), 0)
+        self.assertEqual(load_tasks_v13_tool().main(['--db', str(self.path)]), 0)
         store = Store(self.path)
         try:
             self.assertEqual(store.get_outbox_by_inbox('m1')['state'], 'reply_verified')

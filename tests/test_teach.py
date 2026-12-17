@@ -182,13 +182,12 @@ class TeachLogTests(unittest.TestCase):
                                      'message_id': 'om_long2', 'at_ms': 1})
         self.assertFalse(teach.log_path(self.home).exists())
 
-    def test_more_than_max_entries_requires_explicit_revert(self):
+    def test_more_than_max_entries_no_longer_rejects(self):
+        # 2026-12-08 主人拍板：个人条目不设上限。满了只提醒，不再拒绝教学。
         for index in range(teach.MAX_ENTRIES):
             self.add(text='准则 %d' % index, mid='om_%d' % index)
-        with self.assertRaises(ValueError) as caught:
-            self.add(text='第 201 条', mid='om_over')
-        # 只教命令词，不让主人背条目号（条目号是内部 id，回执里才会出现）
-        self.assertIn('「忘掉」', str(caught.exception))
+        result = self.add(text='再多一条也不拦', mid='om_extra')
+        self.assertEqual(result['text'], '再多一条也不拦')
 
     def test_read_config_missing_is_disabled_and_corrupt_is_flagged(self):
         self.assertEqual(teach.read_config(self.home), {})

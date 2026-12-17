@@ -40,7 +40,7 @@ class FakeWorkbench:
     def prepare(self):
         pass
 
-    def run(self, prompt, *, task_id, requirement, session_id=None, stop=None):
+    def run(self, prompt, *, task_id, requirement, session_id=None, stop=None, needs=None):
         space = Path(self.cwd)
         artifacts = []
         for name, content in sorted(self.writes.items()):
@@ -84,7 +84,7 @@ class WorkerCase(unittest.TestCase):
             " VALUES ('om_origin','done',?,'oc_group','把表汇总','{}')", (NOW,))
         task = self.store.draft_task('oc_group', '把表汇总', NOW, origin_mid='om_origin',
                                      message_id='om_origin')
-        self.store.approve_task(task['id'], approval_mid='om_card', approval_kind='quoted',
+        self.store.approve_task(task['id'], approval_mid='om_card', approval_kind='quoted', needs=['local-files'],
                                 hints_text='做', now=NOW)
         return task['id']
 

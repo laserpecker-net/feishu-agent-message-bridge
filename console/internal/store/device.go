@@ -1,0 +1,163 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// CurrentRev 返回该人当前 rev（设备用来判断"我还有没有落后"）。
+func (s *Store) CurrentRev(ctx context.Context, owner string) (int64, error) {
+	var rev int64
+	err := s.pool.QueryRow(ctx,
+		`SELECT COALESCE((SELECT rev FROM owner_rev WHERE open_id = $1), 0)`, owner).Scan(&rev)
+	if err != nil {
+		return 0, fmt.Errorf("读 rev：%w", err)
+	}
+	return rev, nil
+}
+
+// ItemsSinceForDevice 是设备增量同步：只下发"已确认"的条目（private/shared），
+// 外加 rejected 墓碑（让机器把缓存里对应条目删掉）。pending 永不下发。
+func (s *Store) ItemsSinceForDevice(ctx context.Context, owner string, afterRev int64, limit int) ([]Item, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+itemColumns+` FROM item
+         WHERE owner_open_id = $1 AND rev > $2 AND state <> 'pending'
+         ORDER BY rev ASC LIMIT $3`, owner, afterRev, limit)
+	if err != nil {
+		return nil, fmt.Errorf("设备增量查询：%w", err)
+	}
+	defer rows.Close()
+	out := make([]Item, 0, limit)
+	for rows.Next() {
+		item, err := scanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *item)
+	}
+	return out, rows.Err()
+}
+
+// DeviceItem 是设备上报的一条内容（教材或候选）。
+type DeviceItem struct {
+	ClientRef  string
+	Kind       string
+	Expose     string
+	Name       string
+	Text       string
+	TextHash   string
+	State      string // private（聊天天教的）或 pending（挖出来的候选）
+	SourceJSON json.RawMessage
+	Origin     string
+}
+
+// UpsertDeviceItem 幂等写入一条上报：先按 (owner, client_ref) 判重，再按 (owner, text_hash) 判重。
+// 返回 (item, created, err)；created=false 表示"已经有了"，调用方不要重复计数。
+func (s *Store) UpsertDeviceItem(ctx context.Context, owner string, in DeviceItem, nowMS int64) (*Item, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("开上报事务：%w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if in.ClientRef != "" {
+		existing, err := getItemByClientRefTx(ctx, tx, owner, in.ClientRef)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return nil, false, err
+		}
+		if existing != nil {
+			return existing, false, nil
+		}
+	}
+	var existingID string
+	err = tx.QueryRow(ctx,
+		`SELECT id::text FROM item WHERE owner_open_id = $1 AND text_hash = $2 AND state <> 'rejected'`,
+		owner, in.TextHash).Scan(&existingID)
+	if err == nil {
+		item, getErr := scanItem(tx.QueryRow(ctx, `SELECT `+itemColumns+` FROM item WHERE id = $1::uuid`, existingID))
+		if getErr != nil {
+			return nil, false, getErr
+		}
+		return item, false, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, fmt.Errorf("按 text_hash 判重：%w", err)
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO owner_rev (open_id, rev) VALUES ($1, 0) ON CONFLICT (open_id) DO NOTHING`, owner); err != nil {
+		return nil, false, fmt.Errorf("确保 owner_rev：%w", err)
+	}
+	var rev int64
+	if err := tx.QueryRow(ctx,
+		`UPDATE owner_rev SET rev = rev + 1 WHERE open_id = $1 RETURNING rev`, owner).Scan(&rev); err != nil {
+		return nil, false, fmt.Errorf("推进 rev：%w", err)
+	}
+	source := in.SourceJSON
+	if len(source) == 0 {
+		source = json.RawMessage(`{}`)
+	}
+	var id string
+	err = tx.QueryRow(ctx,
+		`INSERT INTO item (id, owner_open_id, rev, kind, expose, name, text, text_hash, state,
+                           source_json, origin, client_ref, created_ms, updated_ms)
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)
+         RETURNING id::text`,
+		owner, rev, in.Kind, in.Expose, in.Name, in.Text, in.TextHash, in.State,
+		source, in.Origin, in.ClientRef, nowMS).Scan(&id)
+	if err != nil {
+		return nil, false, fmt.Errorf("写条目：%w", err)
+	}
+	item, err := scanItem(tx.QueryRow(ctx, `SELECT `+itemColumns+` FROM item WHERE id = $1::uuid`, id))
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, fmt.Errorf("提交上报事务：%w", err)
+	}
+	return item, true, nil
+}
+
+// GetItemByClientRef 按机器侧编号找条目（决策回写用）。
+func (s *Store) GetItemByClientRef(ctx context.Context, owner, clientRef string) (*Item, error) {
+	return getItemByClientRefTx(ctx, s.pool, owner, clientRef)
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func getItemByClientRefTx(ctx context.Context, q rowQuerier, owner, clientRef string) (*Item, error) {
+	row := q.QueryRow(ctx,
+		`SELECT `+itemColumns+` FROM item WHERE owner_open_id = $1 AND client_ref = $2`, owner, clientRef)
+	item, err := scanItem(row)
+	if errors.Is(err, ErrNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("按 client_ref 查条目：%w", err)
+	}
+	return item, nil
+}
+
+// UpsertMachine 记录一台机器的同步状态（capabilities 决定任务能派给谁）。
+func (s *Store) UpsertMachine(ctx context.Context, owner, label string, capabilities []string, nowMS int64) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO machine (open_id, label, capabilities, last_sync_ms, last_rev)
+         VALUES ($1, $2, $3, $4, (SELECT COALESCE(rev, 0) FROM owner_rev WHERE open_id = $1))
+         ON CONFLICT (open_id, label) DO UPDATE
+           SET capabilities = EXCLUDED.capabilities, last_sync_ms = EXCLUDED.last_sync_ms,
+               last_rev = EXCLUDED.last_rev`,
+		owner, label, capabilities, nowMS)
+	if err != nil {
+		return fmt.Errorf("写 machine：%w", err)
+	}
+	return nil
+}

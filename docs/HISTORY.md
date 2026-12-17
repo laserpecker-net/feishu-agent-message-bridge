@@ -1089,6 +1089,11 @@ origin 夹取），`sync_self_scan` 只负责"停用就清游标"；顺带把 `s
 
 消费者没回填状态时，桥**不替它写 done**：只有单步任务（第一句派活就答完）才收口成 done，多步任务中途的一步状态原样不动，交给停滞回收。理由：谎报做完了比显示"还在做"贵得多——前者会让本人以为活做完了，后者只是让账本多挂一会儿。写进 CONTRACTS 的"默认语义"。
 
+> **2026-12-07 修正**：上面这条"单步任务"当时指的是**已经派出去的活**；后来加了任务卡/审批线，
+> `open` 变成"等主人批"，而卡片任务把来源消息也挂成了自己的 `task_messages`，于是"回一句来源消息"
+> 被当成了"批准"，待批卡 1 秒内被收口成 `done`。判据与修法见文末
+> 「2026-12-07：待批卡被回话静默收口成 done」。**别照抄这条当现行规则**（现行规则在 `CONTRACTS.md`）。
+
 ### 15.4 判据（可复跑）
 
 ```bash
@@ -4200,3 +4205,598 @@ TEXT ⇒ 它是**隐式 rowid 表**，SQLite 的 `VACUUM` 会重排 rowid，"#12
 
 维护成本：**加设备后要重跑一次枚举**（新设备不在 dst 里，别人连不到它）；彻底免维护要等所有机器
 按 tag 重认证。
+
+## 2026-12-05：DSH 面板接入（panel 角色 + 让路 + task finish 产物）+ dsh-plugin 模块
+
+**背景**：DSH 那边做了一个网页插件，把 bridge 派来的活做成卡片：人在面板上「领取并开工」，
+在 DSH 会话里干完再回填飞书。它需要两样 bridge 原本没有的东西。
+
+### 1. panel 角色与「让路」（`bridge/store.py`）
+
+- 症状：面板靠文件监听 ~100ms 领活，但 headless 干活端是 5s 轮询，某些时刻会先领走；
+  为了让人有机会，面板只能先"占住"活（最多 2 条 × 5 分钟），这段时间机器干不了。
+- 修法：新增 `role='panel'`（能领 `work`）；`claim_events` 在**有在线面板**时对 `role='worker'` 让路
+  `PANEL_GRACE_SECONDS=120`。判据用现成的 `consumers.last_seen_at`（面板每 30s `events register` 一次当心跳），
+  `PANEL_LIVENESS_SECONDS=120` 之外视为离线，让路自动失效。
+- **一个判据的修正**：最初用 `created_at <= now-grace` 判断"新活"，结果「刚创建就被面板退回」的活也要等 120s。
+  改成 `attempts > 0 OR created_at <= now-grace`：**被领过又放回的二手活立刻可被 headless 接手**。
+- 判据（可复跑）：`pytest tests/test_role_routing.py -q`；真机：面板在线时造一条 work 事件，
+  观察 `dsh-worker` 是否等 ~120s 才领（2026-12-05 实测 124.8s）。
+
+### 2. `task finish` 与产物登记（`bridge/cli.py`、`bridge/store.py`、`bridge/workbench.py`）
+
+- 症状：面板交付只做了 `say`+`ack`，账本里的任务停在 `running`、`artifacts` 为空；
+  而 headless 干活端会写，于是同一个系统里"谁干的"有两种结局。
+- 修法：`task finish <id> [--state done|failed] [--artifacts-dir DIR]`：只做 running→done/failed
+  （重复调用 `changed:false`，绝不翻回已结束的任务）；给目录时扫产物并 `set_task_artifacts`。
+- 扫描器不复制：把 `Workbench._artifacts` 提成模块级 `collect_artifacts(space)`，干活端与 CLI 共用同一份。
+- 已收尾的任务也允许补登产物（崩溃后重放、先收尾后补产物的场景）。
+- 判据：`pytest tests/test_task_finish.py -q`；真机交付后 `task show` 能看到 `path/bytes/sha256`。
+
+### 3. 插件并入仓库（`dsh-plugin/`）
+
+- 面板插件是这整套系统的一块：bridge 负责收发与账本，DSH 提供工作空间，插件把两边接起来。
+- 插件只调 CLI + 只读账本，**不直接写状态库**；早期为补 `task finish` 缺口写的插件侧适配器，
+  在 bridge 有官方命令后**已删除**（按本仓"删除优先于保留"）。
+- 跨平台：客户端与系统无关；Host 半按 macOS / Linux-WSL2 两种 POSIX 系统实现——
+  `bridgeHome` 默认值按 `process.platform` 取（macOS `~/Library/Application Support/FeishuPersonalAgent`、
+  Linux `~/.feishu-personal-agent`），每条 CLI 调用显式带 `--home`，只读账本失败时退回 `events list`。
+- 教训（测试卫生）：给面板做端到端验证必须**显式指定一次性会话**；"当前打开的会话"可能就是主会话，
+  一次「领取并开工」会把测试任务开进主会话（cwd 被切走，交付后才恢复）。
+
+## 2026-12-05（晚）：dsh-plugin 走查修复（收尾顺序 / 静默降级 / 同一事实多个答案）
+
+**背景**：面板插件（`7e4b850`）交付后做了一次三轴走查（规范 / 规格 / 契约），39 条问题。
+最要命的不是"功能不通"——真机上它确实通了（`dsh-panel` claims=11 / acks=6）；要命的是
+**它能用但账本会说谎、失败不给信号**。
+
+### 1. 收尾顺序做反了（P0，`dsh-plugin/index.js` `report()`）
+
+- 症状：原实现是 `say → ack → task finish`。`task finish` 失败时事件已 done、任务仍 running：
+  话已经发给主人了，账本说没干完，而且谁都没法再收尾（事件不再回来、任务不再被派）。
+- 更正：bridge 的合同是 **① 入队 → ② 落账 → ③ ack**（`bridge/worker.py` 的 `_conclude`，原话
+  "顺序不能反"）。插件改成同一顺序；`finish` 失败就**不 ack**、保留条目让人重试
+  （`say` 的幂等键掺了正文摘要，改稿重发不会被当重放吞掉，这是同一轮修的第二处）。
+- 老 bridge 没有 `task finish` 时走兼容路径（识别 `invalid choice: 'finish'`），
+  交付照发、界面报 `finishUnsupported` 提示升级。
+
+### 2. 长活会被 `recover_tasks` 判死（P0）
+
+- 症状：bridge 每拍 `recover_tasks(now, max(回话超时, 1800))` 把 `updated_at` 停滞的 running 任务
+  翻回 open；headless 干活端有 60s 一次的保活线程，**面板没有**——面板开工 >30 分钟的活会被
+  翻回 open（再拍 blocked），之后 `task finish` 只认 running，静默 `changed:false`。
+- 修法：`working` 期间每 `keepAliveSeconds`（默认 600s）`task note` 一次刷 `updated_at`
+  （CLI 唯一写入口，代价是账本 steps 里多几条"保活"note，`docs/DETAIL.md` 已写明）。
+
+### 3. 静默降级（P1，这一批都是"看起来正常、其实什么都不做"）
+
+| 症状 | 修法 |
+|---|---|
+| 没人打开面板时，DSH 一启动就 `tick(true)` → 注册成 panel 并领走 2 条，bridge 让路 120s | presence 闸常开：`force` 只跳过早退，**不领活**；hold 期间也不领 |
+| `ack` 失败仍 `drop()` 本地记录 → 事件被自己独占 7200s，UI 显示"已被机器接走" | ack 失败先问桥上是否仍是我在租：是则保留并报错，否则才丢 |
+| `working` 租约到期直接丢记录 → `prevCwd` 永不回滚、`report` 报 `not-held` | 到期先还原 cwd 再丢，并在面板上说明 |
+| 注册/心跳失败完全静默（老 bridge 拒 `--role panel` 时永远 0 领取） | 错误进 `health.lastError`；客户端面板黄字直说"bridge 可能太旧" |
+| 退回一条 → `ids.some(recentlyReleased)` 否掉整轮，10 分钟不领新活 | 改成**单条**静默：只跳那一条 |
+| `testedWith` 不适配提示、`finishError` 只存在于接口 | 客户端显示"DSH 未适配"与交付警告 |
+
+### 4. 同一事实多个答案（规范）
+
+`README` 说 P1、`docs/DETAIL.md` 与 `locale/*.json` 说「P0 只读」、`package.json` 描述说 P0、
+`index.js`/`client.js` 头注释说还不会注入会话——五份说法。现在**正文只描述现状**，阶段叙述删掉；
+配置键**只有一处定义**（`cordis.patch.yml` 注释 + `normalizeConfig()`），README 不再复制第二张表
+（原来漏了 `bridgeBin / presenceMs / workRoot / taskSubdir / cwdMode` 五个键）。
+死配置 `autoDeliver` 与死路由 `POST /feishu-bridge/refresh` 直接删（"删除优先于保留"）；
+版本号改成只读 `package.json`（原来 `PLUGIN_VERSION` 与 `package.json` 各一份）。
+
+### 5. 与 DSH 升级解耦
+
+- `engines.dsh` 从 `">=0.2.2-rc.4 <0.3.0"` 改成**只写下限**：DSH 升级不会被插件挡住。
+- 路由注册逐条 try/catch、卸载钩子也 try/catch：单条失败不让插件炸宿主。
+- 只用公开服务 + 能力探测；`connection` 服务缺失时回 503（失败关闭，绝不放行未认证的本机路由）。
+
+### 6. 复审又抓到的两条 P1（都是这次修复自己带出来的回归）
+
+| 症状 | 修法 |
+|---|---|
+| `tick` 的 presence 闸把 `sweep`（看门狗）和 `keepAlive` 一起拦了：关了标签页 30 分钟后，在办的活照样被 `recover_tasks` 翻回 open | 看门狗与保活**脱离 presence 闸**：没人看页面时也跑（只是不领活、不读账本） |
+| `task finish` 对"任务已不在 running"给的是 **exit 0 + `changed:false` + `reason:not-running`**（不是 `state-refused`），原实现当成功 → 界面报"已完成"、账本停在 open、事件已 ack，变成没人收尾的孤立任务 | `changed:false` 且 state≠done 归为 **terminal**：照常 ack（重试也没用），但返回 `finishTerminal` + 真实状态，界面明说"账本没落" |
+
+顺手补的三处：`--artifacts-dir` 指向已删除目录时去掉参数重试一次（否则每次交付都永远 finish-failed）；
+状态持久化改成**以磁盘为基**再叠本次改动（另一个实例 ack 掉的条目不会被本进程内存"复活"）；
+"待办 0 条"分支也显示健康提示与交付警告（最该看到的那一次原本被丢掉）。
+
+### 7. 判据（可复跑，全部跑过）
+
+```bash
+node --check dsh-plugin/index.js && node --check dsh-plugin/client.js   # 语法
+(cd dsh-plugin && npm test)                                             # 23 passed（纯函数 + stub ctx 冒烟 + 收尾顺序合同 + presence 闸 + 保活 + 能力缺失）
+node --input-type=module -e "const m=await import('@local/dsh-feishu-bridge'); console.log(m.PLUGIN_VERSION, m.inject.length, typeof m.apply)"
+#   → 0.3.5 2 function（在 ~/.dsh/profiles/web 下跑，证明 profile 里的 link 解析得到新代码）
+/usr/bin/python3 -m pytest -q                                           # 全量（本仓既有测试）
+/usr/bin/python3 -m pytest tests/test_repo_hygiene.py -q                # 脱敏门禁
+grep -rn "autoDeliver\|feishu-bridge/refresh" dsh-plugin/               # 死配置/死路由零残留
+```
+
+- 面板本身：修复期间**没有重启宿主**。改文件不会**自动**重载（源码监听要 `hmr.root`，这套 profile
+  没开），所以"正在跑的面板"在修复全程仍是旧代码，改坏了也波及不到在用的会话；
+  真正上线走的是 profile 层热重载，见下一节。
+- stub ctx 冒烟测试**不碰真 bridge**（`bridgeCommand: ['/bin/false']` + 临时 `bridgeHome`），
+  不发飞书消息、不写 `~/.dsh` 以外的任何地方。
+
+### 教训
+
+1. **顺序是合同，但合同写在另一个进程的注释里**（`worker.py`）。跨模块抄一条纪律时，要抄到它的
+   原话和理由，否则"看起来都把活干完了"的两种实现会在账本里分成两种结局。
+2. **"失败可见"要一路做到浏览器**：接口返回 `finishError` 而 UI 只看 `ok`，等于没有这条语义。
+3. 走查发现的问题里，**一半是文档**。同一事实写五处，其中四处一定会错——先把"哪一处是唯一裁决"
+   （这次是 `cordis.patch.yml` + `normalizeConfig`）定下来，再删其余的。
+
+## 2026-12-05（深夜）：面板上线 —— 不重启宿主换成 0.3.5（HMR 的 profile 重载怎么用）
+
+**需求**：修复要上线，但不能重启 `dsh-web`（那会断掉所有会话）；用户明确要求"不影响工作台"。
+
+**结论：DSH 的 HMR 有两层，"没开 `hmr.root`"不等于"完全不能热更"。**
+读 `@deepseek-ai/dsh-hmr` 后确认（`dsh-hmr/lib/index.js`）：
+
+1. `Service.init` 里只要有 `profileContext`，就会 `watchConfig(profile.patchPath)` 与
+   `watchConfig(<profile>/package.json)`；这两条**与 `root`（源码监听）无关**。
+2. 触发后走 `reconcileProfile()`：`refresh()` 先比 `inputs`（bundles + patch 文件**内容**），
+   内容没变直接返回——所以只 `touch` 不改内容不会触发，必须真的改一个字符。
+3. 比对范围是 `profileRoots(profile.dir)`：profile 目录 **+ `node_modules` 下每个符号链接的真实目标**。
+   插件是 `link:` 装的，所以 `index.js` 在范围内；mtime 变了就 `evict()` 掉 ESM/CJS 缓存再重新
+   `import()` —— 新代码就地生效，失败会 rollback 回旧模块。
+4. 代价与边界：单条路由/插件重载是"卸载旧的 → 应用新的"，`ctx.effect` 的 disposer 会跑
+   （我们的 `dispose()` 会把 `reserved` 的活退回队列）。源码改完仍要"碰一下" patch 文件才触发。
+
+**做法（真机一次成功）**：备份 profile patch → 在 `~/.dsh/profiles/web/cordis.patch.yml` 末尾追加一段
+注释（顺带写清"插件配置只有包内那一份，这一层不要再写"）→ 6 秒后日志出现
+`[feishu-bridge] host half ready plugin=0.3.5 … keepAlive=600s`（`keepAlive=` 只有新代码打得出）。
+
+**判据（可复跑）**：
+
+```bash
+tail -n +N <DSH_HOME>/logs/web-stdout.log | grep "host half ready"   # 出现 plugin=0.3.5
+tail -n +N <DSH_HOME>/logs/web-stderr.log | grep -i error            # 0 行
+grep -c "dsh web: http" <DSH_HOME>/logs/web-stdout.log               # 没有新增行 = 宿主进程没换
+# 端到端：用日志里最新的 ?token= 换 cookie，再读同源路由
+curl -s -o /dev/null -c /tmp/jar "<base>/?token=<token>"
+curl -s -b /tmp/jar "<base>/feishu-bridge/status" | python3 -m json.tool | grep pluginVersion
+#   → "0.3.5"；health.registered=true；lastError=null；探测前后 bridge 账本 pending/leased=0
+```
+
+**回滚**（同样不重启）：还原 patch 备份（本次备份在 `~/.dsh/backups/`）或 `git checkout <旧提交> -- dsh-plugin`，
+再碰一下 patch 文件即生效。
+
+**教训**：
+
+1. 判断"能不能热更"要看具体机制的**监听对象**，不要从一个配置项（`hmr.root`）推断整个包的能力。
+2. 上线前先把"回滚动作"写成一条命令，并且回滚也走同一条热重载路径——这样它和上线一样便宜。
+3. 顺手把"这一层不该有插件配置"写进 profile patch 的注释：否则下一个照老 README 去删这行的人
+   会扑空（那行在包内 bundle patch 里）。
+
+## 2026-12-07：待批卡被"回了一句来源消息"静默收口成 done —— 批准链路整段失效
+
+**症状（主人原话）**：某个业务群里 bridge 一直"收不到信息"，DSH 插件面板上"任务卡片也没有"。
+
+**排查判据（两步就分开了两件独立的事）**：
+
+```bash
+H="$HOME/Library/Application Support/FeishuPersonalAgent"
+# ① 采集链路好不好：把群里 7 天真实消息逐条对 inbox（inbox 有 → 采到了；状态=ignored/error 写原因）
+#    → 4/4 人工 @本人 全部 collected+completed；今天那两条是 app(cli_…) 发的，error=bot_message
+# ② 有没有待批卡：批准队列只认 state='open'
+feishu-bridge task list --state open          # count=0
+feishu-bridge task show tsk_f5c82c16c2e7      # 卡 #26：state=done, approval_kind=null, attempts=0
+sqlite3 "$H/state.sqlite3" "select count(*) from events where kind='work' and state in ('pending','leased')"   # 0
+```
+
+**根因（`bridge/store.py:_append_step` 的"默认收口"）**：`draft_task` 建出来的是 `open`（等主人批），
+同时把来源消息挂进 `task_messages`；桥在 `events reply` 记账时按 `message_id` 找到这本账，命中
+`prior_steps == 0 and task['state'] == 'open'` → 判成"这句话就是整个活"→ 写 `done`。
+于是**卡片发出后约 1 秒就被收口**：`approval_queue` 只查 `open`，`批准 N` 一律回"没有这张待批的卡"，
+`approve_task` 永不执行 → `_enqueue_work` 永不跑 → 没有任何 `work` 事件 → DSH 面板永远空。
+无人能批 = 链条从中间断开，而每一步单独看都"成功"。
+
+受害卡（`approval_mid is null` 且 `created_at→updated_at` ≈ 1 秒的三张）：
+`#4`、`#5`（2026-11-18）、`#26`（2026-12-06，某业务群，金蝶 WebAPI 只读权限那张）。
+12-05 面板自检那批 16 张没事，因为它们是**先批准**（`open→running`）再回话的。
+
+**修法**：收口条件从 `task['state'] == 'open'` 改成 `== 'running'`——只有**批过的活**才吃
+"回一句就是干完"这条默认语义，`open` 一个字都不动（判据落在 `tests/test_tasks.py`：
+`test_a_pending_card_is_not_closed_by_the_reply_to_its_origin_message`；原来两条把错误行为钉住的用例
+改成"先批准再回话"）。
+
+**教训**：
+
+1. 同一个字段（`open`）在两次改动之间换了含义（"已派出的活" → "等主人批的卡"），而依赖它的旧分支
+   没人重读——**加状态机的一种新用法时，必须把读这个状态的每一处都过一遍**，numpy 式"顺手收口"
+   最容易漏。
+2. "回了一句群消息"和"主人批准"是两个动作，共用了同一条 `message_id → task` 的映射，
+   就等于让前者冒充后者。**权限判定不许借用业务归属的索引**。
+3. 这次也是"看起来全绿"：`task draft` rc=0、卡片发出去了、`done` 也是合法终态、面板没报错。
+   判据要问"**这条活现在谁能推进**"，而不是"每一步 rc 是否为 0"。
+
+**上线与判据（2026-12-07 10:23，真机）**：
+
+```bash
+python3 install.py --with-dsh-consumer --dsh-consumer dsh-main --dsh-workspace "$HOME/Documents"
+#   → release 3acb8014a88fe059，rc=0；bridge / dsh-consumer / dsh-worker 三个单元都 reloaded
+ps -o pid=,args= -p 12709                      # 跑的是 .../bin/feishu-bridge foreground
+readlink "$H/current"                          # releases/3acb8014a88fe059
+feishu-bridge doctor --assert                  # rc=0, verdict=ok,
+                                               # release_match installed=running=3acb8014a88fe059
+feishu-bridge task list --state open           # count=1（#26 tsk_f5c82c16c2e7，watchdog 12s 后仍 open）
+```
+
+重开 #26 的两个坑（写下来免得下次再踩）：`approval.is_expired` 只认 `created_at + 30 分钟`，
+**只改 state 会把一张 6 小时前的卡在下一次心跳里立刻判超时**（还会往群里发"这张卡过了 30 分钟没人点头"）；
+所以重开必须同时把 `created_at` 前移到本次重开时刻，并在账本里 `note` 一笔写明"重开 + 原因"。
+回滚：`feishu-bridge rollback --to 47263d65a08ebd13` → `feishu-bridge restart`（消费者跑 `current/`，跟着一起换）。
+
+## 2026-12-07（续）：面板也能批卡 —— "面板接收不到任务"其实是"卡从来不进面板"
+
+**症状**：主人说"dsh web 面板插件接收不到任务"。面板本身健康（`/feishu-bridge/status`：
+plugin 0.3.5、`registered/present=true`、schema 12），`events: []` —— 是**真的没料**。
+
+**判据**（三条一起看才分得清"面板坏了"和"没活"）：
+
+```bash
+curl -s -b <jar> http://127.0.0.1:8765/feishu-bridge/status | jq '{events, counts, health}'
+feishu-bridge task list --state open                    # 待批队列 0 条
+sqlite3 "$H/state.sqlite3" "select count(*) from events where kind='work' and created_at>strftime('%s','now','-3 hours')"   # 0
+```
+
+**根因不是 bug，是设计缺口**：面板只订阅 `kind='work'` 的 `pending/leased` 事件，
+而 work 事件只在**卡被批准**那一秒产生（`approve_task` → `_enqueue_work`）。审批卡只发飞书私聊，
+因此"等主人点头"这件事在面板上**完全不可见**：不批准 → 没有 work 事件 → 面板永远 0 条。
+看见的"没任务"和"卡没批"其实是同一件事的两面。
+
+**顺手澄清一个常被记错的口径**（主人原话："只要面板活着，执行任务就不会出现在飞书侧"）：
+不是"不会"，是**晚 120 秒**。`CONTRACTS.md` §角色路由写的是——面板在线时 headless worker
+只领 `attempts>0` 的二手活或 `created_at<=now-120s` 的新活；**120 秒后机器照样接手**，
+面板退回的活机器立刻接。判据：12-05 真机 event 486 的 `claimed_at - created_at = 124.5s`。
+
+**做法**（bridge `2c2f4ad70839bff7` + dsh-plugin 0.4.0）：
+
+1. bridge：`ApprovalKind` 增加 `'panel'`（结构化信号，不过 `approval.parse_answer` 的自然语言
+   三态判定——面板上没有"原话"）；顺带修掉"空原话会在 hints 里留 `{text:''}`"。
+2. 插件：账本快照增加 `approvals`（镜像 `Store.approval_queue`：`state='open'` + 无 `approval_mid`），
+   面板顶部显示"待批 N 条 · 在办 M 条"，每张卡两个按钮；`POST /feishu-bridge/approve` 先做形状校验
+   （`tsk_` 前缀 + approve/reject），**请求不对就 400、一次 CLI 都不起**。
+3. 失败分三种说清：`old-bridge`（老 release 没有 `--kind panel`，让人去飞书批）、`not-pending`
+   （已被批/拒/过期）、`cli-failed`。
+
+**真机验收（4 步全过）**：
+
+```
+造卡（card_no 29）→ /status approvals=[#29] pendingApproval=1
+POST /approve {decision:"approve"} → ok:true, state=running, approval_kind=panel,
+   approval_mid=panel:dsh-panel:<uuid>, executor=dsh-panel@<host>, hints=[]（没有假原话）
+→ work 事件 pending → 面板 3 秒内领走（state=leased consumer=dsh-panel phase=reserved）
+造卡（card_no 30）→ POST /approve {decision:"reject"} → state=cancelled，**没有 work 事件**
+清理：task cancel + events fail --permanent（用 dsh-panel 自己的 claim_token），面板归零
+```
+
+**踩到的坑**：`task reject` **没有** `--body-file` 参数（只有 approve/note 有正文），插件一开始
+照 approve 的样子多传了一个，被 argparse 直接拒掉 → 面板上"不做"按钮点了没反应。已修 + 用测试
+钉住（`assert.doesNotMatch(argv, /--body-file/)`）。教训同 §0：**两条路径长得像，参数表就不是同一张**。
+
+## 2026-12-07（晚）：面板上那句提示挂了一整晚 —— 一次性通知不该住在 lastError 里
+
+**症状**：主人问"面板上有个提示：租约到期还没交付……是什么意思？"
+
+**查清**：它指的是 `tsk_a38213e7b9e9`——我今天为验收"面板能批卡"造的**自检卡**。我批准后它派了
+`work` 事件，面板领走；**17:51:46 有人在面板上点了「开工」**（账本里有 `dsh-panel 开工：session=…`
+那一笔），于是面板把它当 `working` 持有、每 10 分钟 `task note` 保活一次，一直保到
+**19:51** 租约（`workLeaseSeconds=7200`）到期：交还队列、还原会话工作目录，并打出这句提示。
+
+**两个教训**：
+
+1. **验收卡用完必须立刻收口，别留在面板上给人看**。我留了一张写着"面板渲染自检"的卡，
+   主人看到就会去点——它既不产生价值，还会占住这个会话 2 小时。以后自检卡要么批准后立刻
+   `task cancel`，要么根本不在真面板上留（用 HTTP 走一遍即可）。
+2. **`lastError` 只该装"还没修好的故障"**。租约到期是一条**已经处理完**的事件通知
+   （活已交还、目录已还原），却写进了 `lastError`，而 `lastError` 只在"下一次领活成功"时清空
+   （`if (claimed > 0)`）——没有新活进来，它就一直挂在面板上，看起来像还有活卡着。
+
+**改法**（插件 0.4.1，热重载生效）：一次性通知进 `runtime.lastNotice = {text, at}`，
+`noticeVisible()` 给它 15 分钟存活期（到期自动不显示），界面上用普通色、与警告色的
+`lastError` 分开；领到新活时两者一起清。常驻故障（状态文件写不进、监听不可用、DSH 未适配）
+仍然走 `lastError`，该一直亮。
+
+判据：`node --test "test/*.test.js"` 30 条全绿（新增 `noticeVisible` 的四组边界）；
+热重载后 `/feishu-bridge/status` 的 `health.lastError` 与 `health.lastNotice` 均为 `null`，
+`counts` 全 0。
+
+## 2026-12-07（晚 · 续）：任务目录套娃 —— 锚点用了"会话当前 cwd"
+
+清上一节那张自检卡的残留时，在主人的**真实工作区**里看到了这个形状：
+
+```
+<ws>/.dsh-feishu-tasks/tsk_A/result.md
+<ws>/.dsh-feishu-tasks/tsk_A/.dsh-feishu-tasks/tsk_B/result.md
+```
+
+根因：`start()` 用「会话当前 cwd」当锚点（`join(prevCwd || workRoot(), cfg.taskSubdir, taskId)`），
+而 `cwdMode: taskSpace` 已经把 cwd 切进了任务目录——第二条活开工时，就把自己的任务目录建在了
+第一条的里面。**cwd 已经不是"工作区"了，就不能拿它当锚点。**
+
+修法（插件 0.4.2）：`taskSpaceBase(cwd, subdir)` 把 cwd 里最外层的 `<subdir>` 之后全部截掉，
+回到会话工作区根；session 模式的任务目录一律基于它。`prevCwd` 的**还原**语义不动（还原到开工前
+那一刻的目录是对的，用户可能自己在别处）。
+
+**教训**：凡是"从当前状态推出一个新位置"的地方，先问一句"这个状态本身是不是已经被同一段代码
+改过"——`cwdMode: taskSpace` 和"用 cwd 算 space"是同一段逻辑的两半，自己咬自己。
+
+## 2026-12-08：个人知识库控制台（kb-console）上线——正本上云、四档标记、双监听
+
+**背景**：教材只有本机 jsonl、候选散在 16 个文件、共享要敲 `teach share`，三个问题答不上来
+（我确认过什么 / 哪些共享了 / 哪些还没处理）。三轮设计讨论后落地一个前后端完整的服务。
+
+五个决定，连同代价一起记：
+
+1. **正本放服务器**（PG 库 `kb`），本机 jsonl 降级为缓存。代价：未共享的私人知识也离机，
+   云主机可见性纳入 CONTRACTS「个人知识库」一节；断网时仍可用旧缓存，但新确认的要等联网。
+2. **四档只做标记**：待确认 / 已确认·私有 / 已确认·共享 / 不入库；没有编辑、没有删除，
+   每次变化写一条 append-only 审计。原名与撤回都退化成"标记"，`teach rename` 删除。
+3. **不设个人条数上限**（主人拍板）：注入规模靠 prompt 预算约束，不靠库容量。
+4. **双监听**：公网 443 只开网页（飞书扫码登录），设备 API 只在 8080/8480 内网侧；
+   公网访问 `/v1/*` 直接 404。设备身份沿用 `(open_id,label)` 自报，不加 token，代价写进 CONTRACTS。
+5. **删除优先**：`teach share/unshare/shared` 与三个老脚本的**人用命令入口**全部删除，
+   写 KS 只剩控制台服务端一条路；抽取逻辑搬进机器侧执行器（`bridge/knowledge_extract.py`，与挖掘共用同一套
+   密钥/PII 闸门），三个 tools 模块降级成内部库（测试仍用，不再可当命令跑）。
+
+两条顺带处理的坑：
+
+- **证书续期**：控制台自己接管 80 端口只供 ACME 校验（其余 301 到 https），不装 nginx；
+  证书由 acme.sh 续期后自动重启服务。
+- **DNS 坏掉**：这台机器上用阿里云内网 DNS（`100.100.2.x` 那组）解析全超时，换公共 DNS 才通——
+  这类"能 ping 能连但域名全解析不了"的现象要在 doctor 里显式报，不要让人去猜。
+
+**判据**：`console/` 的 Go 测试（含 257 行跨语言语料逐行比对）、`tests/test_knowledge_sync.py`、
+全量 `pytest -q` 2407 passed；线上 `https://<域名>/healthz` 返回 `db_ok:true, ks_ok:true`。
+
+
+## 2026-12-08（续）：链接任务的两个 bug——lark-cli 的 JSON 外壳、以及 500 字上限
+
+第一次跑真实飞书文档任务，抽出来的"知识"是 `{"ok":true,"identity":"user","data":…` 这样的 JSON 结构，
+和文档毫不相干。两个 bug 叠在一起：
+
+1. **lark-cli 的 stdout 是 JSON 外壳**（`data.document.content` 才是 markdown），执行器却整段当正文切块。
+   修法：`bridge/knowledge_extract.parse_lark_output()` 解析并校验 `ok:true`；不是 JSON / ok:false 一律报可读错，
+   **绝不把报错文本当正文**。
+2. **切块 1200 字 > 单条 500 字上限**：设备接口按"正文超过 500 字（归一化后）"把每条都拒了，
+   而执行器只看了请求级 200 就标"完成 0 条"。修法：切块降到 460 字（重叠 60，硬切保证不超），
+   并且执行器读 `accepted/rejected`——全部被拒就报 failed 带原因，部分被拒写进 error 备注。
+
+3. **切块本身就不对**（主人 2026-12-08 直接指出）：一篇文档被切成十几段互不相干的片段，人还得自己拼。
+   改成**通读提炼**：`bridge/knowledge_digest.py` 把整篇交给模型，输出 3~8 条独立结论/核心逻辑/核心观点，
+   每条 ≤400 字并附 `source.url` 原文链接；凭证与调用复用挖掘链路那一份。
+4. **同步客户端把任务"抢"走了**：`sync_once` 每个 tick 都拉 `/v1/sync`，而接口顺手把任务标成已领，
+   真正处理任务的执行器再也拿不到。修法：同步请求带 `tasks=0`；任务领取改为原子（领走即写 `started_ms`，
+   同一任务不会被重复领；10 分钟未完成可重领）。
+
+教训（与 §0 同一条）：**"接口返回 200"不等于"数据进去了"**；跨进程写数据的地方必须回读自己的写入；
+**"顺手多做一件事"的接口会让另一个消费者永远拿不到数据**。
+
+
+## 2026-12-09：面板与 DSH 解耦——依赖收口到 compat.js，默认不占会话
+
+**为什么改**：主人两条要求——① 飞书任务不能污染正在用的会话（比如日报项目那个会话）；
+② 面板不能依赖 DSH 的版本/内部代码，升级时别把自己搞坏。
+
+1. **依赖收口**：所有 DSH 服务调用搬进 `dsh-plugin/compat.js`（会话注入、工作目录、Agent 查找、
+   工作区注册）。每个能力先探测再用，缺了返回 `unsupported`；`index.js` 只调它的窄接口。
+2. **默认零污染**：`sessionWork: false` —— 面板不预领事件、`start` 直接拒绝、客户端不渲染「开工」按钮；
+   批准后由 `dsh-worker` 在独立目录执行。需要在会话里一起干时显式打开 `sessionWork: true`。
+3. **版本探测不再说谎**：探不到版本时显示「宿主版本未知」并**不算已适配**（旧逻辑把 unknown 当通过）。
+4. **升级冒烟工具**：`tools/dsh-compat-smoke.sh <版本>` 在隔离 prefix/home/端口里装目标版本、link 面板、
+   起一次 web，判据是 `host half ready` + 五个注入服务名仍在文档里。2026-12-09 实测
+   `0.2.2-rc.5`：面板加载成功、依赖面完整。
+
+### 2026-12-09（续）：飞书任务归到 `feishu-bridge-worker` 工作区
+
+- bridge `worker.work_root` 改为 `~/feishu-work/feishu-bridge-worker`，面板 `workRootMode: bridge` 同根；
+- 插件启动时用 `compat.ensureWorkspace()` 幂等登记该工作区（实测 DSH `workspaceRegistry.create(path, {name})`
+  是位置参数签名；对象签名会抛 "path must be of type string"）；
+- 登记失败不阻断面板，只在健康提示里写一句；注册记录在 DSH 自己的 `~/.dsh/storages/workspace.json`（插件不直接写）。
+
+### 2026-12-09：事故复盘——用错 `workspaceRegistry.create` 签名，把 GUI 工作区列表搞崩
+
+**发生了什么**：我在面板里"自动登记 feishu-bridge-worker 工作区"时，凭猜测调用
+`workspaceRegistry.create({path, name})`，被拒后又退回 `create(path, {name})`——这次调用成功了，
+但把 `title` 写成了**对象**（`{"name": ...}`）。DSH 的工作区记录里 `title` 必须是字符串，
+客户端渲染工作区列表时因此崩掉，GUI 只剩一个会话可用。
+
+**根因**：我没有先查文档/先在隔离环境验证 API 签名，而是"失败就换一种试"，并且在写入前
+没有校验返回记录的形状。正确签名（DSH `docs/subsystems/workspace.zh.md`）是
+`create(path, title?)`：位置参数、path 字符串、title 字符串；返回 `{id, record, host}`。
+
+**修复**：① 坏记录已改回字符串 title（另一会话先修，我随后复查 `bad title records: []`）；
+② compat 只按文档签名调用，写前校验 `record.title` 是字符串，形状不对就放弃、**绝不换签名再猜**；
+③ 用**隔离环境**（独立 DSH_HOME + 独立端口的探针插件）实测签名与返回形状后才重新打开自动登记；
+④ 加了三条回归单测（签名位置参数、复用路径、形状不对必须放弃）。
+
+**教训（写进纪律）**：对外部 API 做写操作前，先在隔离实例里跑通并贴出证据；
+"换一种调用方式再试"等于在生产上做实验。
+
+## 2026-12-09（续）：面板退化为"三动作"，执行交给人在会话里做
+
+主人拍板：面板只需要"看任务 + 复制任务信息 + 拒绝执行 + 不予处理"，不在会话里开工。
+落地：
+
+1. 面板新增 `lite` 模式（**默认开**）：不领活、不注入会话、不切 cwd、不写宿主存储
+   （宿主依赖面只剩同源路由与槽位；升级风险≈0）；60 秒无动作默认"不予处理"（仅 UI 收起；
+   只在页面可见时计时）。
+2. 桥新增两条命令（都带测试）：
+   - `events claim --event <id>`：精确领取指定事件，不受面板宽限约束；
+   - `task decline <id>`：一条事务完成"取消 + 回话 + 关事件"，幂等 + 同群 10 分钟节流。
+3. 真机验证：面板渲染三按钮与倒计时 → 点「拒绝执行」→ 账本 cancelled、steps 有记录、
+   work 事件关闭、飞书 DM 收到"现在不太方便"。
+
+## 2026-12-09（续）：能力边界——边界内默认给 worker，边界外留给人
+
+主人两条决定：① **能力不明确 = 边界外**（不默认派给 worker）；② 允许 worker 退回，但必须先自证没动任何东西。
+
+1. 账本 schema v13：`tasks.needs`（能力标签）、`events.scope`（谁能领）。迁移脚本
+   `tools/migrate-tasks-v13.py`（VACUUM INTO 备份、BEGIN IMMEDIATE、失败回滚），已真机迁移。
+2. 路由只有一处实现：`Store.scope_for_needs`——needs 非空且全部在能力清单内才 `worker`，
+   否则 `owner`；`claim_events` 对 worker 角色过滤 owner 组；人工 `claim --event` 不受限。
+3. worker 超纲可 `task release` 退回（自证必填），退回写边界记忆 `worker-boundary.jsonl`，
+   供之后起草任务卡时参考；任务卡协议新增 `needs` 字段（拿不准就留空 = 边界外）。
+4. 面板 lite 只显示 owner 组（留给人）的活；被 worker 领走的边界内活不出现在面板里。
+
+### 2026-12-09（续）：边界记忆喂回起草提示词
+
+`task release` 写下的 `worker-boundary.jsonl` 现在会被读进群消息的起草提示词：只取
+`needs` 与截断后的原因（不带标题/任务 id），最多 8 条；文件缺失或坏行静默跳过，
+记忆是加分项，不许拖垮起草。有了这一层，同一类活第二次就会被标成边界外、直接留给人。
+
+## 2026-12-09（续）：圆桌复审后的修复（边界 fail-open、面板 schema 漂移、复制包死路）
+
+第三轮圆桌（回归 / 红队 / 产品运维）发现的问题，逐条修掉：
+
+1. **插件 schema 常量停在 12**（v13 后面板静默退化：待批卡空、scope 过滤失效）→ 常量改 13，
+   加跨语言测试盯住两边一致。
+2. **未知能力标签 fail-open**：`normalize_needs` 先丢未知标签再判边界，`['docs','magic']` 曾被判
+   worker → 改成先看原始标签，未知一律 owner；补混合标签回归测试。
+3. **复制包第②步是死路**：`events reply` 只接 message 事件 → 改成
+   `events claim --event` → `events say --chat` → `task finish` → `events ack` 四步。
+4. **事件定位只认 attempt=1**：重试过的任务，decline 关错事件、release 复活旧事件 → 统一改
+   "取该任务最新 work 事件"；重派前先收口遗留 pending/leased 事件。
+5. **重派绕过边界**：`_enqueue_work` 默认 scope=worker → 改成 scope 缺省时按任务 needs 现算；
+   `owner_direct`（主人自己的令）保留"没标 needs 也派给 worker"的例外。
+6. **release 语义**：needs 用 json 解析后合并（之前把 JSON 字符串当归一化输入，原有标签全丢）；
+   只允许 `running` 退回（避免未批任务变 blocked 死账）。
+7. **迁移默认值**：`events.scope` 默认改 `owner`，迁移时把遗留 pending/leased work 事件收成
+   owner；v12 也进下界门禁（必须先跑 `tools/migrate-tasks-v13.py`，不会静默就地升级）。
+8. **拒绝措辞与回执**：任务取消是永久的，默认话术改成"这条我先不办了"；面板按
+   `message_queued` 区分"已回话/没回话"；飞书批准回执不再一律说"推到开始干了"。
+9. **边界记忆去注入面**：提示词只喂 `needs` 类别枚举，不再喂自由文本 reason。
+
+## 2026-12-09（续）：圆桌高优先级修复——owner 组生命周期、卡住升级、网关授权
+
+1. **owner 组不是停滞**：`recover_tasks` 跳过 owner 组（留给人做的活没人开工是预期状态），
+   只回收 worker 组；否则主人批过、准备自己做一会的活 30 分钟后会被翻回 open、卡片过点作废。
+2. **worker 组卡住升级给人**：服务心跳新增 `escalate_stale_work`（默认 30 分钟）——机器一直
+   没接的活改成 owner、账本记一笔、回群里说"机器没接上，留给我本人"，面板随即能看到。
+3. **网关授权绑定本人消息**：`/v1/tasks/{id}/approve|reject` 的 mid 必须是本人在 inbox 里的
+   真实消息（`sender_id == target_open_id`）；共享 gateway token 不再等于主人的批准权。
+4. **scope 过滤扩到 panel 角色**；精确领取 `--event` 仍是主人接手通道。
+5. **doctor 新增队列体检**：`worker_work_backlog`（机器该干却积压，超 30 分钟 fail）、
+   `owner_work_backlog`（留给人的活最老多久）。
+
+## 2026-12-10：worker 加固开始——批准锁、文档分层、复制链路真机验收
+
+主人拍板三条建议后当天完成：
+
+1. **批准三道锁**（网关）：mid 必须是本人消息、必须 30 分钟内、**一条消息只能批一张卡**；
+   `kind=owner_direct` 只准本机 CLI，网关拒绝（它是绕过派单名单的后门）。
+2. **文档分层**：`CONTRACTS.md` 把"派单策略（已强制）"与"执行权限（未收紧）"分成两节，
+   写明当前 worker 与 bridge 同用户、能读凭证、能出网——不再把两件事混叫"能力边界"。
+3. **复制链路真机验收**：自聊 fixture 走完 `claim → say → task finish → ack`，任务 done、
+   产物有 path/bytes/sha256、飞书收到回话；随后清理测试数据（无孤儿行）。
+4. 复制模板补一句：`claim_token` 在命令 stdout，前面那行日志是 stderr，忽略即可。
+5. 下一步（未做）：needs 工具包、sandbox-exec 笼子（禁读凭证/只放行模型端点）、空间快照比对。
+
+### 2026-12-10（续）：按 needs 发工具包 + worker 文件笼子（网络隔离留待代理/pf）
+
+1. **needs→工具包**：`local-files`/`tests` 的活关 `tool-web`；`docs`/`report`/`code` 保留；
+   空/未知 needs 一律关（拿不准就别让它上网取数）。
+2. **文件笼子**：worker 跑 `dsh headless` 时用 `sandbox-exec` 包住，禁读
+   `<home>/{config.json,gateway-token,miner.env,installation.json}`、`~/.ssh`、`~/.aws`；
+   开关 `worker.sandbox`（默认开），缺 `sandbox-exec` 时自检失败（不静默降级）。
+3. **真机验证**：fixture 任务在笼子里跑完（run 目录有 `sandbox.sb`、产物正常）；
+   手工 smoke 验证钥匙文件读不到、`state.sqlite3` 与 node 正常。
+4. **网络出口没做**：实测 macOS seatbelt 的 `network-outbound` 只接受 `*`/`localhost`，
+   写具体 IP 直接报错——"只准连模型端点"不能靠 sandbox-exec，得用本地代理或 pf，另行排期。
+
+## 2026-12-17：任务调度全链路走查——"卡一直挂着"不是一处 bug，是五处状态机接缝
+
+**症状**：主人说任务调度"总是出问题"。只读账本显示 12-16 批的 `tsk_27435…` 从 11:21 建账、
+11:37 面板批准，到 12-17 10:00 仍 `running`：没有 pending/leased work 事件，面板"待办 0 条"，
+`doctor` 也不报；`executor` 写着 `dsh-panel`，实际领取的 consumer 是 `dsh-manual`。同一天
+`dsh-worker` 空闲，所有模型起草的任务卡 `needs=[]`，永远落在 owner 组。
+
+按「识别 → 分发 → 领取 → 执行/收尾」四段走查，确认根因不是单点：
+
+1. **识别→分发的 `needs` 被静默丢弃（P0）**：`consumer_safety.normalize_task_card()` /
+   `normalize_direct_work()` 的返回体没有 `needs`，模型按 prompt 写的 `['local-files','code']`
+   到不了 `task draft`；所有卡都变 owner，worker 永远领不到；`direct_work` 的
+   `production/browser/...` 边界外标签被丢掉后，反而命中 `owner_direct` 空 needs 例外派给 worker。
+   同时 `Store.normalize_needs()` 在落库前剥掉未知标签：`['docs','magic']` 存成 `['docs']`，
+   批准后 fail-open 给 worker。
+2. **回收/升级/过期三连击（P1）**：服务心跳顺序是 `recover_tasks → escalate_stale_work →
+   expire_task_cards`。已批准、worker 还没领的 pending 事件被 `recover_tasks` 先翻回 open，
+   `escalate` 再把事件改 owner，`expire_cards` 按最初的 `created_at` 立刻把卡作废成
+   `cancelled`（还发"机器没接上"+"卡片过期"两条矛盾消息）。已领后进程失联的任务，`recover`
+   又不关旧 work 事件，重批后出现两条可领事件（旧 attempt 还能被并发领走）。`escalate`
+   还会对已取消任务的遗留事件升级并回群。
+3. **终态与事件脱节（P1）**：`task finish` 只认 `running`、`task cancel` 只改任务；两者都不关
+   work 事件，终态任务长期挂着可领事件。worker 退回 `blocked` 后，面板 lite「复制=接手」先
+   ack 了事件、再跑 `task finish` 返回 `changed:false`——人工做完却结不了案。
+4. **人工接手后的隐形在办（P1）**：`take` ack 事件后任务仍 `running`，面板只列 pending/leased
+   事件，任务立刻从界面消失；`recover_tasks` 又因最新事件 `scope=owner` 永久跳过；`doctor`
+   只看事件积压，所以一条 running 23 小时的任务也能 verdict=ok。
+5. **识别旁路**：`task_context` 引用终态任务重开为 `open` 时不清 `approval_mid/approval_kind`，
+   `approval_queue` 要求 `approval_mid IS NULL`，重开的卡既不在待批队列也没 work 事件；
+   取消的任务也能被一次引用回复复活。消费者 `_append_step` 允许把 open/blocked 直接写成
+   running，且多步回复会给 `attempts+1`，把 `max_attempts=3` 的预算提前烧完。
+6. **投递失败丢结论（P1）**：worker `_report` 入队失败时先把任务置 `failed`，事件回 pending；
+   30 秒后重领时 `handle` 看到非 running 就当 stale ack，已生成的 `result.json` 永不补发。
+7. **面板侧**：lite 仍常驻注册 panel/心跳，worker 每次白让路 120s；`take` 先 claim 后 copy，
+   copy 失败时事件已 done/卡片消失；`take` 用 7200s 租约，ack 失败会锁两小时；taken 文案漏
+   `events register`；`claimableIds` 不复刻 scope 过滤，非 lite 面板对 owner 事件空转。
+
+**改法（按 AGENTS §0：改实现，不叠兼容层）**
+
+- `consumer_safety`：`normalize_task_card`/`normalize_direct_work` 保留并校验 `needs`（未知标签
+  原样保留；形状坏 → 卡按空处理、direct 整张丢弃并进 `dropped`；容忍模型写在对象外层）。
+- `Store.normalize_needs`：只做小写/去重/限长，**保留未知标签**；`scope_for_needs` 继续按未知=owner。
+  `boundary.load_boundary_notes` 只把 `KNOWN_NEEDS` 喂回提示词，未知不进持久记忆。
+- 回收状态机：`recover_tasks` 跳过 owner 与 pending worker，只回收 worker 已领/事件已收口的；
+  回收时 `close_task_work_events` 收口全部旧事件；重开卡的 TTL 从 `updated_at` 起算。
+  `escalate_stale_work` 只升级仍 running 的任务，终态遗留事件直接收口。
+- 终态收口：`task finish` 接受 `running`/`blocked` 并默认关事件，新增 `--keep-event` 给面板
+  `report`（保持 say → finish → ack）；`task cancel` 拒绝 done/failed、关全部事件；`decline`/
+  `redispatch`/`expire`/`recover` 共用 `Store.close_task_work_events`。
+- 状态机：`set_task_state('open')` 清 `approval_mid/approval_kind`；`task_context` 不再复活
+  `cancelled`；`_append_step` 不再累加 `attempts`；`task draft` 对同一 `origin_mid` 返回 duplicate。
+- worker：`_report` 失败保持 running、记 note、事件重试补发；只有事件重试到 dead 才落 failed；
+  `Worker.run` 接住 `sqlite3.Error`；启动日志打印真实 `work_root`。
+- 网关/重派：`gateway approve`、service `重试`、`redispatch_blocked` 统一传
+  `boundary.worker_capabilities(config)`（CLI 入口原本就传）。
+- 面板：lite 不再常驻注册/心跳（`take` 前按需注册）；`take` 用 ≤120s 短租约，ack 失败立刻
+  `events fail --retry-delay 0`；taken 文案补 `events register`，非 taken 的 finish 带
+  `--keep-event`；`report` 的 finish 带 `--keep-event`（老 bridge 报未知参数时自动退回旧
+  finish）；`alreadyTaken` 不再复用"已收口"文案；lite 不写 `executor`（只有
+  `lite:false+sessionWork:true` 才写 `dsh-panel@host`）；
+  `claimableIds` 跳过 `scope='owner'`；直读失败走 CLI 兜底时补映射 `scope`；worker 离线提示区分
+  lite 的"边界内自动活"。
+- 可见性：`doctor` 新增 `orphan_running_tasks`（running 但无 pending/leased work 事件，提示
+  `task finish`）；`_work_backlog` 只读查询该集合。
+
+**判据**
+
+- `/usr/bin/python3 -m pytest -q`：**2488 passed, 1 skipped**（2026-12-17 10:42）；
+- `cd dsh-plugin && node --test "test/*.test.js"`：**68 pass**（含新增的 scope、lite 不注册、
+  old-bridge `--keep-event` 回退、复制文案断言）；
+- 新增 `tests/test_task_scheduling_audit.py`：恢复后单可领事件、recover→escalate→expire 不误作废、
+  终态 escalate 不升级、orphan_running、draft 幂等、引用重开/取消不复活；
+- 现场只读复核（未改生产库）：`tsk_27435…` 仍是 running + 0 pending/leased work，`_work_backlog`
+  现在报 `orphan_running=1`；`dsh-panel` 仍是 14/7/7 累计值（历史 panel 先领后退 7 次，当前无
+  活跃租约）；`event 526 dead / 527 attention pending` 是 12-15 一次回复失败的三条记录，归并后
+  面板显示 1 件。
+
+**没有做/仍存在的**
+
+- 桥侧修复只在工作树，**尚未发布 release、未重启桥**；当前生产仍跑 `ed043de3…`。发布后先重启
+  桥/worker，再热重载面板（面板复制文案里的 `--keep-event` 需要新桥；`report` 已兼容旧桥）。
+- `tsk_27435…` 是真实仍在进行的人工任务，没有替主人收尾；需要时 `feishu-bridge task finish
+  tsk_27435a4bd70b --body-file -`（发布后可用）或发版后由面板收尾。
+- attention 栏每来源只加载 5 条：超过 5 条时 `total` 按已加载行归并会偏小，ref 也只保留上限内；
+  权威清单是 `feishu-bridge attention list`。
+- `sessionWork:true` 旧模式只能领 `scope='worker'` 的事件，owner 任务请走 lite「复制=接手」。
+- 交接/复制文案仍是"先 take 后 copy"：clipboard 被浏览器拦截时事件已收口，当前只在界面报错，
+  没有自动重试复制（下一步可把 copy 放到 take 前或用 Retry 状态）。
+- worker 网络出口、OS 级读隔离、设备 API 自报 header 等既有架构项未在本轮处理。

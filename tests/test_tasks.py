@@ -87,16 +87,54 @@ class TaskLedgerTests(unittest.TestCase):
         self.assertEqual(ledger['steps'][0]['note'], '读完 1/3')
         self.assertEqual([item['path'] for item in ledger['artifacts']], ['/tmp/a.xlsx'])
 
+    def test_continuation_steps_do_not_burn_dispatch_attempts(self):
+        """2026-12-17 回归：多步回复曾把 attempts+1，blocked 后「重试」会被误判试满。"""
+        now = time.time()
+        self.queue_message('om_1', now)
+        task = self.store.draft_task('oc_a', '多步活', now, message_id='om_1')
+        self.store.approve_task(task['id'], approval_mid='om_card', approval_kind='command',
+                                hints_text='做', now=now + 1)
+        self.assertEqual(self.store.get_task(task['id'])['attempts'], 1)
+        event = self.claim(now + 2)
+        self.store.complete_external_reply(
+            'dsh-main', event['id'], now + 3, '第一步', 'u' * 40,
+            claim_token=event['claim_token'], task={'state': 'running', 'note': '第一步'})
+        self.assertEqual(self.store.get_task(task['id'])['attempts'], 1,
+                         '继续一步不是新一轮派活，不能烧重试预算')
+
     def test_a_single_step_task_is_closed_by_the_only_reply_it_gets(self):
         now = time.time()
         self.queue_message('om_1', now)
         task = self.store.draft_task('oc_a', '一句话的活', now, message_id='om_1')
+        # 先由主人批准（open→running）：只有批过的活才吃"回一句就是干完了"这条默认语义。
+        self.store.approve_task(task['id'], approval_mid='om_card_reply',
+                                approval_kind='quoted', hints_text='做', now=now + 1)
         event = self.claim(now + 2)
         self.store.complete_external_reply('dsh-main', event['id'], now + 3, '好了', 'u' * 40,
                                            claim_token=event['claim_token'])
         ledger = self.store.get_task(task['id'])
         self.assertEqual(ledger['state'], 'done')
         self.assertEqual([step['outcome'] for step in ledger['steps']], ['sent'])
+
+    def test_a_pending_card_is_not_closed_by_the_reply_to_its_origin_message(self):
+        # 2026-12-06 真机 #26（某个业务群）：卡片建账（open，等主人批）之后，桥把"已回来源消息"
+        # 这一步记账时顺手把卡收口成 done —— 之后 `批准 26` 一律回"没有这张待批的卡"，
+        # 永远不派 work 事件，DSH 面板上也就永远没有这张卡（#4/#5 同因，2026-11-18）。
+        now = time.time()
+        self.queue_message('om_1', now)
+        task = self.store.draft_task('oc_a', '要你点头的活', now, message_id='om_1')
+        event = self.claim(now + 2)
+        self.store.complete_external_reply('dsh-main', event['id'], now + 3, '我先看一眼', 'u' * 40,
+                                           claim_token=event['claim_token'])
+        ledger = self.store.get_task(task['id'])
+        self.assertEqual(ledger['state'], 'open')
+        self.assertEqual([step['outcome'] for step in ledger['steps']], ['sent'])
+        self.assertEqual([item['id'] for item in self.store.approval_queue()], [task['id']])
+        # 批了才派活：work 事件是批准这一步的产物，不是"回了句话"的产物。
+        result = self.store.approve_task(task['id'], approval_mid='om_card_reply',
+                                         approval_kind='quoted', hints_text='做', now=now + 4)
+        self.assertTrue(result['applied'])
+        self.assertIsNotNone(result.get('work_event_id'))
 
     def test_a_later_step_without_a_report_leaves_the_state_alone(self):
         # 桥不替消费者猜"做完了"：多步任务中途一步没有回填，就保持原状态等回收。
@@ -145,6 +183,9 @@ class TaskLedgerTests(unittest.TestCase):
         now = time.time()
         self.queue_message('om_1', now)
         task = self.store.draft_task('oc_a', 't', now, message_id='om_1')
+        # 先批准成 running：这条用例测的是"脏字段被丢掉"，不是"待批卡能不能被回话收口"。
+        self.store.approve_task(task['id'], approval_mid='om_card_reply',
+                                approval_kind='quoted', hints_text='做', now=now + 1)
         event = self.claim(now + 2)
         result = self.store.complete_external_reply(
             'dsh-main', event['id'], now + 3, '好了', 'u' * 40, claim_token=event['claim_token'],

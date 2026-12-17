@@ -16,6 +16,7 @@ import time
 from .store import Store, reply_uuid
 from . import help as help_manual
 from . import hold as hold_switch
+from . import workbench as workbench_module
 from . import claim
 from . import memory
 from . import shared_teach
@@ -613,6 +614,54 @@ def _bots(home, argv):
                       'restart_required': changed}, ensure_ascii=False, indent=2))
 
 
+def _chats(home, argv):
+    """哪些会话「发不出去」（平台拒绝以本人身份发送）——以及怎么解除。
+
+    这条记录不写在 config.json：它不是人的意愿，而是 bridge 观测到的平台事实
+    （2026-12-07：跨租户外部群里发送被拒，内部群全部正常）。所以只能 list / allow，
+    没有 block——"block" 是平台自己做的，人不该假装能替它做。
+    """
+    from .service import SEND_DENIED_KEY, send_denied_chats
+
+    parser = argparse.ArgumentParser(prog='feishu-bridge chats',
+                                     description='查看「发送被平台拒绝」的会话，以及解除标记')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--list', action='store_true', help='列出这些会话（默认动作）')
+    group.add_argument('--allow', metavar='CHAT_ID',
+                       help='解除某个会话的标记（飞书侧权限放开之后用）')
+    args = parser.parse_args(argv)
+    home = Path(home)
+    database = home / 'state.sqlite3'
+    if not database.exists():
+        raise SystemExit('未找到状态库 %s；请先运行 install.py' % database)
+    store = Store(str(database))
+    try:
+        if args.allow:
+            wanted = str(args.allow).strip()
+            if not wanted.startswith('oc_'):
+                raise SystemExit('--allow 只认 oc_ 开头的会话 id：%s' % wanted)
+            denied = send_denied_chats(store)
+            changed = wanted in denied
+            denied.discard(wanted)
+            if changed:
+                store.set_meta(SEND_DENIED_KEY, sorted(denied))
+            print(json.dumps({'chat_id': wanted, 'changed': changed,
+                              'send_denied_chats': sorted(denied)}, ensure_ascii=False, indent=2))
+            return 0 if changed else 1
+        rows = []
+        names = {group.get('chat_id'): group.get('name')
+                 for group in store.groups() if group.get('chat_id')}
+        for chat_id in sorted(send_denied_chats(store)):
+            rows.append({'chat_id': chat_id, 'name': names.get(chat_id) or ''})
+        print(json.dumps({'count': len(rows), 'send_denied_chats': rows,
+                          'note': '这些会话的消息仍会入库（ignored/send_denied_chat），但不再自动回复；'
+                                  '解除用 `feishu-bridge chats --allow <chat_id>`'},
+                         ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        store.close()
+
+
 def _pause_resume(home, command):
     config_path = Path(home) / 'config.json'
     if not config_path.exists():
@@ -764,6 +813,26 @@ def _task(home, argv):
     show.add_argument('task_id')
     cancel = actions.add_parser('cancel', help='叫停一个任务（state=cancelled，历史保留）')
     cancel.add_argument('task_id')
+    decline = actions.add_parser(
+        'decline', help='拒绝执行：取消任务 + 回一句"现在不方便" + 关掉对应事件（一条命令闭环）')
+    decline.add_argument('task_id')
+    decline.add_argument('--reason', default='', help='为什么拒绝（记进账本 steps，不发给群里）')
+    decline.add_argument('--message-file', default=None,
+                         help='回给群里的原话（默认一句"现在不太方便，晚点我再看。"）')
+    decline.add_argument('--no-notify', action='store_true', help='只取消、不回话')
+    decline.add_argument('--quiet-seconds', type=float, default=600.0,
+                         help='同一个群多久内最多发一条"不方便"（默认 600 秒；0 表示不节流）')
+    decline.add_argument('--chat', default=None, help='覆盖回话目标（默认任务来源会话）')
+    release = actions.add_parser(
+        'release', help='干活端退回：这活超出能力（要求自证没动任何东西；退回后只留给人）')
+    release.add_argument('task_id')
+    release.add_argument('--reason', required=True, help='一句原因（会回给群里，进账本）')
+    release.add_argument('--needs', default='',
+                         help='能力标签，逗号分隔（如 external-login,browser）；会进能力边界记忆')
+    release.add_argument('--no-actions-taken', dest='no_actions_taken', action='store_true',
+                         required=True, help='自证：退回前没动任何东西（必填）')
+    release.add_argument('--message-file', default=None, help='回给群里的原话（可空）')
+    release.add_argument('--chat', default=None, help='覆盖回话目标（默认任务来源会话）')
     draft = actions.add_parser('draft', help='起草一张任务卡：建账（open）+ 私聊发给本人等批准')
     draft.add_argument('--chat', required=True, help='这张活是在哪个会话提出来的（oc_ 开头）')
     draft.add_argument('--origin-mid', required=True, help='哪条消息提出来的（审计用）')
@@ -780,7 +849,9 @@ def _task(home, argv):
     approve.add_argument('task_id')
     approve.add_argument('--mid', required=True, help='主人那条批准消息的 id（审计 + 幂等键）')
     approve.add_argument('--kind', required=True, choices=list(Store.APPROVAL_KINDS),
-                         help='批准方式：quoted=引用回复，unique_pending=当时只有一张待批，command=私聊发「批准」')
+                         help='批准方式：quoted=引用回复，unique_pending=当时只有一张待批，'
+                              'command=私聊发「批准」，owner_direct=主人自己的写活，'
+                              'panel=DSH 面板上点批准（结构化信号，不过自然语言判定）')
     approve.add_argument('--executor', default=None, help='谁去干（S3a 的干活端填）')
     approve.add_argument('--body-file', default='-', help='主人原话；默认 stdin')
     reject = actions.add_parser('reject', help='主人不批：open→cancelled（历史保留）')
@@ -789,6 +860,15 @@ def _task(home, argv):
     note = actions.add_parser('note', help='在账本上记一笔（不推进状态）')
     note.add_argument('task_id')
     note.add_argument('--body-file', default='-', help='要记的话；默认 stdin')
+    finish = actions.add_parser('finish', help='把在办的任务收尾（running/blocked→done/failed；面板/人工用）')
+    finish.add_argument('task_id')
+    finish.add_argument('--state', default='done', choices=['done', 'failed'],
+                        help='收尾状态：done（默认）或 failed')
+    finish.add_argument('--body-file', default='-', help='收尾说明；默认 stdin（可空）')
+    finish.add_argument('--artifacts-dir', default=None, metavar='DIR',
+                        help='产物目录：收尾时扫这个目录，把产物清单（相对路径/字节数/sha256）登记进账本')
+    finish.add_argument('--keep-event', action='store_true',
+                        help='不关闭该任务的 work 事件（面板 report 随后还要 events ack 时用）')
     expire = actions.add_parser('expire', help='把过点没批的卡作废（open→cancelled），并回群说一句')
     expire.add_argument('--ttl-minutes', type=float,
                         default=approval.CARD_TTL_SECONDS / 60.0,
@@ -815,16 +895,29 @@ def _task(home, argv):
                 raise SystemExit('没有这个任务：%s' % args.task_id)
             print(json.dumps(_task_view(task), ensure_ascii=False, indent=2))
         elif args.action == 'cancel':
-            task = store.set_task_state(args.task_id, 'cancelled', now)
-            if task is None:
+            current = store.get_task(args.task_id)
+            if current is None:
                 raise SystemExit('没有这个任务：%s' % args.task_id)
+            if current.get('state') in ('done', 'failed'):
+                raise SystemExit('任务已经结束了（当前：%s），不能取消：%s'
+                                 % (current.get('state'), args.task_id))
+            task = (current if current.get('state') == 'cancelled'
+                    else store.set_task_state(args.task_id, 'cancelled', now))
+            # 终态任务不该再挂着可领的 work 事件；cancel 与 decline 都要把事件一起收口。
+            store.close_task_work_events(args.task_id, now, 'task cancelled by operator')
             print(json.dumps(_task_view(task), ensure_ascii=False, indent=2))
+        elif args.action == 'decline':
+            return _task_decline(home, store, args, now)
+        elif args.action == 'release':
+            return _task_release(home, store, args, now)
         elif args.action == 'draft':
             return _task_draft(home, store, args, now)
         elif args.action == 'direct':
             return _task_direct(home, store, args, now)
         elif args.action in ('approve', 'reject', 'note'):
             return _task_decide(home, store, args, now)
+        elif args.action == 'finish':
+            return _task_finish(home, store, args, now)
         elif args.action == 'expire':
             return _task_expire(home, store, args, now)
     except ValueError as error:
@@ -857,6 +950,13 @@ def _task_draft(home, store, args, now):
                          '{"summary","why_me","steps":[...],"touches":[...],"done_when"}')
     if not isinstance(payload, dict):
         raise SystemExit('task draft 正文必须是 JSON 对象')
+    # 同一条来源消息只建一张卡：消费进程崩溃在"建账之后、回执落盘之前"时重放，
+    # 不能再发第二张卡、让同一件事在待批队列里出现两遍（direct 已有同样的幂等门）。
+    existing = store.task_for_origin(args.origin_mid)
+    if existing is not None:
+        print(json.dumps({'ok': True, 'duplicate': True, 'task': _task_view(existing)},
+                         ensure_ascii=False, indent=2))
+        return 0
     title = args.title if isinstance(args.title, str) and args.title.strip() else payload.get('summary')
     # 先"试渲染"一次（不带卡号）把卡片能不能写下来定死：写不成就不许落账（计划 §2.1）。
     # 卡号印在卡上（2026-12-02），而卡号只有建账之后才有，所以顺序是"试渲染 → 建账 → 带号重渲染"。
@@ -869,7 +969,8 @@ def _task_draft(home, store, args, now):
                          ensure_ascii=False, indent=2))
         return 2
     task = store.draft_task(args.chat, title, now, origin_mid=args.origin_mid,
-                            message_id=args.origin_mid)
+                            message_id=args.origin_mid,
+                            needs=payload.get('needs'))
     card = _numbered_card(approval, store, task, summary=payload.get('summary'),
                           why_me=payload.get('why_me'), steps=payload.get('steps'),
                           touches=payload.get('touches'), done_when=payload.get('done_when'),
@@ -951,7 +1052,8 @@ def _task_direct(home, store, args, now):
         print(json.dumps({'ok': False, 'error': str(error), 'stage': 'render'},
                          ensure_ascii=False, indent=2))
         return 2
-    task = store.draft_task(args.chat, title, now, origin_mid=args.origin_mid, message_id=None)
+    task = store.draft_task(args.chat, title, now, origin_mid=args.origin_mid, message_id=None,
+                            needs=payload.get('needs'))
     card = _numbered_card(approval, store, task, summary=payload.get('summary'),
                           why_me=payload.get('why_me') or '你自己下的令，不用再问你一遍。',
                           steps=payload.get('steps'), touches=touches, done_when=done_when,
@@ -960,7 +1062,8 @@ def _task_direct(home, store, args, now):
     original_text = ' '.join(str(source.get('text') or '').split())[:2000]
     result = store.approve_task(task['id'], approval_mid=args.origin_mid,
                                 approval_kind='owner_direct', hints_text=original_text,
-                                now=now)
+                                capabilities=_worker_capabilities(config),
+                                needs=payload.get('needs'), now=now)
     if not result.get('ok'):
         store.set_task_state(task['id'], 'cancelled', now)
         print(json.dumps({'ok': False, 'stage': 'approve', 'error': '批准没落账，任务已作废'},
@@ -981,11 +1084,79 @@ def _task_direct(home, store, args, now):
     return 0
 
 
+def _task_finish(home, store, args, now):
+    """把在办的任务收尾成 done/failed（面板交付、或人工接手后收尾）。
+
+    认 ``running`` 与 ``blocked`` → ``done/failed``：被干活端拦住/退回给人的活（blocked）
+    人工做完后必须能结案；已完成/已取消的任务不会被一次迟到的调用翻回来
+    （``Store.set_task_state`` 也守着同一条），重复调用返回 ``changed: false``。
+
+    ``--keep-event`` 给面板的 ``report`` 用：它还要在同一事件上 ``events ack``，所以不能
+    在 finish 里先把事件状态改成 done。其它调用默认把该任务遗留的 pending/leased work
+    事件一起收口，避免终态任务和可领事件长期并存（2026-12-17 走查）。
+
+    ``--artifacts-dir`` 可选：给了就扫这个目录，把产物清单登记进账本（与干活端用同一个扫描器）。
+    已经收尾过的任务也允许补登产物——崩溃后重放、或先收尾后补产物的场景都要能走。
+    """
+    text = _read_maybe_empty(args.body_file, 'task finish')
+    task = store.get_task(args.task_id)
+    if task is None:
+        raise SystemExit('没有这个任务：%s' % args.task_id)
+    changed = False
+    if task.get('state') in ('running', 'blocked'):
+        updated = store.set_task_state(args.task_id, args.state, now)
+        if updated is None:
+            print(json.dumps({'ok': False, 'error': 'state-refused', 'task': args.task_id},
+                             ensure_ascii=False, indent=2))
+            return 1
+        changed = True
+    note = (text or '').strip()
+    if note:
+        store.note_task(args.task_id, note, now)
+    artifacts_summary = None
+    if args.artifacts_dir:
+        directory = Path(args.artifacts_dir).expanduser()
+        if not directory.is_dir():
+            raise SystemExit('--artifacts-dir 不是目录：%s' % directory)
+        artifacts, truncated, skipped = workbench_module.collect_artifacts(directory)
+        store.set_task_artifacts(args.task_id, artifacts, now)
+        artifacts_summary = {'count': len(artifacts), 'truncated': bool(truncated),
+                             'skipped_links': int(skipped)}
+    updated = store.get_task(args.task_id)
+    events_closed = 0
+    if not getattr(args, 'keep_event', False) and updated.get('state') in ('done', 'failed'):
+        events_closed = store.close_task_work_events(args.task_id, now,
+                                                      'task finish: %s' % args.state)
+    payload = {'ok': True, 'changed': changed, 'state': updated.get('state'),
+               'events_closed': events_closed, 'task': _task_view(updated)}
+    if not changed:
+        payload['reason'] = 'not-running'
+    if artifacts_summary is not None:
+        payload['artifacts'] = artifacts_summary
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _task_decide(home, store, args, now):
     """approve / reject / note 三条写账动作：参数校验在这里，语义在 store 与 approval。"""
     from . import approval
 
     if args.action == 'approve':
+        if args.kind == 'panel':
+            # 面板上的「批准」是**结构化信号**（人点了按钮），不是一句自然语言：
+            # 再过一遍 `parse_answer` 只会把空的 stdin 判成 ask_again、把面板挡住。
+            # 所以这一档不问自然语言，也不往 hints 里塞"原话"（面板上没有原话）；
+            # 审计靠 approval_kind='panel' 回答"他是怎么批的"。
+            text = _read_maybe_empty(args.body_file, 'task approve')
+            result = store.approve_task(args.task_id, approval_mid=args.mid, approval_kind=args.kind,
+                                        capabilities=_worker_capabilities(_optional_config(home)),
+                                        hints_text=text.strip(), now=now, executor=args.executor)
+            if result['task'] is None:
+                raise SystemExit('没有这个任务：%s' % args.task_id)
+            print(json.dumps({'ok': result['ok'], 'applied': result['applied'],
+                              'duplicate': result['duplicate'], 'task': _task_view(result['task'])},
+                             ensure_ascii=False, indent=2))
+            return 0 if result['ok'] else 4
         text = _read_maybe_empty(args.body_file, 'task approve')
         verdict, hints = approval.parse_answer(text)
         if verdict != 'approve':
@@ -994,6 +1165,7 @@ def _task_decide(home, store, args, now):
                              ensure_ascii=False, indent=2))
             return 4
         result = store.approve_task(args.task_id, approval_mid=args.mid, approval_kind=args.kind,
+                                    capabilities=_worker_capabilities(_optional_config(home)),
                                     hints_text=hints, now=now, executor=args.executor)
         if result['task'] is None:
             raise SystemExit('没有这个任务：%s' % args.task_id)
@@ -1014,6 +1186,63 @@ def _task_decide(home, store, args, now):
     if task is None:
         raise SystemExit('没有这个任务：%s' % args.task_id)
     print(json.dumps(_task_view(task), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _worker_capabilities(config):
+    """worker 的能力清单（实现只有一份：bridge.boundary）。"""
+    from .boundary import worker_capabilities
+    return worker_capabilities(config)
+
+
+def _optional_config(home):
+    """读配置但**不因缺失而退出**：批准/退回这类账本动作不该依赖 config.json 存在。"""
+    try:
+        return _load_config(home)
+    except SystemExit:
+        return {}
+
+
+def _task_release(home, store, args, now):
+    """干活端退回：超出能力边界 → 退回队列（只留给人）+ 回一句 + 记边界记忆。"""
+    from .reply import owner_name_at, render_reply
+
+    body = None
+    if args.message_file:
+        raw = _read_reply_body(args.message_file, 'task release')
+        body = render_reply(raw.strip(), _load_config(home).get('signature'),
+                            owner=owner_name_at(home))
+    needs = [item.strip() for item in str(args.needs or '').split(',') if item.strip()]
+    try:
+        result = store.release_to_owner(args.task_id, now, reason=args.reason, needs=needs,
+                                        message=body, no_actions_taken=args.no_actions_taken,
+                                        chat_override=args.chat)
+    except LookupError:
+        raise SystemExit('没有这个任务：%s' % args.task_id)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _task_decline(home, store, args, now):
+    """拒绝执行：一条命令里做完"取消 + 回话 + 关事件"（三件事拆开一定会出现半成品）。"""
+    from .reply import owner_name_at, render_reply
+
+    body = None
+    if not args.no_notify:
+        raw = ''
+        if args.message_file:
+            raw = _read_reply_body(args.message_file, 'task decline')
+        body = render_reply((raw or '现在不太方便，晚点我再看。').strip(),
+                            _load_config(home).get('signature'),
+                            owner=owner_name_at(home))
+    try:
+        result = store.decline_task(args.task_id, now, reason=args.reason, notify=not args.no_notify,
+                                    quiet_seconds=max(0.0, args.quiet_seconds),
+                                    message=body, chat_override=args.chat)
+    except LookupError:
+        raise SystemExit('没有这个任务：%s' % args.task_id)
+    result['task'] = _task_view(store.get_task(args.task_id))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1202,329 +1431,8 @@ def _manual(argv):
     return 0
 
 
-# --- 共享教材（KS）：CLI 侧（F-08）------------------------------------------------
-#
-# 这一段的职责只有"人机交互与退出码"：真正的 HTTP 调用在 bridge/shared_teach.py，
-# 教材解析在 bridge/teach.py。为什么单独放：KS 的失败语义（重试/熔断/停用）已经有两处
-# 实现了，CLI 再各写一遍就会变成三处。命令失败一律只给三种退出码（PROTOCOL §10）：
-# 0 成功 / 2 参数与配置错 / 4 与 KS 交互失败。不加新码。
-
-def _teach_pending_path(home):
-    """分享失败的待重放队列（``teach_pending.jsonl``，0600，一行一个请求体）。"""
-    return Path(home) / 'teach_pending.jsonl'
-
-
-def _cli_fail(message, code):
-    """把原因写到 stderr 后按协议退出码退出（透传 ``SystemExit`` 让进程真的带码）。"""
-    print(message, file=sys.stderr)
-    raise SystemExit(code)
-
-
-def _append_teach_pending(home, payload):
-    path = _teach_pending_path(home)
-    line = json.dumps({'created_ms': int(time.time() * 1000), 'attempts': 0,
-                       'payload': payload}, ensure_ascii=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-    try:
-        os.write(handle, (line + '\n').encode('utf-8'))
-    finally:
-        os.close(handle)
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-
-
-def _read_teach_pending(home):
-    try:
-        text = _teach_pending_path(home).read_text(encoding='utf-8')
-    except OSError:
-        return []
-    items = []
-    for raw in text.splitlines():
-        if not raw.strip():
-            continue
-        try:
-            item = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(item, dict) and isinstance(item.get('payload'), dict):
-            items.append(item)
-    return items
-
-
-def _rewrite_teach_pending(home, items):
-    path = _teach_pending_path(home)
-    if not items:
-        try:
-            path.unlink()
-        except OSError:
-            pass
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name('.%s.%s.tmp' % (path.name, os.getpid()))
-    temp.write_text('\n'.join(json.dumps(item, ensure_ascii=False) for item in items) + '\n',
-                    encoding='utf-8')
-    temp.chmod(0o600)
-    temp.replace(path)
-
-
-def _parse_source_option(raw):
-    """``--source feishu_doc:<ref>:"<标题>":<url>`` → ``{kind, ref, title, url}``。"""
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    kind, sep, rest = text.partition(':')
-    if not sep or not kind or not rest:
-        raise ValueError('--source 格式应为 feishu_doc:<ref>:"<标题>":<url>（标题与链接可省）')
-    ref, title, url = rest, '', ''
-    if ':"' in rest:
-        ref, _, tail = rest.partition(':"')
-        title, _, tail = tail.partition('"')
-        url = tail[1:] if tail.startswith(':') else ''
-    source = {'kind': kind, 'ref': ref}
-    if title:
-        source['title'] = title
-    if url:
-        source['url'] = url
-    return source
-
-
-def _source_summary(source):
-    if not isinstance(source, dict) or not source:
-        return ''
-    parts = [str(source.get('kind') or '')]
-    if source.get('ref'):
-        parts.append('ref=%s' % source['ref'])
-    if source.get('title'):
-        parts.append('《%s》' % source['title'])
-    if source.get('url'):
-        parts.append(str(source['url']))
-    return ' · '.join(part for part in parts if part)
-
-
-def _share_request_payload(entry, *, scope, expose, name, source):
-    payload = {'scope': scope, 'kind': entry.get('kind'), 'text': entry.get('text'),
-               'name': name, 'expose': expose, 'confidence': 1.0}
-    if source:
-        payload['source'] = source
-    return payload
-
-
-def _finish_share(home, result, pending_payload):
-    state = result.get('state')
-    if state == 'ok':
-        if result.get('deduped'):
-            print('已存在 %s（owner=%s），未重复创建'
-                  % (result.get('id'), result.get('owner_name') or '未知'))
-        else:
-            print('已共享：%s' % result.get('id'))
-        return 0
-    if state == 'disabled':
-        _cli_fail('共享教材没启用：%s'
-                  % (result.get('detail') or 'config.json 里没有 knowledge.enabled=true'), 2)
-    if result.get('local_reject'):
-        # 参数问题，不是网络问题：重放同 payload 永远 400，所以不落 pending（exit 2）。
-        _cli_fail('分享参数不合法（本地拒绝，不会写入重放队列）：%s'
-                  % (result.get('detail') or result.get('error_code')), 2)
-    if pending_payload:
-        _append_teach_pending(home, pending_payload)
-        _cli_fail('分享失败（%s）：请求已写入 %s；KS/隧道恢复后运行 '
-                  'feishu-bridge teach share --replay 重放'
-                  % (result.get('error_code') or state, _teach_pending_path(home)), 4)
-    _cli_fail('分享失败（%s）' % (result.get('error_code') or state), 4)
-
-
-def _teach_share_entry(home, args):
-    from . import teach as teach_log
-    from teach_tokens import normalize
-
-    if getattr(args, 'replay', False):
-        return _teach_share_replay(home)
-    if not args.entry_id:
-        _cli_fail('用法：feishu-bridge teach share <名称或编号> --scope company '
-                  '[--source …] [--make-say] [--i-know] [--yes]；重放用 --replay', 2)
-
-    entry_id = teach_log.live_entry_id(home, args.entry_id)
-    entry = teach_log.find_entry(home, entry_id) if entry_id else None
-    if not entry:
-        _cli_fail('没有这条教材（或已经撤回）：%s；用 feishu-bridge teach list 看现有条目'
-                  % args.entry_id, 2)
-
-    local_expose = entry.get('expose') or teach_log.DEFAULT_EXPOSE.get(entry.get('kind'), 'say')
-    expose = 'know' if getattr(args, 'i_know', False) else 'say'
-    if local_expose == 'know' and expose == 'say' and not getattr(args, 'make_say', False):
-        _cli_fail('这条教材本地是「只能自己知道」（expose=know）：要按「可原样说出」共享，'
-                  '必须加 --make-say（会先把全文打给你确认）。', 2)
-
-    text = normalize(entry.get('text') or '')
-    if not text:
-        _cli_fail('这条教材正文是空的，无法共享', 2)
-    if len(text) > 500:
-        _cli_fail('教材正文超过 500 字（归一化后 %d 字）：KS 只收 500 字以内，先精简再分享'
-                  % len(text), 2)
-    name = teach_log.normalize_name(entry.get('name') or teach_log.auto_name(entry.get('text')))
-    name = (name or text[:12])[:16]
-
-    scope = (args.scope or 'company')
-    if scope != 'company':
-        _cli_fail('v1 只支持 --scope company（读授权是 v2 的事）', 2)
-    try:
-        source = _parse_source_option(getattr(args, 'source', None))
-    except ValueError as error:
-        _cli_fail(str(error), 2)
-    # 发送前本地校验（SPEC §5.4）：不合法就按参数错误退出 2，**不进重放队列**——
-    # 同 payload 重放一辈子都是 400，队列里会养一条永远发不出去的毒行。
-    problems = shared_teach.validate_share_request(
-        text=text, name=name, kind=entry.get('kind'), scope=scope, expose=expose,
-        source=source)
-    if problems:
-        _cli_fail('分享参数不合法（本地拒绝，不会写入重放队列）：%s' % '；'.join(problems), 2)
-
-    print('将共享到公司库（白名单内的成员可见）：')
-    print('· 正文：%s' % text)
-    print('· 类型：%s · 可见档：%s · scope：%s'
-          % (teach_log.KIND_LABEL.get(entry.get('kind'), entry.get('kind')),
-             teach_log.EXPOSE_LABEL.get(expose, expose), scope))
-    print('· 来源：%s' % (_source_summary(source) or '（未填；KS 里会显示「共享教材」）'))
-    if local_expose == 'know' and expose == 'say':
-        print('· 注意：--make-say 只影响共享出去的那一份；本地条目仍然是「只能自己知道」。')
-    if not getattr(args, 'yes', False):
-        if not sys.stdin.isatty():
-            _cli_fail('非交互终端必须显式加 --yes：分享会让内容离机，不能靠默认动作发生', 2)
-        answer = input('确认共享？[y/N] ')
-        if answer.strip().lower() not in ('y', 'yes'):
-            print('已取消，没有共享任何内容。')
-            return 0
-
-    cfg = shared_teach.config(home)
-    result = shared_teach.share_teaching(
-        home, kind=entry.get('kind'), text=text, name=name, scope=scope, expose=expose,
-        source=source,
-        client_req_id=shared_teach.make_client_req_id(cfg.get('open_id'), 'share', entry['id']))
-    pending = _share_request_payload(entry, scope=scope, expose=expose, name=name, source=source)
-    pending['text'] = text
-    return _finish_share(home, result, pending)
-
-
-def _teach_share_replay(home):
-    """重放 ``teach_pending.jsonl``：成功的删行，失败的留行；同文重放由 KS 幂等去重。"""
-    items = _read_teach_pending(home)
-    if not items:
-        print('没有待重放的分享（%s 不存在或为空）。' % _teach_pending_path(home))
-        return 0
-    remaining = []
-    for item in items:
-        payload = dict(item.get('payload') or {})
-        result = shared_teach.share_teaching(
-            home, kind=payload.get('kind'), text=payload.get('text'),
-            name=payload.get('name'), scope=payload.get('scope') or 'company',
-            expose=payload.get('expose') or 'say', source=payload.get('source'))
-        if result.get('state') == 'ok':
-            print('重放成功：%s%s' % (result.get('id'),
-                                      '（已存在）' if result.get('deduped') else ''))
-            continue
-        if result.get('state') == 'disabled':
-            _cli_fail('共享教材没启用，无法重放：%s'
-                      % (result.get('detail') or 'config.json 缺 knowledge.enabled=true'), 2)
-        if result.get('local_reject'):
-            # 参数不合法（老版本写进来的毒行）：重放永远 400，直接丢弃并说明。
-            print('丢弃不可重放的请求（本地校验失败）：%s'
-                  % (result.get('detail') or result.get('error_code')))
-            continue
-        item['attempts'] = int(item.get('attempts') or 0) + 1
-        item['last_error'] = result.get('error_code') or result.get('state')
-        remaining.append(item)
-    _rewrite_teach_pending(home, remaining)
-    if remaining:
-        _cli_fail('还有 %d 条没重放成功（原因见 %s 的 last_error）' % (len(remaining),
-                                                              _teach_pending_path(home)), 4)
-    print('已全部重放完成。')
-    return 0
-
-
-def _teach_unshare(home, args):
-    teaching_id = str(getattr(args, 'teaching_id', '') or '').strip()
-    if teaching_id.startswith('ks:'):
-        teaching_id = teaching_id[3:]
-    if not teaching_id.startswith('k-'):
-        _cli_fail('unshare 要 KS 条目 id（k-…）：本地编号 t-… 不是共享 id，'
-                  '用 feishu-bridge teach shared list 查共享条目', 2)
-    print('将撤回共享条目：%s（任一人可撤，撤销即时生效）' % teaching_id)
-    if not getattr(args, 'yes', False):
-        if not sys.stdin.isatty():
-            _cli_fail('非交互终端必须加 --yes', 2)
-        answer = input('确认撤回？[y/N] ')
-        if answer.strip().lower() not in ('y', 'yes'):
-            print('已取消。')
-            return 0
-    cfg = shared_teach.config(home)
-    result = shared_teach.revoke_teaching(
-        home, teaching_id,
-        client_req_id=shared_teach.make_client_req_id(cfg.get('open_id'), 'revoke',
-                                                      teaching_id))
-    state = result.get('state')
-    if state == 'ok':
-        print('已撤回 %s（revoked_at_ms=%s）' % (teaching_id, result.get('revoked_at_ms')))
-        return 0
-    if state == 'disabled':
-        _cli_fail('共享教材没启用：%s'
-                  % (result.get('detail') or 'config.json 缺 knowledge.enabled=true'), 2)
-    if result.get('error_code') == 'not_found':
-        _cli_fail('这条共享条目已经不存在（可能已被别人撤回）：%s' % teaching_id, 4)
-    _cli_fail('撤回失败（%s）' % (result.get('error_code') or state), 4)
-
-
-def _teach_shared(home, args):
-    action = getattr(args, 'shared_action', None)
-    if action != 'list':
-        _cli_fail('用法：feishu-bridge teach shared list [--json] [--scope company] [--limit N]', 2)
-    result = shared_teach.list_teachings(home, scope=args.scope, limit=args.limit,
-                                         after=getattr(args, 'after', None))
-    state = result.get('state')
-    if state == 'disabled':
-        _cli_fail('共享教材没启用：%s'
-                  % (result.get('detail') or 'config.json 缺 knowledge.enabled=true'), 2)
-    if state != 'ok':
-        _cli_fail('取共享清单失败（%s）' % (result.get('error_code') or state), 4)
-    teachings = result.get('teachings') or []
-    # 总数不在列表响应里（服务端只回本页 + 游标）：用 /healthz 的 company_entries 补上。
-    total = result.get('total')
-    rev = result.get('rev')
-    if not isinstance(total, int) or not isinstance(rev, int):
-        # 列表响应只回本页 + 游标；总数与 rev 用 /healthz 补齐（缺 index 的总量信息）。
-        health = shared_teach.probe(home).get('health') or {}
-        if not isinstance(total, int):
-            value = health.get('company_entries')
-            total = value if isinstance(value, int) and not isinstance(value, bool) else None
-        if not isinstance(rev, int):
-            value = health.get('rev')
-            rev = value if isinstance(value, int) and not isinstance(value, bool) else None
-    next_after = result.get('next_after')
-    has_more = bool(result.get('has_more')) or bool(next_after)
-    if args.json:
-        print(json.dumps({'ok': True, 'count': len(teachings), 'total': total,
-                          'has_more': has_more, 'next_after': next_after,
-                          'teachings': teachings, 'rev': rev},
-                         ensure_ascii=False, indent=2))
-        return 0
-    print('公司共享教材共 %s 条（本页 %d 条，rev=%s）'
-          % (total if isinstance(total, int) else '未知', len(teachings),
-             rev if isinstance(rev, int) else '?'))
-    for item in teachings:
-        source = item.get('source') if isinstance(item.get('source'), dict) else {}
-        title = source.get('title') if isinstance(source.get('title'), str) else ''
-        print('· [%s] %s · %s%s：%s' % (
-            item.get('id'), item.get('kind'),
-            '可原样说出' if item.get('expose') == 'say' else '只能知道',
-            ('（来源：《%s》）' % title) if title else '',
-            item.get('text') or ''))
-    if has_more:
-        print('还有更多：加 --after %s 继续翻页（或 --limit 200 一次取更多）'
-              % (next_after or '<游标>'))
-    return 0
-
+# 共享教材（KS）的 CLI 入口已于 2026-12-08 删除：共享/撤回/看共享库搬到控制台网页。
+# 后台投递与重试在控制台服务端（见 console/internal/ks/worker.go）；这里不再有第二个写 KS 的入口。
 
 # --- knowledge：状态 / 报告 / 身份 ----------------------------------------------
 
@@ -1559,6 +1467,8 @@ def _knowledge_status(home, args):
     from . import knowledge_pending  # 延迟导入：status 是只读诊断，别给 import 期加依赖
     pending_rows = knowledge_pending.read(home)
     report = shared_teach.status(home, pending_n=len(pending_rows))
+    from . import knowledge_sync
+    report['console_sync'] = knowledge_sync.status(home)
     if pending_rows:
         state = shared_teach.read_state(home)
         now_ms = int(time.time() * 1000)
@@ -1674,6 +1584,19 @@ def _knowledge_list(home, args):
     return 0
 
 
+def _knowledge_sync(home, args):
+    """`feishu-bridge knowledge sync`：手动跑一轮控制台同步（服务里每 15 秒自动跑）。"""
+    from . import knowledge_sync
+    if getattr(args, 'bootstrap', False):
+        result = knowledge_sync.bootstrap(home)
+        print(json.dumps({'bootstrap': result}, ensure_ascii=False, indent=2))
+        if not result.get('ok'):
+            return 4
+    report = knowledge_sync.sync_once(home)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report.get('ok') else 4
+
+
 def _knowledge_whoami(home):
     cfg = shared_teach.config(home)
     print(json.dumps({'open_id': cfg.get('open_id'), 'label': cfg.get('label'),
@@ -1787,6 +1710,9 @@ def _knowledge(home, argv):
     listing.add_argument('--after', default=None, help='翻页游标（上一页末尾会打印）')
     listing.add_argument('--json', action='store_true', help='机器可读（JSON）')
     actions.add_parser('whoami', help='打印本机身份（open_id / label）')
+    sync = actions.add_parser('sync', help='与控制台同步一轮（拉已确认条目、上报本地新教条目）')
+    sync.add_argument('--bootstrap', action='store_true',
+                      help='先把本机现有教材一次性灌进控制台（幂等），再同步')
     args = parser.parse_args(argv)
     if not args.action:
         parser.print_help()
@@ -1797,6 +1723,8 @@ def _knowledge(home, argv):
         return _knowledge_report(home, args)
     if args.action == 'list':
         return _knowledge_list(home, args)
+    if args.action == 'sync':
+        return _knowledge_sync(home, args)
     return _knowledge_whoami(home)
 
 
@@ -1819,9 +1747,6 @@ def _teach(home, argv):
     revert.add_argument('entry_id', nargs='?',
                         help='条目编号（t-0007）或名称（「汇报先给结论」）；用 --last 撤回最后一条')
     revert.add_argument('--last', action='store_true', help='撤回最后一条仍然生效的条目')
-    rename = actions.add_parser('rename', help='改一条教材的名称（正文一个字都不动）')
-    rename.add_argument('entry_id', help='条目编号（t-0007）或现在的名称（「汇报先给结论」）')
-    rename.add_argument('name', help='新名称（2~16 字，例如「汇报先给结论」）')
     actions.add_parser('reflect', help='复盘：打印最近几轮的归因（只读，不改教材）')
     enable = actions.add_parser('enable', help='启用教学（会校验会话是本人私聊）')
     enable.add_argument('--chat', help='本人私聊的 chat_id（oc_ 开头）')
@@ -1835,29 +1760,6 @@ def _teach(home, argv):
     add.add_argument('--name', help='给本人看的短名称（2~16 字，例如「汇报先给结论」）；缺省从正文截取')
     add.add_argument('--message-id', required=True, help='来源私聊消息 id（幂等键，重复调用不会记两条）')
     add.add_argument('--expose', choices=('say', 'know'), help='能不能原样说出；默认按类型推断')
-    share = actions.add_parser('share', help='把一条教材分享到公司共享库（KS）')
-    share.add_argument('entry_id', nargs='?', help='条目编号（t-0007）或名称；--replay 时省略')
-    share.add_argument('--scope', default='company', help='共享范围（v1 只支持 company）')
-    share.add_argument('--source', help='来源：feishu_doc:<ref>:"<标题>":<url>')
-    share.add_argument('--make-say', action='store_true',
-                       help='本地「只能自己知道」的条目按「可原样说出」共享（会先打印全文）')
-    share.add_argument('--i-know', action='store_true',
-                       help='按「只能知道、不可原样复述」共享（默认 say）')
-    share.add_argument('--yes', action='store_true', help='非交互确认（非 TTY 必填）')
-    share.add_argument('--replay', action='store_true', help='重放 teach_pending.jsonl 里失败的分享')
-    unshare = actions.add_parser('unshare', help='撤回一条共享教材（任一人可撤，即时生效）')
-    unshare.add_argument('teaching_id', help='KS 条目 id（k-…）')
-    unshare.add_argument('--scope', default='company', help='共享范围（v1 只支持 company）')
-    unshare.add_argument('--yes', action='store_true', help='非交互确认（非 TTY 必填）')
-    shared = actions.add_parser('shared', help='共享教材：看公司库里有什么')
-    shared_actions = shared.add_subparsers(dest='shared_action')
-    shared_list = shared_actions.add_parser('list', help='列出公司共享教材')
-    shared_list.add_argument('--json', action='store_true', help='机器可读（JSON）')
-    shared_list.add_argument('--scope', default='company', help='共享范围（v1 只支持 company）')
-    shared_list.add_argument('--limit', type=int, default=50,
-                             help='本页最多几条（默认 50，上限 200）')
-    shared_list.add_argument('--after', default=None,
-                             help='翻页游标：上一页输出的 next_after')
     tidy = actions.add_parser('tidy', help='删完全重复 + 合并同一天相邻同类（不改写一个字）')
     tidy.add_argument('--dry-run', action='store_true', help='只报会怎么动，不写盘')
     actions.add_parser('status', help='JSON：版本、条数、错误')
@@ -1865,13 +1767,6 @@ def _teach(home, argv):
     if not args.action:
         parser.print_help()
         return 0
-
-    if args.action in ('share', 'unshare', 'shared'):
-        if args.action == 'share':
-            return _teach_share_entry(home, args)
-        if args.action == 'unshare':
-            return _teach_unshare(home, args)
-        return _teach_shared(home, args)
 
     if args.action == 'add':
         try:
@@ -2144,6 +2039,72 @@ def _consumer_busy_since(home, now):
     return max(0.0, now - float(oldest)) if oldest else None
 
 
+def _age_text(seconds):
+    if seconds is None:
+        return '—'
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return '%d 秒' % seconds
+    if seconds < 3600:
+        return '%d 分钟' % (seconds // 60)
+    return '%.1f 小时' % (seconds / 3600)
+
+
+def _work_backlog(home):
+    """任务队列积压：owner 组（留给人）等多久、worker 组（机器该干）卡了多久。
+
+    只读；库不存在/还是老 schema 就返回 None（doctor 不因读不到而失败）。
+    """
+    import sqlite3
+    from pathlib import Path
+
+    database = Path(home) / 'state.sqlite3'
+    if not database.exists():
+        return None
+    try:
+        connection = sqlite3.connect('file:%s?mode=ro' % database, uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        columns = {row[1] for row in connection.execute('PRAGMA table_info(events)')}
+        if 'scope' not in columns:
+            return None
+        now = time.time()
+        result = {}
+        for scope in ('owner', 'worker'):
+            row = connection.execute(
+                "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM events "
+                "WHERE kind='work' AND state='pending' AND scope=?", (scope,)).fetchone()
+            count = int(row[0] or 0)
+            oldest = row[1]
+            result[scope] = {'count': count,
+                             'oldest_age_seconds': (now - oldest) if oldest else None}
+        # “在办但没有任何待领/在租 work 事件”的任务：人工接手后还没收尾（或消费者绕过
+        # approval/work 直接把任务写成 running）。它们不在待批/待领队列，面板也看不见；
+        # doctor 必须能指出这批“隐形在办”（2026-12-17 真机 tsk_27435 就是这种形态）。
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'tasks' in tables:
+            task_columns = {row[1] for row in connection.execute('PRAGMA table_info(tasks)')}
+            if {'id', 'state', 'updated_at'} <= task_columns:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS n, MIN(t.updated_at) AS oldest FROM tasks t "
+                    "WHERE t.state='running' AND NOT EXISTS ("
+                    "  SELECT 1 FROM events e WHERE e.kind='work' AND e.state IN ('pending','leased')"
+                    "  AND (e.dedupe_key='work:' || t.id OR e.dedupe_key LIKE 'work:' || t.id || ':%'))"
+                ).fetchone()
+                count = int(row[0] or 0)
+                oldest = row[1]
+                result['orphan_running'] = {
+                    'count': count,
+                    'oldest_age_seconds': (now - oldest) if oldest else None}
+        return result
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+
+
 def _doctor_checks(report, status_data, config, service_running, consumer_lag_s=None, home=None):
     """把体检结论收敛成「可自动判定的检查项」，让 macOS / Linux 共用同一套退出码语义。"""
     checks = []
@@ -2184,6 +2145,26 @@ def _doctor_checks(report, status_data, config, service_running, consumer_lag_s=
     # 唯一的大脑是外部消费者：有积压事件却没人来领，就是硬故障（不是 warn）。
     lag = consumer_lag_s
     offline = lag is not None and lag > CONSUMER_LAG_LIMIT_SECONDS
+    backlog = _work_backlog(home) if home else None
+    if backlog is not None:
+        worker = backlog['worker']
+        owner = backlog['owner']
+        worker_late = (worker['count'] > 0
+                       and (worker['oldest_age_seconds'] or 0) > 1800)
+        add('worker_work_backlog', not worker_late,
+            '机器该干的活积压 %d 条（最老 %s）；超过 30 分钟会自动改成留给人'
+            % (worker['count'],
+               _age_text(worker['oldest_age_seconds'])), level='fail')
+        add('owner_work_backlog', True,
+            '留给人做的活 %d 条（最老 %s）'
+            % (owner['count'], _age_text(owner['oldest_age_seconds'])), level='warn')
+        orphan = backlog.get('orphan_running')
+        if orphan is not None:
+            add('orphan_running_tasks', orphan['count'] == 0,
+                '在办但没有待领/在租事件的活 %d 条（最老 %s）——多是人已接手但未收尾，'
+                '或消费者绕过派活把任务写成 running；`feishu-bridge task list --state running` 查看，'
+                '收尾用 `task finish <id>`'
+                % (orphan['count'], _age_text(orphan['oldest_age_seconds'])), level='warn')
     add('consumer_offline', not offline,
         ('message 事件已积压 %ss 无人领取（消费者没在跑？看 `feishu-bridge consumer status`）'
          % round(lag, 1)) if offline else
@@ -2615,7 +2596,8 @@ def _events_parser():
     register.add_argument('--kind', default='other', choices=('dsh', 'codex', 'other'))
     register.add_argument('--role', default='replier', choices=Store.CONSUMER_ROLES,
                           help='replier=回话端（领 message/attention，默认）；'
-                               'worker=干活端（领 work）')
+                               'worker=干活端（领 work）；'
+                               'panel=人在环的面板（领 work；在线时 headless 干活端会为它让路）')
     listing = commands.add_parser('list', help='只读查看事件（默认最新 50 条）')
     listing.add_argument('--consumer')
     listing.add_argument('--state', help='逗号分隔：pending,leased,done,dead')
@@ -2624,6 +2606,8 @@ def _events_parser():
     listing.add_argument('--limit', type=int, default=50)
     claim = commands.add_parser('claim', help='领取事件（租约内独占；空结果表示无事件，退避后重试）')
     claim.add_argument('--consumer', required=True)
+    claim.add_argument('--event', type=int, default=None,
+                       help='只领这一条事件 id（精确领取，不受面板宽限约束；给错/已被领走返回空）')
     claim.add_argument('--limit', type=int, default=5)
     claim.add_argument('--lease', type=int, default=300,
                        help='租约秒数，默认 300（LLM 处理慢时用 600）')
@@ -2773,7 +2757,8 @@ def _events_claim(store, args, home):
         raise ValueError('--lease 必须为正整数（秒）')
     now = time.time()
     claimed = store.claim_events(args.consumer, now, limit=args.limit,
-                                 lease_seconds=args.lease, kind=args.kind)
+                                 lease_seconds=args.lease, kind=args.kind,
+                                 event_id=getattr(args, 'event', None))
     # 教材注入的唯一实现在 bridge/claim.py：CLI 与 gateway 两条入口共用，
     # 两处各写一遍就会对同一条消息给出不同的教材（AGENTS §0）。
     events = claim.attach_teachings(store, home, claimed, now)
@@ -3168,7 +3153,7 @@ def main(default_home=None):
     parser.add_argument('--home', default=default_home or str(host.default_home()))
     parser.add_argument('command', choices=['foreground', 'start', 'stop', 'restart', 'status', 'pause', 'resume',
                                             'hold', 'release',
-                                            'logs', 'doctor', 'events', 'consumer', 'self-chat', 'bots', 'notify',
+                                            'logs', 'doctor', 'events', 'consumer', 'self-chat', 'bots', 'chats', 'notify',
                                             'rollback', 'teach', 'help', 'commands', 'task', 'turns', 'latency',
                                             'remind', 'outbox', 'attention', 'knowledge', 'tailnet',
                                             'enroll'])
@@ -3182,6 +3167,9 @@ def main(default_home=None):
     if index is not None and argv[index] == 'bots':
         args = parser.parse_args(argv[:index] + ['bots'])
         return _bots(Path(args.home).expanduser().resolve(), argv[index + 1:])
+    if index is not None and argv[index] == 'chats':
+        args = parser.parse_args(argv[:index] + ['chats'])
+        return _chats(Path(args.home).expanduser().resolve(), argv[index + 1:])
     if index is not None and argv[index] == 'self-chat':
         args = parser.parse_args(argv[:index] + ['self-chat'])
         _self_chat(Path(args.home).expanduser().resolve(), argv[index + 1:])

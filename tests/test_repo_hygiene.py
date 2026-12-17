@@ -82,6 +82,7 @@ LOCAL_ONLY_MUST_BE_IGNORED = [
     'var/',                        # 运行期状态
     'var/candidates/',             # 知识挖掘候选（本机聊天提炼物 + 证据 id）
     '.env',                        # 本机凭据
+    'ks-hingin-com.env',           # 知识库控制台的飞书应用凭证（id/secret，0600，只在本机）
     'config.json',                 # 本机 bridge 配置（target_open_id 等）
     '*.dump',                      # KS 库全量备份（pg_dump -Fc，含共享教材正文与 owner_open_id）
     'knowledge-state.json',        # 共享教材客户端降级状态（计数/时间戳，本机运行历史）

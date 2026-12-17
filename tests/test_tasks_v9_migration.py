@@ -94,7 +94,7 @@ class TasksV9MigrationCases(unittest.TestCase):
             self.assertEqual(store.connection.execute('PRAGMA user_version').fetchone()[0],
                              Store.SCHEMA_VERSION)
             columns = [row[1] for row in store.connection.execute('PRAGMA table_info(tasks)')]
-            self.assertEqual(len(columns), 19, 'v11 起 tasks 是 19 列（v9 的 18 列 + card）')
+            self.assertEqual(len(columns), 20, 'v13 起 tasks 是 20 列（v9 的 18 列 + card + needs）')
             for name, _ in TASKS_V9_COLUMNS:
                 self.assertIn(name, columns)
             task = store.draft_task('oc_a', '新活', 100)
@@ -140,7 +140,8 @@ class TasksV9MigrationCases(unittest.TestCase):
         Store(fresh_path).close()
         # 全新库直接建到当前版本（v11），而 v9 工具只把库推到 v9——
         # 所以要比的是"把 v11 之后的列摘掉"的同一张表；多出来的列属于后续迁移，不归本工具管。
-        fresh_columns = [row for row in self.columns(fresh_path) if row[1] != 'card']
+        fresh_columns = [row for row in self.columns(fresh_path)
+                         if row[1] not in ('card', 'needs')]
         self.assertEqual(self.columns(self.path), fresh_columns)
         self.assertEqual(self.version(self.path), 9)
 

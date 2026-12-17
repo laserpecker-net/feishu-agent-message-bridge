@@ -1,0 +1,9 @@
+[Unit]
+Description=kb-console 内网入口（tailnet:8480 -> 127.0.0.1:8480）
+
+[Socket]
+ListenStream=<tailnet-ip>:8480
+NoDelay=yes
+
+[Install]
+WantedBy=sockets.target

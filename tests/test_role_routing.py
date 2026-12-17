@@ -38,6 +38,10 @@ class RoleRoutingCases(unittest.TestCase):
         if kind == 'work':
             payload = {'task_id': 'tsk_1', 'chat_id': 'oc_a'}
         self.assertTrue(self.store.emit_event(kind, '%s:%s' % (kind, key), payload, self.now))
+        if kind == 'work':
+            # 这组用例测"角色能领什么"，不是能力边界：显式标成 worker 组。
+            self.store.connection.execute(
+                "UPDATE events SET scope='worker' WHERE dedupe_key=?", ('work:%s' % key,))
 
     def claim(self, consumer, **kwargs):
         return self.store.claim_events(consumer, self.now, **kwargs)
@@ -102,6 +106,58 @@ class RoleRoutingCases(unittest.TestCase):
     def test_role_table_is_the_single_source(self):
         self.assertEqual(ROLE_EVENT_KINDS['replier'], ('message', 'attention'))
         self.assertEqual(ROLE_EVENT_KINDS['worker'], ('work',))
+        self.assertEqual(ROLE_EVENT_KINDS['panel'], ('work',))
+
+    # -- 面板优先（P2）：headless 为在线面板让路 -------------------------------
+    def test_panel_claims_work_but_not_message(self):
+        self.store.register_consumer('panel-1', 'dsh', self.now, role='panel')
+        self.emit('work', 'w')
+        self.emit('message', 'm')
+        self.assertEqual([event['kind'] for event in self.claim('panel-1')], ['work'])
+        with self.assertRaises(ValueError):
+            self.claim('panel-1', kind='message')
+
+    def test_worker_waits_for_a_live_panel(self):
+        self.store.register_consumer('panel-1', 'dsh', self.now, role='panel')
+        self.store.register_consumer('worker-1', 'dsh', self.now, role='worker')
+        self.emit('work', 'w')
+        self.assertEqual(self.claim('worker-1'), [], '面板在线时，宽限期内 headless 不该领到新活')
+        claimed = self.store.claim_events('worker-1', self.now + 121)
+        self.assertEqual([event['kind'] for event in claimed], ['work'],
+                         '宽限期过后 headless 应该能接手')
+
+    def test_panel_is_not_deferred_by_grace(self):
+        self.store.register_consumer('panel-1', 'dsh', self.now, role='panel')
+        self.emit('work', 'w')
+        self.assertEqual(len(self.claim('panel-1')), 1)
+
+    def test_worker_claims_immediately_when_panel_is_stale(self):
+        self.store.register_consumer('panel-1', 'dsh', self.now, role='panel')
+        self.store.register_consumer('worker-1', 'dsh', self.now, role='worker')
+        self.emit('work', 'w')
+        claimed = self.store.claim_events('worker-1', self.now + 121)
+        self.assertEqual(len(claimed), 1, '面板心跳过期后，headless 必须立刻能领')
+
+    def test_grace_zero_disables_deferral(self):
+        self.store.register_consumer('panel-1', 'dsh', self.now, role='panel')
+        self.store.register_consumer('worker-1', 'dsh', self.now, role='worker')
+        self.emit('work', 'w')
+        claimed = self.store.claim_events('worker-1', self.now, panel_grace_seconds=0)
+        self.assertEqual(len(claimed), 1)
+
+    def test_retried_work_ignores_grace(self):
+        """退回/过期放回队列的事件 created_at 是旧的：面板在线也不该挡 headless。"""
+        self.store.register_consumer('panel-1', 'dsh', self.now, role='panel')
+        self.store.register_consumer('worker-1', 'dsh', self.now, role='worker')
+        self.emit('work', 'w')
+        claimed = self.claim('panel-1')
+        self.assertEqual(len(claimed), 1)
+        event = claimed[0]
+        state = self.store.fail_event('panel-1', event['id'], self.now, 'panel released',
+                                      retry_delay=0, claim_token=event['claim_token'])
+        self.assertEqual(state, 'pending')
+        self.assertEqual(len(self.store.claim_events('worker-1', self.now)), 1,
+                         '退回的活应该立刻交给 headless，而不是再等一个宽限')
 
     def test_exhausted_lease_reclaim_respects_roles(self):
         """回话端不该把干活端的事件判成"重试到头"（以前任何角色都会这么干）。"""

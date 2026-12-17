@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "飞书任务收件箱",
+    "description": "在 DSH 里领飞书 Bridge 派来的活：开工、回填、收尾。只读 bridge 账本，写动作只经 feishu-bridge CLI。",
+    "detail": "docs/DETAIL.md"
+  }
+}
