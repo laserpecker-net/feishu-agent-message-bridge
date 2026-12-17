@@ -4811,9 +4811,11 @@ POST /approve {decision:"approve"} → ok:true, state=running, approval_kind=pan
   公开 `origin/main` 从 `c0e7d37` 快进到 `74a7b52`（父=旧公开 tip，树=本机 HEAD 树；**没有**推送
   本机 581 条私有历史，也没有 force）。
 - **发布**：`python3 install.py --with-dsh-consumer --dsh-workspace <workspace> --verify`。
-  新 release `19ad762439462c4b`；桥 pid 89879（11:13:29）、`dsh-main` pid 89983、
+  新 release `19ad762439462c4b`；部署回执桥 pid 89879（11:13:29）、`dsh-main` pid 89983、
   `dsh-worker` pid 89992（11:13:37）；`status`：`running_release == installed_release`、
   `update_pending=false`、`workers` 三项 true、consumer/worker 都 `reloaded:true, live:true`。
+  11:17–11:20 期间服务又发生 3 次重启（日志 11:17:57 / 11:18:58 / 11:19:59），release 始终是
+  `19ad762439462c4b`；11:20 后稳定，最终桥 pid 94080、`dsh-main` 92432、`dsh-worker` 92435。
 - **面板热重载**：在 `~/.dsh/profiles/web/cordis.patch.yml` 追加 reload 注释；`web-stdout.log`
   出现第 68 次 `host half ready plugin=0.5.0`，`web-stderr.log` 无新增失败。随后 `dsh-panel`
   最后一次心跳停在 11:13:44，11:16:02 `last_seen_age=137.8s` → `live:false`，证明 lite

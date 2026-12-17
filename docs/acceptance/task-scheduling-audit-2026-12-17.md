@@ -34,7 +34,7 @@
 
 | # | 判据 | 结果 | 证据 |
 |---|---|---|---|
-| A15 | 发布新 release 并重启桥/consumer/worker；面板热重载 | 通过 | release `19ad762439462c4b`；`running_release==installed_release`、`update_pending=false`；桥 pid 89879、consumer 89983、worker 89992；consumer/worker `reloaded:true, live:true`；`web-stdout.log` 第 68 次 `host half ready plugin=0.5.0` |
+| A15 | 发布新 release 并重启桥/consumer/worker；面板热重载 | 通过 | release `19ad762439462c4b`；`running_release==installed_release`、`update_pending=false`；部署回执 consumer/worker `reloaded:true, live:true`；11:17–11:20 又经历 3 次重启（同一 release），最终桥 pid 94080、consumer 92432、worker 92435；`web-stdout.log` 第 68 次 `host half ready plugin=0.5.0` |
 | A16 | lite 面板新版不再常驻心跳 | 通过 | `dsh-panel` 最后心跳 11:13:44；11:16:02 `last_seen_age=137.8s`、`live:false`；claims/acks/fails 仍 14/7/7 |
 | A17 | 清账：终态任务/旧消息清掉，在办任务与最近 24h 保留，触发器还在 | 通过 | `tools/clean-history.py --older-than-days 1 --apply`：tasks 35→1、task_messages 41→6、cards 38→1、inbox 610→16、outbox 550→32、events 479→10；备份 `backups/state-pre-clean-1797477259483.sqlite3`；`inbox_keep_ids`/`outbox_keep_rows`/`outbox_immutable` 均在；`tests/test_clean_history.py` 3 条 |
 | A18 | 清账后服务健康 | 通过 | `doctor --assert` verdict ok；`attention_clear` ok；`worker_work_backlog`/`owner_work_backlog` ok；仅 `orphan_running_tasks` warn（保留的 `tsk_27435a4bd70b`） |
