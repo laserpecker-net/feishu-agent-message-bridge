@@ -53,6 +53,21 @@ func (d Deps) withDevice(next func(http.ResponseWriter, *http.Request, auth.Mach
 	}
 }
 
+// sourceHasTaskID：链接任务产出的候选 source 里带 task_id；即使老 bridge 没传
+// allow_rejected，也要让「重新导入」能重新提出被拒绝过的同一段文本。
+// 自动挖掘的 source 是 origin=miner，没有 task_id。
+func sourceHasTaskID(source json.RawMessage) bool {
+	if len(source) == 0 {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(source, &payload); err != nil {
+		return false
+	}
+	_, ok := payload["task_id"]
+	return ok
+}
+
 func registerDeviceRoutes(mux *http.ServeMux, deps Deps) {
 
 	mux.HandleFunc("GET /v1/sync", deps.withDevice(func(w http.ResponseWriter, r *http.Request, machine auth.Machine) {
@@ -117,13 +132,14 @@ func registerDeviceRoutes(mux *http.ServeMux, deps Deps) {
 	report := func(w http.ResponseWriter, r *http.Request, machine auth.Machine) {
 		var payload struct {
 			Items []struct {
-				ClientRef string          `json:"client_ref"`
-				Kind      string          `json:"kind"`
-				Expose    string          `json:"expose"`
-				Name      string          `json:"name"`
-				Text      string          `json:"text"`
-				State     string          `json:"state"`
-				Source    json.RawMessage `json:"source"`
+				ClientRef     string          `json:"client_ref"`
+				Kind          string          `json:"kind"`
+				Expose        string          `json:"expose"`
+				Name          string          `json:"name"`
+				Text          string          `json:"text"`
+				State         string          `json:"state"`
+				Source        json.RawMessage `json:"source"`
+				AllowRejected bool            `json:"allow_rejected"`
 			} `json:"items"`
 			Decisions []struct {
 				ClientRef string `json:"client_ref"`
@@ -159,6 +175,7 @@ func registerDeviceRoutes(mux *http.ServeMux, deps Deps) {
 				ClientRef: in.ClientRef, Kind: in.Kind, Expose: in.Expose, Name: in.Name,
 				Text: text, TextHash: ks.TextHash(in.Text), State: state,
 				SourceJSON: in.Source, Origin: machine.Label,
+				AllowRejected: in.AllowRejected || sourceHasTaskID(in.Source),
 			}, nowMS)
 			if err != nil {
 				rejected = append(rejected, map[string]any{"client_ref": in.ClientRef, "reason": "写入失败"})

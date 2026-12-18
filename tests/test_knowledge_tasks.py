@@ -95,6 +95,8 @@ def test_run_once_reports_running_items_done(tmp_path, console):
     assert posts[-1][2]['state'] == 'done' and posts[-1][2]['item_count'] == 1
     # 候选带着来源，控制台才能"重新导入只清这一批"
     assert posts[1][2]['items'][0]['source']['task_id'] == 't1'
+    # 链接任务允许重新提出被拒绝过的同一段文本（重新导入）；自动挖掘不带这个字段
+    assert posts[1][2]['items'][0]['allow_rejected'] is True
 
 
 def test_run_once_reports_failure_with_reason(tmp_path, console):

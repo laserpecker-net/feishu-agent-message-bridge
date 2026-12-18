@@ -1171,8 +1171,8 @@ def should_run(home, *, store=None, now_ms=None, force=False):
 
 
 def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=False,
-                     max_questions=DEFAULT_MAX_QUESTIONS, base_url=None,
-                     model=None, api_key=None):
+                     max_questions=DEFAULT_MAX_QUESTIONS, include_group=False,
+                     base_url=None, model=None, api_key=None):
     """增量挖一轮：只扫水位之后的事件；成功才推进水位；失败不推进。
 
     返回 ``(stats, candidates)``；``stats['notify']`` 是要发给主人的一句话（可为 None）。
@@ -1208,6 +1208,7 @@ def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=Fals
         if dry_run:
             candidate_stats, _candidates = mine(
                 db_path, home, days=INCREMENTAL_DAYS, max_questions=max_questions,
+                include_group=include_group,
                 dry_run=True, base_url=base_url, model=model, api_key=api_key,
                 repo=home, now=now_ms / 1000.0, since_ms=watermark)
             stats.update({key: candidate_stats.get(key) for key in
@@ -1216,6 +1217,7 @@ def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=Fals
             return stats, []
         candidate_stats, candidates = mine(
             db_path, home, days=INCREMENTAL_DAYS, max_questions=max_questions,
+            include_group=include_group,
             dry_run=False, base_url=base_url, model=model, api_key=api_key,
             repo=home, now=now_ms / 1000.0, since_ms=watermark)
         if candidate_stats.get('error'):
@@ -1257,19 +1259,37 @@ def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=Fals
             store.close()
 
 
-def tick(home, *, store=None, notify=None, now=None, background=True, force=False):
+def tick(home, *, store=None, notify=None, now=None, background=True, force=False,
+         include_group=False, max_questions=DEFAULT_MAX_QUESTIONS, on_candidates=None):
     """service 心跳入口：到点才跑；默认后台线程，不阻塞心跳。
 
+    ``on_candidates(candidates, stats)`` 给上层把候选送到控制台「待确认」
+    （见 ``bridge/knowledge_mining.py``）；回调抛错只记日志，不影响挖掘落盘与水位。
     返回 ``None``（未到点/已在跑）或本轮 stats（``background=False`` 时同步返回）。
     """
     home = Path(home)
     now_ms = int((time.time() if now is None else now) * 1000)
     if not should_run(home, store=store, now_ms=now_ms, force=force):
         return None
-    if not background:
-        stats, _candidates = mine_incremental(home, store=store, now_ms=now_ms, force=force)
+
+    def deliver(stats, candidates):
         if stats.get('notify') and notify is not None:
-            notify(stats['notify'])
+            try:
+                notify(stats['notify'])
+            except Exception:  # noqa: BLE001 - 通知失败不影响挖掘结果
+                pass
+        if on_candidates is not None and stats.get('state') == 'ok' and candidates:
+            try:
+                on_candidates(candidates, stats)
+            except Exception:  # noqa: BLE001 - 上报失败不能拖垮 miner/服务；队列由调用方自己留
+                import logging
+                logging.exception('knowledge miner on_candidates failed')
+
+    if not background:
+        stats, candidates = mine_incremental(
+            home, store=store, now_ms=now_ms, force=force,
+            include_group=include_group, max_questions=max_questions)
+        deliver(stats, candidates)
         return stats
     import threading
     lock_path = home / 'knowledge-miner.run.lock'
@@ -1285,12 +1305,10 @@ def tick(home, *, store=None, notify=None, now=None, background=True, force=Fals
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
-            stats, _candidates = mine_incremental(home, now_ms=now_ms, force=force)
-            if stats.get('notify') and notify is not None:
-                try:
-                    notify(stats['notify'])
-                except Exception:  # noqa: BLE001 - 通知失败不影响挖掘结果
-                    pass
+            stats, candidates = mine_incremental(
+                home, now_ms=now_ms, force=force,
+                include_group=include_group, max_questions=max_questions)
+            deliver(stats, candidates)
         finally:
             try:
                 handle.close()

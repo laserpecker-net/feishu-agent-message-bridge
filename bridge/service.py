@@ -1368,8 +1368,10 @@ class Service:
                     try:
                         from . import knowledge_sync
                         knowledge_sync.sync_once(self.home)
-                        from . import knowledge_tasks
+                        from . import knowledge_tasks, knowledge_mining
                         knowledge_tasks.run_once(self.home)
+                        # 自动挖掘：24h 节流在 miner 内；flush/挖矿都不阻塞心跳（挖矿在后台线程）
+                        knowledge_mining.tick(self.home)
                     except Exception as error:  # noqa: BLE001 - 同步/任务失败不许影响采集/回复
                         self.error('knowledge_sync', error)
                 # Pick the most overdue scan so a struggling scan cannot starve the others.

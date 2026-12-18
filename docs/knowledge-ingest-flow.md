@@ -7,6 +7,12 @@
 
 
 
+> **2026-12-18 更新**：历史问答的自动挖掘已接上——bridge 每 24h 在 service tick 里跑
+> `knowledge_mining.tick`，`value_score>=min_score` 的候选以 `state=pending` 上报控制台「待确认」
+> （独立 `knowledge-mine-outbox.jsonl`，不进 `teachings.jsonl`/prompt）；配置与排障见
+> [CONTRACTS.md](../CONTRACTS.md)「个人知识库」与 [ops-kb-console.md](ops-kb-console.md) §5.6。
+> 下面 §8 的"挖掘没有定时器"是 2026-12-08 的历史状态，已不再成立。
+
 > 本文只写**顺序与判定点**：一条知识在哪个进程、由谁判定、落到哪个文件/表、失败时去哪。
 > 字段上限、错误码、预算、身份契约的**权威定义**不在这里复制——见
 > [CONTRACTS.md](../CONTRACTS.md)「共享教材（KS）」一节；KS 后端契约与协议细节在本地协调目录

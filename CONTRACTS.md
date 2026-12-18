@@ -1285,6 +1285,19 @@ F-06/F-07 补。
   任务领取是**原子**的（领走即写 `started_ms`，10 分钟未完成可被重领）；同步客户端拉知识时必须带 `tasks=0`，不抢任务。
   任务表只存链接/计数/失败原因，**不存正文**；同一链接按 `batch_key`（网址哈希）判重，重新导入只清仍是 `pending` 的旧候选。
 - **候选项导入**：`kb-console-admin import-candidates` 的 `client_ref` 必须带来源文件名（`cand:<file>#<id>`）——候选 id 只在单文件内唯一（2026-12-17：跨文件同 id 被当重复静默跳过，861 条少进 492 条，27 条待确认消失）。text_hash 判重覆盖 `rejected`，一次性导入幂等且不复活已拒绝文本。
+- **自动挖掘（2026-12-18）**：`knowledge.mining` 配置段（默认 `enabled:false` / `include_group:false` / `min_score:0.7` / `max_questions:60`）。
+  bridge service 每 15s 的 knowledge tick 调 `knowledge_mining.tick`：先 flush 上传队列，24h 到点再由
+  `knowledge_miner.tick` 后台跑一轮（水位 `miner_watermark_ms`、24h 节流 `miner_last_run_ms`、flock 互斥都在
+  miner 内）；候选照旧只落本机 `var/candidates/`，其中 `value_score >= min_score` 的进入独立待确认队列
+  `knowledge-mine-outbox.jsonl`（0600），再以 `state=pending` 走设备接口 `POST /v1/report` 上报。
+  `client_ref = mine:<candidate_id>:<text_hash 前 12>`；失败保留队列、60 秒退避；被服务端拒绝的条目出队。
+  **独立队列**，不碰 `knowledge-report.jsonl` / `teachings.jsonl`：pending 不下发、不进 prompt。
+  `knowledge mine --apply` 保留手动入口，并同样入队/上报；`--dry-run` 不写不发。`knowledge status --json`
+  的 `mining` 显示开关/阈值/待上传/last_error。
+- **pending 的 rejected 去重**：控制台 `UpsertDeviceItem` 对 `state=pending` 默认按 `text_hash` 连 `rejected`
+  一起判——主人标过"不入库"的文本，自动挖掘第二天不能复活。链接任务（含「重新导入」）在 item 里带
+  `allow_rejected:true`（新 bridge）或 `source.task_id`（老 bridge 兜底），允许重新提出同一段文本；
+  `state=private`（重新教）也允许绕过 rejected。`ImportItem` 一次性导入同样覆盖全部状态。
 - **唯一写 KS 的路径 = 控制台服务端**（`X-KS-Open-Id: <owner>` + `X-KS-Label: kb`，每人一行白名单）；
   桥侧不再有 `teach share/unshare/shared`、也没有 `rename`（2026-12-08 删除）。
 - **数据边界**：未共享的候选与私人条目也会落进云主机 PG；能登那台机器的人（root/快照/云控制台）可读。

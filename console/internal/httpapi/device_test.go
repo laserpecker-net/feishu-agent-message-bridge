@@ -21,6 +21,7 @@ type fakeDeviceRepo struct {
 	marked    []string
 	machines  []string
 	personSet bool
+	upserts   []store.DeviceItem
 }
 
 func (f *fakeDeviceRepo) EnsurePerson(_ context.Context, _, _ string, _ int64) error {
@@ -35,6 +36,7 @@ func (f *fakeDeviceRepo) ItemsSinceForDevice(_ context.Context, _ string, _ int6
 	return f.items, nil
 }
 func (f *fakeDeviceRepo) UpsertDeviceItem(_ context.Context, _ string, in store.DeviceItem, _ int64) (*store.Item, bool, error) {
+	f.upserts = append(f.upserts, in)
 	return &store.Item{ID: "id-" + in.ClientRef, Rev: 3, State: in.State, Kind: in.Kind, Text: in.Text}, f.created, nil
 }
 func (f *fakeDeviceRepo) GetItemByClientRef(_ context.Context, _, clientRef string) (*store.Item, error) {
@@ -206,5 +208,32 @@ func TestDeviceReportRejectsIdentityInBody(t *testing.T) {
 	// 严格拒绝留给后续版本；当前实现会忽略未知字段仍按 item 处理。
 	if rec.Code != http.StatusOK {
 		t.Fatalf("应 200，得到 %d", rec.Code)
+	}
+}
+
+func TestDeviceReportAllowRejectedAndLinkTaskFallback(t *testing.T) {
+	repo := &fakeDeviceRepo{created: true}
+	handler := deviceHandler(t, repo)
+	body := `{"items":[
+		{"client_ref":"mine:1","kind":"fact","expose":"say","name":"自动候选","text":"自动挖掘出来的候选正文。","state":"pending"},
+		{"client_ref":"task:1","kind":"fact","expose":"say","name":"链接候选","text":"链接任务重新导入的候选正文。","state":"pending","allow_rejected":true},
+		{"client_ref":"task:2","kind":"fact","expose":"say","name":"老桥候选","text":"老桥没有 allow_rejected 字段的候选正文。","state":"pending","source":{"task_id":"t-1"}}
+	]}`
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, deviceRequest(http.MethodPost, "/v1/report", body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("上报应 200，得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(repo.upserts) != 3 {
+		t.Fatalf("应写 3 条，得到 %d", len(repo.upserts))
+	}
+	if repo.upserts[0].AllowRejected {
+		t.Fatalf("自动挖掘的 pending 不能带 allow_rejected（否则会复活已拒绝文本）")
+	}
+	if !repo.upserts[1].AllowRejected {
+		t.Fatalf("链接任务显式 allow_rejected 必须透传")
+	}
+	if !repo.upserts[2].AllowRejected {
+		t.Fatalf("带 source.task_id 的老桥链接任务也必须允许重新导入")
 	}
 }

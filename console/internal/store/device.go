@@ -56,6 +56,9 @@ type DeviceItem struct {
 	State      string // private（聊天天教的）或 pending（挖出来的候选）
 	SourceJSON json.RawMessage
 	Origin     string
+	// AllowRejected 只对 pending 生效：链接任务的「重新导入」明确要重新提出同一段文本，
+	// 允许绕过 rejected 墓碑；自动挖掘默认 false（拒绝过的文本不再每天冒出来）。
+	AllowRejected bool
 }
 
 // UpsertDeviceItem 幂等写入一条上报：先按 (owner, client_ref) 判重，再按 (owner, text_hash) 判重。
@@ -77,9 +80,16 @@ func (s *Store) UpsertDeviceItem(ctx context.Context, owner string, in DeviceIte
 		}
 	}
 	var existingID string
-	err = tx.QueryRow(ctx,
-		`SELECT id::text FROM item WHERE owner_open_id = $1 AND text_hash = $2 AND state <> 'rejected'`,
-		owner, in.TextHash).Scan(&existingID)
+	query := `SELECT id::text FROM item WHERE owner_open_id = $1 AND text_hash = $2`
+	if in.State != "pending" || in.AllowRejected {
+		// private（重新教）和带 allow_rejected 的链接任务重导：允许绕过 rejected。
+		query += ` AND state <> 'rejected'`
+	}
+	if in.State == "pending" && !in.AllowRejected {
+		// 同文本曾有 private/shared 与 rejected 两条时，优先命中非 rejected，避免误判。
+		query += ` ORDER BY (state = 'rejected') ASC, rev DESC LIMIT 1`
+	}
+	err = tx.QueryRow(ctx, query, owner, in.TextHash).Scan(&existingID)
 	if err == nil {
 		item, getErr := scanItem(tx.QueryRow(ctx, `SELECT `+itemColumns+` FROM item WHERE id = $1::uuid`, existingID))
 		if getErr != nil {

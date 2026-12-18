@@ -1454,9 +1454,16 @@ def _knowledge_mine(home, argv):
                         default=knowledge_miner.DEFAULT_MAX_QUESTIONS)
     args = parser.parse_args(argv)
     dry_run = not args.apply
-    stats, _candidates = knowledge_miner.mine_incremental(
+    stats, candidates = knowledge_miner.mine_incremental(
         home, dry_run=dry_run, force=True if dry_run else args.force,
         max_questions=args.max_questions)
+    if not dry_run and stats.get('state') == 'ok' and candidates:
+        from . import knowledge_mining
+        try:
+            stats['upload_enqueued'] = knowledge_mining.enqueue(home, candidates)
+            stats['upload'] = knowledge_mining.flush(home)
+        except Exception as error:  # noqa: BLE001 - 候选已落盘；上传失败留队列，不吞掉本地结果
+            stats['upload'] = {'ok': False, 'error': '%s: %s' % (type(error).__name__, error)}
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     if stats.get('notify'):
         print('提示：%s' % stats['notify'], file=sys.stderr)
@@ -1467,8 +1474,9 @@ def _knowledge_status(home, args):
     from . import knowledge_pending  # 延迟导入：status 是只读诊断，别给 import 期加依赖
     pending_rows = knowledge_pending.read(home)
     report = shared_teach.status(home, pending_n=len(pending_rows))
-    from . import knowledge_sync
+    from . import knowledge_mining, knowledge_sync
     report['console_sync'] = knowledge_sync.status(home)
+    report['mining'] = knowledge_mining.status(home)
     if pending_rows:
         state = shared_teach.read_state(home)
         now_ms = int(time.time() * 1000)
@@ -1509,6 +1517,16 @@ def _knowledge_status(home, args):
         print('   · 为什么还没删：%s' % detail.get('explain'))
         print('   · 下次重放：claim 时生效，节流 ≥60s（最早 %s 秒后）'
               % (max(0, (detail.get('next_replay_ms') or 0) - int(time.time() * 1000)) // 1000))
+    mining = report.get('mining') or {}
+    if mining.get('enabled'):
+        print('   · 自动挖掘：开（每 24h，min_score=%s，include_group=%s，待上传 %s 条，上次发送 %s）'
+              % (mining.get('min_score'), mining.get('include_group'),
+                 mining.get('pending_uploads'), mining.get('last_sent')))
+        print('     · 数据边界：近期私聊问答会送 LLM 提炼；候选文本落控制台「待确认」，确认前不下发、不进 prompt')
+        if mining.get('last_error'):
+            print('     · 最近上报失败：%s' % mining['last_error'])
+    else:
+        print('   · 自动挖掘：关（knowledge.mining.enabled=false）')
     print('3) 下一步：%s' % report.get('next_action'))
     print('· 离机数据：')
     for item in report.get('what_leaves') or ():

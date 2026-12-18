@@ -33,6 +33,9 @@ def _report_items(home, task, candidates):
             'text': candidate.get('text') or '',
             'state': 'pending',
             'source': source,
+            # 链接任务（含「重新导入」）明确要求重新提出同一段文本；即使主人之前
+            # 把同文本标过 rejected，也要允许这次任务创建 pending。自动挖掘不设此字段。
+            'allow_rejected': True,
         })
     return knowledge_sync._request(config, 'POST', '/v1/report', {'items': items})
 

@@ -4859,3 +4859,63 @@ POST /approve {decision:"approve"} → ok:true, state=running, approval_kind=pan
 **仍然不是自动的**：
 
 - 「待确认」只有两个来源：网页「任务」提交外部链接（机器通读提炼后上报 pending），或 `kb-console-admin import-candidates`。飞书里教的直接进 `private`（已确认·私有），不进待确认；`knowledge mine --apply` 目前没有定时器，产物只落本机 `var/candidates/`，**不会自动进控制台**。如果主人要的是"每天自动挖一批到待确认"，那是另一条尚未接通的链路（需要把 mining 接到 `/v1/report` 或网页任务），不是本次导入撞车；已单独说明。
+
+## 2026-12-18：自动挖掘接进控制台「待确认」（方案 A）
+
+主人拍板按方案 A 做：**每天自动挖一轮，候选以 `pending` 进控制台待确认，人确认后才进个人库/共享库**。
+不改 KS 写路径、不改 PG schema、不加新服务；只做桥侧调度 + pending 上传队列 + 去重边界。
+
+**实现**
+
+- 新增 `bridge/knowledge_mining.py`：`tick`（service 每 15s 的 knowledge tick 调用；先 flush 队列，24h 到点再
+  由 `knowledge_miner.tick` 后台跑）、`enqueue`（按 `value_score >= min_score` 过滤；`client_ref =
+  mine:<candidate_id>:<text_hash 前 12>`；独立 `knowledge-mine-outbox.jsonl`）、`flush`（`POST /v1/report`
+  state=pending；失败保留 + 60s 退避；accepted/rejected 出队）、`status`。
+- `bridge/knowledge_miner.py`：`mine_incremental` 透传 `include_group`；`tick` 新增 `on_candidates` 回调
+  （异常只记日志）、`include_group`、`max_questions`；24h 节流/水位/flock 原样复用。
+- `bridge/service.py`：knowledge tick 里 `knowledge_tasks.run_once` 之后调 `knowledge_mining.tick`。
+- `bridge/cli.py`：`knowledge status --json` 增 `mining` 段；`knowledge mine --apply` 也入队/上报（dry-run 不写不发）；
+  人工 `--force` 可立刻重跑。
+- 控制台 `UpsertDeviceItem`：`state=pending` 默认按 `text_hash` **连 rejected 一起判**，防止自动挖掘每天重提
+  已拒绝文本；链接任务带 `allow_rejected:true`（老桥用 `source.task_id` 兜底）才允许重新提出；
+  `state=private`（重新教）仍允许绕过 rejected。`knowledge_tasks._report_items` 对链接任务发
+  `allow_rejected:true`。
+- 配置（`knowledge.mining`，代码默认关闭；本机已显式开启）：
+  `{"enabled": true, "include_group": false, "min_score": 0.7, "max_questions": 60}`。
+  `include_group=false`（只挖私聊主人提问 + 已有回答）；`min_score=0.7`（只送 recommended；要全部改 0.0）。
+
+**测试**
+
+- 新增 `tests/test_knowledge_mining.py`（9 条）：候选映射/阈值、队列幂等、独立队列不写 teachings/prompt、
+  失败保留 + 退避重试、tick 接线、miner 回调/参数透传、配置默认/钳制。
+- 调整 `tests/test_knowledge_tasks.py`：链接任务 item 必带 `allow_rejected`。
+- Go：`internal/httpapi` 新增 `TestDeviceReportAllowRejectedAndLinkTaskFallback`；
+  `internal/admin` 继续通过；`go test ./...` 全绿。
+- 全量 Python：`/usr/bin/python3 -m pytest -q` → **2500 passed, 1 skipped**（2026-12-18 10:26，339.8s）；
+  定向 knowledge 套件 138 passed / 1 skipped。
+
+**发布与真机验收**
+
+- 控制台 release `202612181028`（`kb-console` + `kb-console-admin`）；PG 备份
+  `/opt/feishu-kb/backups/kb-pre-automining-20261218.dump`；healthz 三真；部署时 `pending 26 / shared 836 /
+  rejected 9`（比 12-17 的 27/835 少一条待确认，期间有确认动作，非本次验收）。
+- 桥 release `1d3a1ddfc363c6fd`；部署前备份 `<bridge home>/backups/state-pre-mining-1797560888453.sqlite3`；
+  `running_release==installed_release`、`update_pending=false`；桥 pid 18937、consumer 19035、worker 19047。
+- 配置写 `knowledge.mining.enabled=true` 后，10:28 首次自动 tick 跑了：`miner_watermark_ms=1797558932833`
+  （12-18 09:55）、`miner_last_run_ms=1797560926607`（10:28）；当时 `knowledge mine` dry-run
+  `scanned=1 / eligible_pairs=0 / candidates=0`，队列 0、控制台 pending 未变。
+- 真机验证（用合成候选，验收后已删）：`knowledge_mining.enqueue` + `flush` → 控制台 pending 26→27，
+  `source.origin=miner`；把这条标 rejected 后，同文本换 candidate_id 再走 mining → pending 仍 26（未复活）；
+  再以链接任务 `allow_rejected:true` 上报同文本 → pending 27（重导可提出）；按 candidate_id/client_ref 清掉
+  探针后回到 `pending 26 / rejected 9 / shared 836`，本地 `knowledge-mining-state.json` 已删。
+- 监控：`feishu-bridge knowledge status --json` 的 `mining` 显示开关/阈值/`pending_uploads`/`last_error`；
+  本地队列 `knowledge-mine-outbox.jsonl` 为空；`knowledge_sync` `last_rev=977 / cached=836`；`doctor` 仍只报
+  旧在办任务 `tsk_27435a4bd70b` 的 orphan warn。
+
+**边界/仍没做**
+
+- 自动挖掘默认只挖私聊、只送 `value_score>=0.7`；群聊需 `include_group:true`，全部候选需 `min_score:0.0`。
+- 没有主动飞书通知（只进控制台待确认）；要通知可后续用 announce 加一句（不带正文）。
+- 清账后的历史问答已不在 `state.sqlite3`；自动挖掘只挖水位之后的新问答，不回填旧历史（旧候选已导入）。
+- 当前 dry-run 说明短期内可能没有新候选：必须有新的“主人提问 + 已有回答”私聊 pair 才会产出。
+- LLM 失败/无 key：miner 会按既有 `LAST_RUN_KEY` 节流，24h 后才重试（不是 1 小时）；失败不丢水位、不产生候选。
