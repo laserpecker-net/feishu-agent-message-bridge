@@ -975,9 +975,19 @@ class Service:
         """把"批了/不批"说回群里（挂在提出这条活的原始消息下）。说错话比不说更糟，所以：
         先 announce 进 outbox（sender 统一发），失败只记日志，回滚账本不是选项——
         账本记录的是"主人批了"，那句话发不出去是通道问题，不是批准无效。"""
+        from .boundary import worker_capabilities
         said = ' '.join((hints or '').split())[:120]
         if verdict == 'approve':
-            body = '主人批了这张卡：「%s」。我按卡上的步骤去办，办完回这里。' % said
+            # “批准”不等于“自动干活端会干”：needs 有 browser/feishu/external-system/credentials/
+            # external-send/production/judgment 的卡会派成 owner 组（留给人/面板）。以前这里一律
+            # 说“我按卡上的步骤去办”，2026-12-21 真机让主人以为已经在自动执行。
+            scope = self.store.scope_for_needs(
+                task.get('needs') or [], worker_capabilities(self.config))
+            if scope == 'owner':
+                body = ('主人批了这张卡：「%s」。这活超出自动干活端，留给你本人/DSH 面板接手；'
+                        '办完回这里。' % said)
+            else:
+                body = '主人批了这张卡：「%s」。我按卡上的步骤去办，办完回这里。' % said
         else:
             body = '主人说这张不办：「%s」。不做了。' % said
         self._say_to_task(task, body, verdict)

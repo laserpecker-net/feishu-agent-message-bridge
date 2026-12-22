@@ -212,8 +212,11 @@ task_messages(message_id TEXT PK, task_id TEXT)   -- "这条消息属于哪个�
 
 Store API：`draft_task(chat_id,title,now,*,origin_mid,session_id,executor,message_id,card,needs)`（建账唯一入口，`state=open` 等批；`needs` 只归一形状并**保留未知标签**）、`approve_task(id,*,approval_mid,approval_kind,hints_text,now,executor=None,needs=None,capabilities=None)`、`reject_task(id,*,approval_mid,now)`、`note_task(id,text,now)`、`get_task(id)`、`task_by_message(mid)`、`attach_task_message(task_id,mid,now,chat_id=None)`（跨会话拒绝）、`active_tasks(chat_id,limit=5)`、`tasks(state=None,limit=50)`、`set_task_state(id,state,now,open_question=None)`（`open` 会清 `approval_mid/approval_kind`，保证 open ⇔ 待批）、`set_task_artifacts(id,artifacts,now)`（只写 artifacts 与 updated_at，不动状态；已收尾任务也允许补登产物）、`record_task_step(mid,now,update,outcome,error)`、`recover_tasks(now,lease_seconds,max_attempts=3)`、`close_task_work_events(task_id,now,error)`（把该任务所有 pending/leased work 事件收口）、`task_counts()`（进 `stats()['tasks']`）。`announce(now,body,*,chat_id|inbox_id,uuid=None)` 是**服务进程内**的说话入口（批准回执/卡片作废），和 `publish_say` 共用 `_insert_outbox_row` 与同一条发送路径，只是不要求"已注册的消费者"——服务就是桥本身。
 
-状态不变量（2026-12-17 走查钉住）：
+状态不变量（2026-12-17 走查钉住，2026-12-21 事故补两条）：
 - `open` ⇔ 等主人批（`approval_mid IS NULL`）；
+- **`open` 只能由 `approve_task`/`reject_task` 改状态**：消费者回填、来源消息回话、失败、超时都不能把 `open` 写成 `running/done/blocked/failed`；`_append_step` 对 `open` 只记 step，不改 state（2026-12-21：卡片刚建好被来源消息的 `task.state=running` 改成在办，主人回「做」时待批队列为空，30 分钟后卡片过期）；
+- **回填的显式 `task.id` 必须等于消息映射到的任务**；不等则整条丢弃并记 `task step dropped: mid=… mapped=… explicit=…` 日志（2026-12-21：消费者想回填旧任务 `tsk_27435`，消息却已挂到新卡 `tsk_ee21`，旧的 `running` 被写进新卡）；
+- 只有 active（`open/running/blocked`）任务吃 step；`done/failed/cancelled` 的迟到回填不更新任何字段；
 - 终态（`done/failed/cancelled`）不挂 pending/leased 的 work 事件；
 - `attempts` 只记派活/恢复轮次（`approve_task`/`recover_tasks`/`redispatch_blocked`），多步回复不累加；
 - `blocked` 既可由 worker 交结果，也可由 `task release` 产生；人工接手后 `task finish` 可从 `running` **或 `blocked`** 收尾。
@@ -231,9 +234,11 @@ Store API：`draft_task(chat_id,title,now,*,origin_mid,session_id,executor,messa
 
 消费者回填（`events reply` 新增参数，全部可选）：`--task-id`、`--task-state`、`--task-note`、`--task-question`、`--task-artifacts-json '[{"path":"…"}]'`。答复 JSON 里对应的对象是 `"task":{"id","state","note","artifacts","open_question"}`，由 `consumer_safety.normalize_task_update()` 逐字段校验/丢弃（坏字段只丢那一个，绝不让台账拖垮正文），`consumer_runtime.reply_arguments()` 拼成上面的 argv。没有任务的消息带这些参数会被忽略（不建账、不报错）。
 
+回填边界（2026-12-21 事故后钉死）：`state` 只接受 `running/blocked/done/failed`；`open` 任务的状态一律忽略（只记 note/artifacts；待批卡只能由批准/拒绝改状态）；消息已映射到某任务时显式 `id` 必须与它一致，否则**整条丢弃**（`Store._task_for_step`，日志 `task step dropped: …`）；终态任务不吃任何回填；`record_task_step` 与 `_apply_task_step` 共用同一套判定。提示词也明确要求：起草 `task_card` 的同一轮不要写 `task.state=running`，不要把自己在 `tasks` 里看到的别的任务 id 填进来；桥没把「做/不做」当审批拦下时，不要只在正文里声称“已批准/已直派给干活端”。
+
 默认语义（**没有消费者回填时桥不替它猜**）：
 - 回复发出且消费者没写 `state`：**已批准**的单步任务（这一步是第 1 步且任务正在 `running`）→ `done`；其余情况状态**原样不动**（显示"还在做"而不是谎报做完），交给 `recover_tasks` 按停滞处理。`open` 的活一个字都不动 —— 它是在等主人批的卡，**回一句群消息不等于批准**（2026-12-06 #26 事故：卡片建账后 1 秒被来源消息的回话收口成 `done`，之后 `批准 N` 一律回"没有这张待批的卡"，work 事件永不产生，DSH 面板永远没卡）。
-- 这一步失败（事件 dead / 超时）→ `steps[].outcome=failed|timeout` + 任务 `failed`，原因写在 note 里；已 `done/failed/cancelled` 的任务不会被迟到事件翻回运行态。
+- 这一步失败（事件 dead / 超时）→ `steps[].outcome=failed|timeout` + 已批准任务 `failed`，原因写在 note 里；`open` 卡只记 failed step、状态仍 `open`（来源消息失败不能让未批准的卡变 failed）；已 `done/failed/cancelled` 的任务不会被迟到事件翻回运行态。
 - `running` 的任务超过 `reply_timeout_seconds` 没变化 → 回 `open` 且 `attempts+1`；连续 3 轮 → `blocked` 并自动写好 `open_question`（"连续 N 轮没做完，要本人决定怎么继续"）。心跳（3s）里跑 `recover_tasks`。
   回收边界（2026-12-17）：最新 work 事件 `scope='owner'`（留给人）**或** `scope='worker'` 且仍 `pending`（还没人领，交给 `escalate_stale_work`）都不回收；只有 worker 已领/租约过期或事件已收口而任务仍 running 才回收。回收/转 blocked 时把该任务所有 pending/leased work 事件一起收口（`state='done', error='superseded by recover_tasks'`），重批后不会出现两条可领事件。回收回 `open` 的卡片等待期从重开时刻（`updated_at`）算，不按最初 `created_at` 立刻过期。
 - 一步的账与回复**同一事务**提交（`complete_external_reply(..., task=…)` 内写 `task_messages/steps`）：账写不进去就整步回滚，事件重试，不产生半个 step。同一条消息重放只改写它自己那条 step，不追加第二条。
@@ -267,7 +272,7 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 - **三态**：拒绝词优先于批准词、按**第一次出现**判定（「做，但不要动生产」= 批准）。决定词里的单字（做/干/批/准/行/办/好）只在**词边界**上算，所以「再运行测试」不是「行」；否定形式（不批/不可以/不行/驳回）进拒绝词表。
 
 - **追问**：空答复 → "这条我没读出内容…"；含字但无决定词 → "这句我没看出你要不要做…回『做』或『不做』"。两种都**不改状态、不写 hints**。含糊答复的追问**同一张卡十分钟内只发一次**（`approval.ASK_AGAIN_THROTTLE_SECONDS`）：窗口内第二次含糊答复交回正常分流，不连追两条。
-- **落账**：`approve_task` → `running`，把主人原话整段追加进 `hints`（`{text,at,mid}`），同一条 `approval_mid` 重放幂等；`reject_task` → `cancelled`。改完 `announce()` 回群一句（挂在 `origin_mid` 下）：`bridge-task-<id>-approve|reject|expired` 做幂等键。
+- **落账**：`approve_task` → `running`，把主人原话整段追加进 `hints`（`{text,at,mid}`），同一条 `approval_mid` 重放幂等；`reject_task` → `cancelled`。改完 `announce()` 回群一句（挂在 `origin_mid` 下）：`bridge-task-<id>-approve|reject|expired` 做幂等键。**批准回执按 `needs` 分两档**（2026-12-21）：worker 组说“我按卡上的步骤去办”；owner 组说“这活超出自动干活端，留给你本人/DSH 面板接手”，不再承诺自动执行——`external-system/production/...` 卡即使正确批准也不会进 `dsh-worker`。
 - **过期**：`CARD_TTL_SECONDS=1800`，心跳每拍 `approval.expire_cards()` → `cancelled` + note `card_expired：…` + 群里说一句"作废了"。被 `recover_tasks` 重开的卡（`attempts>0` 且无 `approval_mid`）从重开时刻（`updated_at`）起算等待期，不按最初 `created_at` 立刻过期；作废时一并关掉遗留 work 事件。`blocked→running` 仍然允许（那是"回答完问题接着做"，不是审批）。
 
 可见性：`status.json` 的 `pending_approval={count,oldest_seconds}`；`task list` 的 `waiting` 字段给出"等了多久"。
@@ -276,7 +281,7 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 
 判据（可复跑）：`tests/test_task_approval.py`（三态/判据/账本/CLI 渲染）、`tests/test_service.py::TaskApprovalFlowTests`（引用批准、唯一待批批准、多张不批、随口话不批、机器人不批、过期作废，全走真 details 管道）、`tests/test_gateway.py`（网关与 CLI 同一结果、未知任务 404）、`tests/test_consumer_task.py::CardDraftTests`（`task_card` → `task draft`，坏卡片进回执）。
 
-判据（可复跑）：`tests/test_tasks.py`（建账/归属/一步一条账/幂等/失败/回收/计数/迁移）、`tests/test_task_scheduling_audit.py`（引用续做同一条账、取消不复活、恢复/升级/过期顺序、隐形在办可见性）、`tests/test_cli.py::TaskCommandTests`（task 命令与 `--task-*` 落账）、`tests/test_consumer_task.py`（答复 JSON → argv，含 needs 透传）。
+判据（可复跑）：`tests/test_tasks.py`（建账/归属/一步一条账/幂等/失败/回收/计数/迁移）、`tests/test_task_scheduling_audit.py`（引用续做同一条账、取消不复活、恢复/升级/过期顺序、隐形在办可见性）、`tests/test_task_incident_2026_12_21.py`（跨任务回填被丢弃、open 不被回填改状态、批准后派 work、owner/worker 回执分档、提示词护栏）、`tests/test_cli.py::TaskCommandTests`（task 命令与 `--task-*` 落账）、`tests/test_consumer_task.py`（答复 JSON → argv，含 needs 透传）。
 
 
 ## 角色定义：回话端只说话，干活端才动手（2026-11-20）

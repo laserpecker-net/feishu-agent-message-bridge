@@ -69,7 +69,9 @@ class TaskLedgerTests(unittest.TestCase):
         self.assertEqual(len(self.store.tasks()), 3)
 
     # --- 一步一条账 ---------------------------------------------------------
-    def test_a_reply_that_reports_running_keeps_the_task_open_and_records_the_step(self):
+    def test_a_reply_that_reports_running_keeps_an_unapproved_task_open(self):
+        """2026-12-21 真机：待批卡被来源消息的 task.state=running 改成在办，主人回「做」时
+        待批队列为空，被当普通消息交给模型，30 分钟后卡片过期。open 只能由批准改状态。"""
         now = time.time()
         self.queue_message('om_1', now)
         task = self.store.draft_task('oc_a', '把三张表汇总成一张', now, message_id='om_1')
@@ -81,7 +83,8 @@ class TaskLedgerTests(unittest.TestCase):
                   'artifacts': [{'path': '/tmp/a.xlsx', 'kind': 'file'}]})
         self.assertTrue(result['ok'])
         ledger = self.store.get_task(task['id'])
-        self.assertEqual(ledger['state'], 'running')
+        self.assertEqual(ledger['state'], 'open', '未批准的任务不能被回话改成 running')
+        self.assertEqual([item['id'] for item in self.store.approval_queue()], [task['id']])
         self.assertEqual(len(ledger['steps']), 1)
         self.assertEqual(ledger['steps'][0]['outcome'], 'sent')
         self.assertEqual(ledger['steps'][0]['note'], '读完 1/3')
@@ -141,6 +144,8 @@ class TaskLedgerTests(unittest.TestCase):
         now = time.time()
         self.queue_message('om_1', now)
         task = self.store.draft_task('oc_a', '把三张表汇总成一张', now, message_id='om_1')
+        self.store.approve_task(task['id'], approval_mid='om_card_reply',
+                                approval_kind='quoted', hints_text='做', now=now + 1)
         event = self.claim(now + 2)
         self.store.complete_external_reply('dsh-main', event['id'], now + 3, '先做第一步', 'u' * 40,
                                            claim_token=event['claim_token'],
@@ -158,6 +163,8 @@ class TaskLedgerTests(unittest.TestCase):
         now = time.time()
         self.queue_message('om_1', now)
         task = self.store.draft_task('oc_a', '把三张表汇总成一张', now, message_id='om_1')
+        self.store.approve_task(task['id'], approval_mid='om_card_reply',
+                                approval_kind='quoted', hints_text='做', now=now + 1)
         event = self.claim(now + 2)
         for _ in range(2):
             self.store.complete_external_reply('dsh-main', event['id'], now + 3, '好了', 'u' * 40,
@@ -171,6 +178,8 @@ class TaskLedgerTests(unittest.TestCase):
         now = time.time()
         self.queue_message('om_1', now)
         task = self.store.draft_task('oc_a', '把三张表汇总成一张', now, message_id='om_1')
+        self.store.approve_task(task['id'], approval_mid='om_card_reply',
+                                approval_kind='quoted', hints_text='做', now=now + 1)
         event = self.claim(now + 2)
         self.store.complete_external_reply('dsh-main', event['id'], now + 3, '缺 3 月数据', 'u' * 40,
                                            claim_token=event['claim_token'],
@@ -201,6 +210,8 @@ class TaskLedgerTests(unittest.TestCase):
         now = time.time()
         self.queue_message('om_1', now)
         task = self.store.draft_task('oc_a', '把三张表汇总成一张', now, message_id='om_1')
+        self.store.approve_task(task['id'], approval_mid='om_card_reply',
+                                approval_kind='quoted', hints_text='做', now=now + 1)
         event = self.claim(now + 2)
         state = self.store.fail_event('dsh-main', event['id'], now + 3, 'AgentFailed',
                                       claim_token=event['claim_token'], permanent=True)
@@ -214,6 +225,8 @@ class TaskLedgerTests(unittest.TestCase):
         now = time.time()
         self.queue_message('om_1', now)
         task = self.store.draft_task('oc_a', 't', now, message_id='om_1')
+        self.store.approve_task(task['id'], approval_mid='om_card_reply',
+                                approval_kind='quoted', hints_text='做', now=now + 1)
         self.assertEqual(self.store.expire_external(now + 99999, 60), 1)
         self.assertEqual(self.store.get_task(task['id'])['state'], 'failed')
 

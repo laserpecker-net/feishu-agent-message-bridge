@@ -4919,3 +4919,97 @@ POST /approve {decision:"approve"} → ok:true, state=running, approval_kind=pan
 - 清账后的历史问答已不在 `state.sqlite3`；自动挖掘只挖水位之后的新问答，不回填旧历史（旧候选已导入）。
 - 当前 dry-run 说明短期内可能没有新候选：必须有新的“主人提问 + 已有回答”私聊 pair 才会产出。
 - LLM 失败/无 key：miner 会按既有 `LAST_RUN_KEY` 节流，24h 后才重试（不是 1 小时）；失败不丢水位、不产生候选。
+
+## 2026-12-22：任务卡回「做」却没批准、30 分钟后过期——跨任务回填 + open 被写成 running
+
+**症状**（2026-12-21 晚）：主人在私聊收到任务卡 #38，回「做」；机器人立刻回“收到，批准 #38，我把任务
+直派给干活端…”，但任务从未执行；约 30-60 分钟后收到“卡片过点没人批，我作废了”。主人问卡在哪、
+为什么没完成，并要求 review 鲁棒性/韧性。
+
+**现场时间线（只读账本 + 消费记录，未改生产库）**
+
+- 19:04:56 广告同事在群里 @ 主人（事件 551，带截图）：排查 Meta leads 跟踪。
+- 19:08:27 消费者起草任务卡 `tsk_ee21e09daaff`（卡号 #38，`state=open`，`needs=[external-system,
+  production, report]`），私聊发卡，来源消息 `om_x100b7da4334e…` 记入 `task_messages`。
+- 19:08:31 消费者回来源消息；同一轮 `attempt.json` 里的 `task` 对象却是
+  `{"id":"tsk_27435a4bd70b","state":"running","note":"收到广告同事反馈…"}`——它想回填**旧任务**
+  （`tsk_27435…` 从 12-16 起 running，是本会话 `tasks` 台账里唯一一条），但来源消息已挂到**新卡**。
+  `complete_external_reply → _apply_task_step` 只看消息映射、无视显式 `id`，把 `state=running`
+  写进了新卡；`open` 被改成 `running`，`approved_at/started_at/approval_mid` 仍全空，没有 work 事件。
+- 19:09:47 主人私聊回「做」（19:10:10 入库，事件 552）；`try_task_approval` 查 `pending_cards()` 为空
+  （新卡已在 running），于是走 `route_self_chat → teach infer` 交给模型。模型 `attempt 552` 的
+  `task=null`，没有调用 `task approve`，只在 19:10:37 回复里声称“批准 #38、直派给干活端”。
+- 19:38:31 心跳 `recover_tasks` 按“running 无 work 事件”把新卡重开为 `open`（`attempts=1`，清
+  `approval_mid`；`steps` 无恢复 note，只在 `bridge.log` 留了一条不带任务 id 的计数日志）。
+- 20:08:31 卡片按重开后的 `updated_at` 过 30 分钟；`expire_task_cards` 标 `cancelled` + note
+  `card_expired：卡片过点没人批，自动作废`；20:08:45 群里发出 outbox 581：
+  “这张卡过了 30 分钟没人点头，我作废了。要办的话重新 @ 我说一遍。”
+- 全程 **0 条 work 事件**、0 个 `artifacts`、`executor=None`；Meta 排查从未开始。
+
+**根因（四处，前两处是状态机漏洞）**
+
+1. **跨任务回填**：`_apply_task_step` / `record_task_step` 在消息已映射到任务时忽略显式 `task.id`。
+   消费者明确写了旧任务 `tsk_27435`，却把 `running`/note 写进新卡 `tsk_ee21`——来源消息成为新卡的
+   消息后，旧任务 id 不再是“可选提示”，而是被错误吞掉。新卡因此绕过审批进入 running。
+2. **open 被写成 running**：`_append_step` 对消费者回填的 `state` 几乎不设限，`open` 可直接变
+   `running`（也可被 `done/blocked/failed`）；`record_task_step` 还缺少 active 守卫，终态任务也可能
+   被迟到回填写。2026-12-17 走查已列出“`_append_step` 允许把 open/blocked 直接写成 running”，
+   但当时修法只处理了 attempts 累加和默认收口，**没封显式 `state=running`**；这次真机撞上。
+3. **模型口头批准**：事件 552 落到模型后，模型没有工具调用权限/动作，却写“批准 #38、直派给干活端”；
+   提示词没有禁止“口头批准”，也没有告知“批准不等于自动进 worker”。用户因此以为已批准、已派活。
+4. **owner 边界未说明**：卡片的 `needs` 含 `external-system`/`production`，按边界 `approve_task`
+   会派 `scope=owner`（留给人/面板），worker 不会领；而 `_announce_card` 一律说“我按卡上的步骤去办”，
+   模型更说“直派给干活端”。**即使审批链路正常，这张卡也不会自动被 worker 执行**。
+
+**改法（根治，不叠兼容层）**
+
+- `Store._clean_task_update`：`state` 只接受 `running/blocked/done/failed`（`open/cancelled` 不能由回填写）。
+- 新增 `Store._task_for_step`（`_apply_task_step` 与 `record_task_step` 共用）：消息已映射时显式
+  `task.id` 必须与映射一致，不一致**整条丢弃**并记
+  `task step dropped: mid=… mapped=… explicit=… (cross-task update)`；无映射时仍按显式 id 挂靠；
+  只有 active 任务吃更新，终态不吃。
+- `_append_step`：`open` 任务的状态一律不改（只记 step/note/artifacts；`failed/timeout` 也只记
+  failed step，不把待批卡判 failed）；显式 `state` 在 open 上被丢弃并记
+  `task step dropped state=… mid=… task=… (open card can only be approved)`；入口再加 active 守卫。
+- 提示词 `TASK_PROTOCOL` 增加「审批护栏」：待批卡不能用 `task.state=running/done` 改成在办/结案；
+  起草 `task_card` 的同一轮不要写 `task.state=running`；`task.id` 只写这条消息所属任务；看到
+  「做/不做」绕到模型时不要只在正文声称批准；`needs` 含边界外标签的卡批准后留给人/面板，不要承诺
+  “已直派给干活端”。
+- `_announce_card` 按 `scope_for_needs(needs, worker_capabilities(config))` 分档：worker 组说
+  “我按卡上的步骤去办”；owner 组说“这活超出自动干活端，留给你本人/DSH 面板接手；办完回这里”。
+- 回填失败/跨任务不再静默：两条 warning 日志落 `bridge.log`，下次可直接定位。
+- 测试：新增 `tests/test_task_incident_2026_12_21.py`（7 条：旧任务 id 回填被丢弃 + 新卡仍可「做」批准
+  并派 work；open 不能 done；失败/超时来源不把 open 判 failed；终态不吃回填；已批准任务 running 正常；
+  回执分档；提示词护栏）。`tests/test_tasks.py`、`tests/test_cli.py` 里原先把 open 卡直接回填成
+  running 的 6 处测试改成先 `approve_task`（旧断言正是事故机制）。
+
+**验证**
+
+- 全量：首轮 `2506 passed, 1 skipped, 1 failed`（唯一失败是 `test_cli` 旧用例假设 open 可被
+  `--task-state running` 回填；改成先批准后通过）；最终 **2507 passed, 1 skipped in 337.42s**。
+- 定向：`test_task_incident_2026_12_21.py`（7）+ `test_tasks.py` + `test_task_approval.py` +
+  `test_consumer_task.py` + `test_roundtable_2026_11_30.py` + `test_service.py` + `test_worker.py`
+  → 240 passed；`test_cli` 相关 1 passed。
+- 发布：`python3 install.py --with-dsh-consumer --dsh-workspace "$HOME/Documents"` → rc 0；桥 release
+  `c6842e7d1f6e2bf0`，pid 25931；consumer 26057、worker 26066；10:11:09/10:11:17 启动；
+  `running_release==installed_release`、`update_pending=false`、`authenticated=true`。
+  `doctor --assert` verdict=ok（余下 warn：旧在办 `tsk_27435…` orphan、12-19 被撤回 outbox 570、
+  旧积压 63.7h，均非本次）。配置未变（`knowledge.mining.enabled=true` 等保留）。
+- 状态备份：`<bridge home>/backups/state-pre-task-approval-fix-1797905098.sqlite3`（0600）。
+- 事故任务 `tsk_ee21e09daaff` 保持 `cancelled`；未擅自重开/批准；事件/任务数：`tasks cancelled 1 /
+  running 1`、`events done 25`、inbox 24 completed / 27 ignored。
+
+**没有做/仍存在**
+
+- **原任务没有补做**：0 work 事件，Meta 数据/看板日志都没查；要接着办需重新 @ 或明确说“重开 #38”。
+  即使重开，因 `needs` 含 `external-system/production`，批准后是 owner 任务，需本人/DSH 面板接手
+  （worker 不碰外部系统/线上环境）。
+- 审批发现仍主要靠 `parent_id` 引用或“唯一待批”；私聊卡片的 `context` 若只出现在事件 payload、
+  未进 raw `parent_id`，多张待批时单说「做」仍会 ambiguous（`批准 N` 命令可指定卡号）。本次只有
+  一张待批，唯一待批本可成立，问题不在判据。
+- 回执/作废仍发到来源群（卡片本身在私聊）；owner 任务的“需你接手”没有额外私聊提醒/后台告警，
+  `owner_work_backlog` 只在 `doctor` 里 warn。
+- `recover_tasks` 重开时仍不写 step note、日志不带任务 id；本次靠 `attempts=1` 与 `approved_at` 为空
+  推断。`recover` 的 30 分钟窗口 + 卡片 TTL 会让“误 running”在重开后仍可能过期。
+- 提示词护栏是软约束；硬约束是 `_task_for_step` / `_append_step` 的状态机。跨任务回填已整条丢弃。
+- 事故任务 `tsk_27435…` 仍是历史在办（12-16 起，owner work 已 ack，人工未收尾）；不属本次新问题。

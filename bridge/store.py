@@ -2922,7 +2922,8 @@ class Store:
             return {}
         clean = {}
         state = update.get('state')
-        if state in Store.TASK_STATES:
+        # 消费者/回复只能写这四种；open（等批）与 cancelled（叫停）只能走审批/取消路径。
+        if state in ('running', 'blocked', 'done', 'failed'):
             clean['state'] = state
         note = update.get('note')
         if isinstance(note, str) and note.strip():
@@ -2946,28 +2947,43 @@ class Store:
             clean['task_id'] = update['id']
         return clean
 
-    def _apply_task_step(self, db, message_id, now, update, outcome, error=None):
-        """在一个已开启的事务里记账：只有"还在进行中"的任务才吃这一步。
+    def _task_for_step(self, db, message_id, clean):
+        """这条消息的台账更新该落到哪个任务；落不了返回 None。
 
-        已 done/failed/cancelled 的任务不再变化——否则一条迟到的事件能把结案的任务翻回 running。
+        两条护栏（2026-12-21 真机事故）：
+        - 消息已经映射到某张任务时，update 里显式写的 ``id`` 必须与它一致；不一致就整条丢弃。
+          事故：来源消息刚被 `task draft` 挂到新卡，消费者同时想回填旧任务 `tsk_27435`，
+          `record_task_step` 只看消息映射、无视显式 id，把旧任务的 ``state=running`` 写进了新卡；
+        - 只有 active 任务吃更新；已 done/failed/cancelled 的任务不再变化。
         """
         if not isinstance(message_id, str) or not message_id:
             return None
         row = db.execute('''SELECT t.* FROM tasks t JOIN task_messages m ON m.task_id=t.id
             WHERE m.message_id=?''', (message_id,)).fetchone()
-        if row is None:
-            clean_hint = self._clean_task_update(update or {})
-            task_id = clean_hint.get('task_id')
-            if not task_id:
+        if row is not None:
+            explicit = clean.get('task_id')
+            if explicit and explicit != row['id']:
+                logging.getLogger(__name__).warning(
+                    'task step dropped: mid=%s mapped=%s explicit=%s (cross-task update)',
+                    message_id, row['id'], explicit)
                 return None
-            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is None:
-                return None
-            db.execute('INSERT OR IGNORE INTO task_messages(message_id,task_id) VALUES (?,?)',
-                       (message_id, task_id))
-        if row['state'] not in self.TASK_ACTIVE_STATES:
+            return row if row['state'] in self.TASK_ACTIVE_STATES else None
+        task_id = clean.get('task_id')
+        if not task_id:
             return None
+        row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+        if row is None or row['state'] not in self.TASK_ACTIVE_STATES:
+            return None
+        db.execute('INSERT OR IGNORE INTO task_messages(message_id,task_id) VALUES (?,?)',
+                   (message_id, task_id))
+        return row
+
+    def _apply_task_step(self, db, message_id, now, update, outcome, error=None):
+        """在一个已开启的事务里记账：只有"还在进行中"的任务才吃这一步。"""
         clean = self._clean_task_update(update or {})
+        row = self._task_for_step(db, message_id, clean)
+        if row is None:
+            return None
         if outcome != 'sent':
             clean['state'] = clean.get('state') or 'failed'
         return self._append_step(db, row, message_id, now, clean, outcome, error)
@@ -2983,20 +2999,14 @@ class Store:
         """
         clean = self._clean_task_update(update or {})
         with self._transaction() as db:
-            row = db.execute('''SELECT t.* FROM tasks t JOIN task_messages m ON m.task_id=t.id
-                WHERE m.message_id=?''', (message_id,)).fetchone()
+            row = self._task_for_step(db, message_id, clean)
             if row is None:
-                task_id = clean.get('task_id')
-                if not task_id:
-                    return None
-                row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
-                if row is None:
-                    return None
-                db.execute('INSERT OR IGNORE INTO task_messages(message_id,task_id) VALUES (?,?)',
-                           (message_id, task_id))
+                return None
             return self._append_step(db, row, message_id, now, clean, outcome, error)
 
     def _append_step(self, db, task, message_id, now, clean, outcome, error):
+        if task['state'] not in self.TASK_ACTIVE_STATES:
+            return None
         task_id = task['id']
         decoded = self._task(db, task)
         steps = decoded['steps']
@@ -3019,7 +3029,19 @@ class Store:
                 artifacts.append(item)
                 seen.add(item['path'])
         state = clean.get('state')
-        if state is None:
+        if state not in ('running', 'blocked', 'done', 'failed'):
+            state = None
+        if task['state'] == 'open' and state is not None:
+            logging.getLogger(__name__).warning(
+                'task step dropped state=%s mid=%s task=%s (open card can only be approved)',
+                state, message_id, task_id)
+        if task['state'] == 'open':
+            # 待批卡只能由 approve_task/reject_task 改状态；回一句话或消费者回填不能把
+            # open 变成 running/done/failed。2026-12-21 真机：卡片刚建好就被来源消息的
+            # task.state=running 改成在办，主人回「做」时待批队列为空，被当普通消息交给模型；
+            # 30 分钟后卡片过期，任务从未派活。
+            state = None
+        elif state is None:
             # 消费者没有回填台账时，桥不替它猜"这活做完了"：
             # - 失败的步骤：这一步确实失败了，任务进 failed（事实）；
             # - **已批准**的单步任务（state=running）且回复发出去了：这句话就是整个活，收口成 done；

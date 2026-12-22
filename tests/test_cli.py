@@ -1813,6 +1813,9 @@ class TaskCommandTests(unittest.TestCase):
         task = self.seed_task()
         store = self.open_store()
         try:
+            # 先批准再回话：open 卡只能由 approve_task 进 running（2026-12-21 事故后）。
+            store.approve_task(task['id'], approval_mid='om_card', approval_kind='quoted',
+                               hints_text='做', now=time.time())
             store.connection.execute(
                 'INSERT INTO inbox(id,state,received_at,next_due,chat_id,sender_id) VALUES (?,?,?,?,?,?)',
                 ('om_step', 'external_queued', time.time(), time.time(), 'oc_test', 'ou_user'))
