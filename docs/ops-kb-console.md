@@ -44,7 +44,7 @@ ssh root@<host> "ln -sfn /opt/feishu-kb/releases/$R /opt/feishu-kb/current && sy
 ssh root@<host> "ln -sfn /opt/feishu-kb/releases/<旧id> /opt/feishu-kb/current && systemctl restart kb-console"
 ```
 
-**迁移只进不退**：schema 版本高于二进制会拒绝启动；回滚前若已迁移，必须用 `kb-console-admin export` 先取数据。
+投递状态升级至 schema v2。先暂停旧投递进程并备份完整数据库，再升级控制台，最后升级设备。v1 二进制拒绝 v2 数据库。若要跨版本回退，先保存新增决定和投递记录，恢复匹配的升级前快照，再按远端实际状态核对差异。不要直接重放发送结果未知的请求。
 
 ## 4. 证书
 
@@ -96,7 +96,7 @@ sudo -u feishu-kb bash -c 'set -a; . /etc/feishu-kb/env; set +a; /opt/feishu-kb/
 - `include_group:false`：只挖本人私聊里"主人提问 + 已有回答"的 pair；群聊默认不挖。
 - `min_score:0.7`：只把 `value_score >= 0.7`（recommended）的候选送待确认；要全部候选改 `0.0`。
 - `max_questions`：单轮最多取多少个提问（默认 60）；`MAX_CANDIDATES_PER_CALL=10` 在 miner 内。
-- 数据边界：近期私聊问答会送 LLM（`miner.env`）提炼；候选文本落到控制台 PG（pending，确认前不给任何人用）。
+- 数据边界：经本人明确授权后，筛选过的近期私聊问答会送公司模型提炼；候选文本落到控制台 PG（pending，确认前不给任何人用）。
   不接受这个边界就把 `enabled` 设回 `false`。
 
 查看/验证：

@@ -8,7 +8,6 @@ tier：high(K≥0.7 且 S′≥0.6) / normal(0.45–0.7) / borderline(0.40–0.4
 """
 import io
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -21,6 +20,7 @@ sys.path.insert(0, str(REPO))
 
 from bridge import knowledge_quality as kq  # noqa: E402
 from bridge.knowledge_miner import assign_buckets  # noqa: E402
+from tests.company_double import FakeCompany, installed  # noqa: E402
 from tools import review_candidates as review  # noqa: E402
 
 
@@ -174,32 +174,32 @@ class AcceptKnowledgeGateTests(unittest.TestCase):
             calls.append(kwargs)
             return {'state': 'ok', 'id': 'k-2', 'deduped': False, 'owner_name': '示例成员'}
 
-        with patch.dict(os.environ, {'MINER_LLM_BASE': 'http://llm.invalid/v1',
-                                     'MINER_LLM_KEY': 'fake-key'}), \
-                patch.object(review.miner, 'call_llm_messages', return_value=approved), \
+        fake_company = FakeCompany(permitted=True, content=json.dumps(approved))
+        with installed(fake_company), \
                 patch.object(review.shared_teach, 'share_teaching', fake_share):
             code2, out2, _err2 = self.run_review(
                 ['--file', str(self.path), 'accept', '1', '--review-borderline', '--yes'])
         self.assertEqual(code2, 0, out2)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]['source']['quality']['tier'], 'borderline')
+        self.assertEqual(fake_company.complete_calls[0]['purpose'], 'mining')
 
-    def test_borderline_without_model_key_is_refused(self):
+    def test_borderline_without_authorization_is_refused(self):
         row = self.row('边界', '归因窗口按最近 7 天统计。', 0.42, 'borderline')
         self.seed(row)
         row['knowledge_score'] = 0.42
         row['quality_tier'] = 'borderline'
         self.write_simple([row])
-        env = {key: os.environ[key] for key in ('MINER_LLM_BASE', 'MINER_LLM_KEY')
-               if key in os.environ}
-        cleared = {key: '' for key in ('MINER_LLM_BASE', 'MINER_LLM_KEY')}
-        with patch.dict(os.environ, cleared), \
+        fake_company = FakeCompany(permitted=False)
+        with installed(fake_company), \
                 patch.object(review.shared_teach, 'share_teaching',
                              side_effect=AssertionError('不该写库')):
             code, _out, err = self.run_review(
                 ['--file', str(self.path), 'accept', '1', '--review-borderline', '--yes'])
         self.assertEqual(code, 2)
         self.assertIn('复核不可用', err)
+        self.assertIn('未授权', err)
+        self.assertEqual(fake_company.complete_calls, [])
 
     def test_list_filters_by_min_knowledge_and_tier(self):
         high = self.row('高分', '报销流程：先在 OA 提申请。', 0.8, 'high')

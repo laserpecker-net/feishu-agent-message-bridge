@@ -108,7 +108,8 @@ class UploadPlanTests(WorkerCase):
         kinds = [row['kind'] for row in self.outbox_rows()]
         self.assertEqual(kinds, ['say'], '能力不足时只发摘要，不许先承诺文件')
         body = self.store.connection.execute('SELECT body FROM outbox').fetchone()['body']
-        self.assertNotIn('单独发在群里', body)
+        self.assertNotIn('已排队回传', body)
+        self.assertIn('1 个文件未排队回传', body)
         self.assertEqual(self.store.get_task(task_id)['state'], 'done')
 
     def test_verified_capability_queues_the_file_after_the_summary(self):
@@ -123,7 +124,7 @@ class UploadPlanTests(WorkerCase):
         self.assertTrue(attach['path'].endswith('out/report.csv'))
         self.assertEqual(attach['sha256'], hashlib.sha256(b'a,b\n1,2\n').hexdigest())
         self.assertIn('out/report.csv', attach['path'])
-        self.assertIn('单独发在群里', self.store.connection.execute(
+        self.assertIn('已排队回传', self.store.connection.execute(
             'SELECT body FROM outbox WHERE kind="say"').fetchone()['body'])
         self.assertTrue((self.home / 'work' / task_id / 'space' / 'out' / 'report.csv').is_file())
 
@@ -135,6 +136,16 @@ class UploadPlanTests(WorkerCase):
         attach = [json.loads(row['attach']) for row in self.outbox_rows() if row['kind'] == 'file']
         self.assertEqual(len(attach), 1, '符号链接不许当产物回传')
         self.assertNotIn('link.txt', attach[0]['path'])
+
+    def test_all_files_beyond_the_limit_are_reported(self):
+        self.publish_capability('verified')
+        space = self.home / 'work' / 'tmp' / 'space'
+        space.mkdir(parents=True)
+        files = [{'path': '%d.csv' % i} for i in range(worker_module.UPLOAD_LIMIT + 2)]
+        for f in files:
+            (space / f['path']).write_text('a,b')
+        plan, skipped = self.worker._upload_plan({'space': str(space), 'artifacts': files})
+        self.assertEqual((len(plan), skipped), (worker_module.UPLOAD_LIMIT, 2))
 
     def test_queueing_is_idempotent(self):
         self.publish_capability('verified')
@@ -322,7 +333,7 @@ class SummaryWordingTests(unittest.TestCase):
     def test_the_summary_says_how_many_files_are_coming(self):
         text = report.group_done(answer='好了', artifacts=[{'path': 'a.csv', 'bytes': 4}],
                                  space='/w', files_out=2)
-        self.assertIn('另外 2 个文件我单独发在群里', text)
+        self.assertIn('已排队回传 2 个文件', text)
         self.assertNotIn('另外 0 个', report.group_done(answer='好了', artifacts=[], files_out=0))
 
 

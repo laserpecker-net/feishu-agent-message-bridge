@@ -117,7 +117,7 @@ if (Test-Administrator) {
     Write-Pass '当前是管理员'
 }
 else {
-    Write-Fail '当前不是管理员' '右键这个文件 -> 以管理员身份运行（01 装 WSL/sshd 必须要管理员）。'
+    Write-Fail '当前不是管理员' '右键这个文件 -> 以管理员身份运行（01 装 WSL 必须要管理员）。'
 }
 
 # ---------------------------------------------------------------- 2. 系统事实
@@ -219,10 +219,10 @@ if ($sshd -and $sshd.Status -eq 'Running') {
     Write-Pass ("sshd：Running / {0}（01 会跳过安装）" -f $sshd.StartType)
 }
 elseif ($sshd) {
-    Write-WarnLine ("sshd：已安装但 {0}（01 会启动并设为自启）" -f $sshd.Status)
+    Write-WarnLine ("sshd：已安装但 {0}（默认不启动）" -f $sshd.Status)
 }
 else {
-    Write-WarnLine 'sshd：未安装（01 的 D 阶段会装 Windows OpenSSH Server；不想开就说 -SkipOpenSsh，但以后就没法远程帮你排查）'
+    Write-WarnLine 'sshd：未安装（默认不安装，不影响本机工作台）'
 }
 $port22Busy = $false
 try {
@@ -236,7 +236,7 @@ if ($port22Busy) {
     Write-WarnLine '本机 127.0.0.1:22 已有人在听。注意：WSL 活着时 wslrelay 也会占 22，所以「连得上」不代表 Windows sshd 在跑——真正的判据是 01/02 里读 SSH banner。'
 }
 else {
-    Write-Pass '本机 127.0.0.1:22 目前空闲（01 装好 sshd 后会在 listen）'
+    Write-Pass '本机 127.0.0.1:22 目前空闲（不影响本机工作台）'
 }
 
 # ---------------------------------------------------------------- 6. 载荷完整性

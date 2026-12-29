@@ -272,7 +272,7 @@ def _bump_attempts(home, refs):
         _rewrite(home, rows)
 
 
-def replay(home, now_ms=None, budget_ms=None, exclude_refs=None):
+def replay(home, now_ms=None, budget_ms=None, exclude_refs=None, deadline=None):
     """放一批待重放计量：``{'attempted','sent','applied','rejected','dropped','lost','skipped','error'}``。
 
     ``exclude_refs``：这一轮 claim **刚试过**的 event_ref，不要在同一轮里再发一次
@@ -296,8 +296,12 @@ def replay(home, now_ms=None, budget_ms=None, exclude_refs=None):
         if isinstance(last, int) and now - last < REPLAY_INTERVAL_MS:
             result['skipped'] = 'throttled'
             return result
-        if isinstance(budget_ms, (int, float)) and not isinstance(budget_ms, bool) \
-                and budget_ms < REPLAY_MIN_BUDGET_MS:
+        # claim 传进来的是一条单调时钟截止线：重放和 retrieve/usage/probe 共用它，
+        # 剩余不足 200ms（协议的最小一次 usage 预算）就不放，避免把 claim 拖过 700ms。
+        remaining = (shared_teach.remaining_ms(deadline)
+                     if deadline is not None else budget_ms)
+        if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) \
+                and remaining < REPLAY_MIN_BUDGET_MS:
             result['skipped'] = 'budget'
             return result
         batch = rows[:MAX_BATCH]
@@ -306,19 +310,26 @@ def replay(home, now_ms=None, budget_ms=None, exclude_refs=None):
             if row['teaching_ids']:
                 events[row['event_ref']] = list(row['teaching_ids'])
         refs = {row['event_ref'] for row in batch}
-        with shared_teach.file_lock(lock_path(home), LOCK_TIMEOUT_MS) as acquired:
+        lock_ms = LOCK_TIMEOUT_MS if deadline is None else min(LOCK_TIMEOUT_MS, remaining)
+        with shared_teach.file_lock(lock_path(home), lock_ms) as acquired:
             if not acquired:
                 result['skipped'] = 'locked'
                 return result
-            # 节流时间先落盘：失败也算"试过"，避免每轮 claim 都去撞一次必失败的请求。
-            shared_teach.note_replay(home, now)
+            if deadline is not None and shared_teach.remaining_ms(deadline) < REPLAY_MIN_BUDGET_MS:
+                result['skipped'] = 'budget'
+                return result
             if not events:
                 _rewrite(home, [row for row in read(home)
                                 if row['event_ref'] not in refs])
                 result['dropped'] = len(batch)
                 return result
+            usage = shared_teach.report_usage(home, events, deadline=deadline)
+            if not usage.get('sent', True):
+                result['skipped'] = 'budget' if usage.get('deadline_exhausted') else 'unsent'
+                result['error'] = usage.get('error_code')
+                return result
+            shared_teach.note_replay(home, now)
             result['attempted'] = True
-            usage = shared_teach.report_usage(home, events)
             result['sent'] = len(events)
             if usage.get('state') == 'ok':
                 result['applied'] = usage.get('applied') or 0

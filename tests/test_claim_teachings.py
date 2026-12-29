@@ -82,11 +82,13 @@ class ClaimFixture(unittest.TestCase):
             teach.append(self.home, teach.new_entry(kind, text, 'om_t%d' % index, self.now))
 
     def queue_event(self, mid, text='包装尺寸表在哪', chat_type=None):
-        payload = {'message_id': mid, 'chat_id': 'oc_self', 'sender_id': 'ou_sender',
-                   'text': text}
+        payload = {'message_id': mid, 'chat_id': 'oc_self', 'sender_id': DEFAULT_OPEN_ID,
+                   'personal': True, 'sender_type': 'user', 'chat_type': 'p2p', 'text': text}
         if chat_type:
             payload['chat_type'] = chat_type
         with self.store._transaction() as db:
+            db.execute("INSERT INTO inbox(id,state,received_at,chat_id,sender_id,sender_type,text) "
+                       "VALUES(?,'completed',?,'oc_self',?,'user',?)", (mid, self.now, DEFAULT_OPEN_ID, text))
             cursor = db.execute(
                 """INSERT INTO events(kind,dedupe_key,payload,created_at,state,next_due)
                    VALUES('message',?,?,?,'pending',?)""",
@@ -111,14 +113,14 @@ class ClaimFixture(unittest.TestCase):
 
 class ClaimCase(ClaimFixture):
     def test_claim_added_latency_under_700ms(self):
-        """慢 KS（400ms 不回）时 claim 的额外耗时 ≤700ms（PROTOCOL §0/§11）。
+        """慢 KS（1200ms 不回，明确高于 400ms 读超时/500ms 硬上限）时 claim 仍 ≤700ms。
 
-        基线用"没有 knowledge 配置"下的同一段编排测；两次都走真的 Store + 本地检索，
-        差值只剩 KS 那一跳（这里会先撞 read 400ms 超时 → 整批远端丢弃、纯本地返回）。
+        旧用例把服务端延迟设成恰好 400ms，正好压在 read 超时线上：两侧都可能发生，
+        既可能真的读到响应，也可能超时，测出来的"额外耗时"没有确定含义。这里让
+        响应**明确晚于**读取硬上限，claim 必须按时降级成本地教材；上限仍是 700ms。
         """
         self.enable_teach(('principle', '本地准则'))
-        # 墙钟差值在整机负载下会被调度噪声放大（2026-12-01/02 全量跑各偶发一次红），
-        # 所以取两轮里**最小**的差值：判据仍是协议里的 700ms，只是不让机器噪声判死。
+        # 墙钟差值在整机负载下会被调度噪声放大，取两轮里最小的差值；判据仍是 700ms。
         deltas = []
         for round_index in range(2):
             self.write_config(knowledge=False)
@@ -129,7 +131,7 @@ class ClaimCase(ClaimFixture):
 
             self.write_config()  # 恢复 knowledge（指向本地假 KS）
             self.double.respond_with(Response(status=200, json_body=retrieve_payload(),
-                                              delay_ms=400))
+                                              delay_ms=1200))
             self.queue_event('om_slow_%d' % round_index)
             started = time.monotonic()
             views, _claimed, logs = self.run_claim()
@@ -140,6 +142,57 @@ class ClaimCase(ClaimFixture):
         best = min(deltas)
         self.assertLess(best, 0.7, 'claim 为慢 KS 多等了 %dms（两轮：%s）'
                         % (int(best * 1000), [int(d * 1000) for d in deltas]))
+
+    def test_claim_shared_deadline_stops_usage_after_retrieve(self):
+        """可控时钟：retrieve 吃掉 600ms 后，usage 不再开第二条 socket，计量留给重放。
+
+        700ms 是 retrieve + 计量重放 + usage + probe **共享**的一条单调时钟线。这里把
+        claim/shared_teach 的时钟固定成可控对象，让假 retrieve 恰好推进 600ms；
+        剩余 100ms 不够一次 usage 的 200ms 硬上限，所以 usage 只能先写 pending。
+        """
+        from types import SimpleNamespace
+        self.enable_teach(('principle', '本地准则'))
+        (self.home / 'knowledge-state.json').write_text(
+            json.dumps({'last_probe_ms': int(self.now * 1000)}), encoding='utf-8')
+
+        class Clock(object):
+            def __init__(self, value):
+                self.value = value
+
+            def monotonic(self):
+                return self.value
+
+        clock = Clock(1000.0)
+
+        def fake_fetch(_home, items, **kwargs):
+            self.assertIsNotNone(kwargs.get('deadline'))
+            clock.value += 0.6  # 模拟真实 retrieve 用掉 600ms，而不是真的 sleep
+            return {'state': 'ok', 'queries_n': len(items), 'rev': 1,
+                    'results': {item['event_ref']: {
+                        'charter': [],
+                        'notes': [{'id': 'k-note-controlled', 'text': '远端资料正文',
+                                   'kind': 'fact', 'scope': 'company',
+                                   'text_hash': 'c' * 32, 'score': 0.9}]}
+                        for item in items}}
+
+        self.queue_event('om_clock_deadline')
+        with unittest.mock.patch.object(claim, 'time',
+                                        SimpleNamespace(monotonic=clock.monotonic)), \
+                unittest.mock.patch.object(shared_teach, 'time',
+                                           SimpleNamespace(monotonic=clock.monotonic)), \
+                unittest.mock.patch.object(shared_teach, 'fetch_remote',
+                                           side_effect=fake_fetch):
+            views, _claimed, logs = self.run_claim()
+        self.assertEqual(len(views), 1)
+        self.assertFalse(logs[0]['usage_attempted'])
+        self.assertTrue(logs[0]['deadline_exhausted'])
+        self.assertEqual(logs[0]['degraded_reason'], 'deadline')
+        self.assertEqual(knowledge_pending.count(self.home), 1)
+        # usage 没发出去（也就没有任何早于截止线的 socket）；pending 留给下一轮 replay。
+        self.assertEqual(self.double.requests_for('/v1/usage'), [])
+        row = knowledge_pending.read(self.home)[0]
+        self.assertTrue(row['event_ref'])
+        self.assertEqual(row['teaching_ids'], ['k-note-controlled'])
 
     def test_claim_ks_down_still_returns_events(self):
         """KS 连不上：claim 照常返回事件，teachings 只剩本地，且 enabled 仍为 True。"""
@@ -331,12 +384,15 @@ class ClaimCase(ClaimFixture):
             self.assertTrue(any(entry['id'].startswith('ks:')
                                 for entry in view['payload']['teachings']['charter']))
 
-    def test_group_batch_uses_group_chat_type(self):
+    def test_group_excluded_from_personal_batch(self):
         self.enable_teach(('principle', '本地准则'))
         self.queue_event('om_1', text='预算表在哪', chat_type='p2p')
         self.queue_event('om_2', text='另一条问题：包装尺寸', chat_type='group')
-        self.run_claim()
-        self.assertEqual(self.double.requests_for('/v1/retrieve')[0].json['chat_type'], 'group')
+        views, _, _ = self.run_claim()
+        request = self.double.requests_for('/v1/retrieve')[0].json
+        self.assertEqual(request['chat_type'], 'p2p')
+        self.assertNotIn('另一条问题', str(request))
+        self.assertFalse(views[1]['payload']['teachings']['enabled'])
 
     # -- usage --------------------------------------------------------------
 
@@ -589,10 +645,14 @@ class SharedClaimLoopTests(unittest.TestCase):
         self.gateway = gateway.Gateway(self.store, self.home, self.TOKEN, clock=lambda: self.now)
         self.auth = {'Authorization': 'Bearer ' + self.TOKEN}
         with self.store._transaction() as db:
+            db.execute("INSERT INTO inbox(id,state,received_at,chat_id,sender_id,sender_type,text) "
+                       "VALUES('om_1','completed',?,'oc_self',?,'user','包装尺寸表在哪')",
+                       (self.now,DEFAULT_OPEN_ID))
             db.execute("""INSERT INTO events(kind,dedupe_key,payload,created_at,state,next_due)
                           VALUES('message',?,?,?,'pending',?)""",
                        ('message:om_1', json.dumps({'message_id': 'om_1', 'chat_id': 'oc_self',
-                                                    'sender_id': 'ou_sender',
+                                                    'sender_id': DEFAULT_OPEN_ID, 'personal': True,
+                                                    'sender_type': 'user', 'chat_type': 'p2p',
                                                     'text': '包装尺寸表在哪'},
                                                    ensure_ascii=False), self.now, self.now))
 

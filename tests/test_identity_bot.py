@@ -100,7 +100,15 @@ class BotContractTests(unittest.TestCase):
         result = self.identity.collect('live', 1000, 2000)
         self.assertEqual(result['ids'], ['om_' + 'a' * 20])
         self.assertIsNone(result['next_token'])
+        self.assertEqual(result['notice'], 'bot_incomplete')
         self.assertEqual([call[0] for call in calls], ['oc_1', 'oc_2'], '一个会话失败不该拖垮整窗')
+
+    def test_incomplete_page_and_failed_chat_are_both_incomplete(self):
+        self.identity.inventory = lambda: [{'chat_id': 'oc_one'}]
+        self.identity.chat_messages = lambda *args: ([], False)
+        self.assertEqual(self.identity.collect('live', 0, 1000)['notice'], 'bot_incomplete')
+        self.identity.chat_messages = lambda *args: ([], True)
+        self.assertIsNone(self.identity.collect('live', 0, 1000)['notice'])
 
     def test_sidecar_argv_points_at_sidecar_index(self):
         argv = self.identity.sidecar_argv()

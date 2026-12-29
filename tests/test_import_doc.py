@@ -6,6 +6,7 @@
 
 lark-cli 与 LLM 都被 mock：测试不联网、不要求 lark 登录、不读任何真实文档。
 """
+import inspect
 import io
 import json
 import sys
@@ -21,6 +22,7 @@ sys.path.insert(0, str(REPO))
 
 from tools import import_doc  # noqa: E402
 from tools import mine_teachings as miner  # noqa: E402
+from tests.company_double import FakeCompany, installed  # noqa: E402
 
 TOKEN = 'docTESTtoken0001'
 HOST = 'example.test'
@@ -45,24 +47,13 @@ def fake_fetch(text, *, token=TOKEN, title='报销与付款流程'):
     return fetch
 
 
-def fake_llm(kind='pointer', text=CANDIDATE_TEXT, name='报销审批路径',
-             expose='know', confidence=0.8):
-    calls = []
-
-    def call(base_url, api_key, model, messages, timeout=None):
-        calls.append(messages)
-        user = messages[-1]['content'] if messages else ''
-        ref = None
-        marker = 'ref='
-        if marker in user:
-            tail = user.split(marker, 1)[1]
-            ref = tail.split()[0].strip()
-        return [{'name': name, 'text': text, 'kind': kind, 'expose': expose,
-                 'confidence': confidence, 'evidence_refs': [ref] if ref else [],
-                 'reason': '流程可复用'}]
-
-    call.calls = calls
-    return call
+def llm_json(*, kind='pointer', text=CANDIDATE_TEXT, name='报销审批路径',
+             expose='know', confidence=0.8, refs=None):
+    """公司通道返回的 chat completion 文本：模型只输出 JSON 数组。"""
+    return json.dumps([{'name': name, 'text': text, 'kind': kind, 'expose': expose,
+                        'confidence': confidence,
+                        'evidence_refs': refs or [TOKEN + '#0'],
+                        'reason': '流程可复用'}], ensure_ascii=False)
 
 
 class ImportCase(unittest.TestCase):
@@ -75,10 +66,14 @@ class ImportCase(unittest.TestCase):
         self.home = root / 'home'
         self.home.mkdir()
         self.now = time.time()
+        # 公司通道替身：只认 permitted/complete 新契约，不联网、不读独立凭据文件。
+        self.company = FakeCompany(permitted=True, content='[]')
+        company_context = installed(self.company)
+        company_context.__enter__()
+        self.addCleanup(company_context.__exit__, None, None, None)
 
     def run_import(self, doc=DOC_URL, **kwargs):
-        options = dict(dry_run=False, base_url='http://llm.invalid/v1', model='fake-model',
-                       api_key='fake-key', repo=self.repo, now=self.now)
+        options = dict(dry_run=False, repo=self.repo, now=self.now)
         options.update(kwargs)
         return import_doc.import_doc(doc, home=self.home, **options)
 
@@ -123,16 +118,19 @@ class FetchDocTests(ImportCase):
 
 class NormalImportTests(ImportCase):
     def test_normal_doc_produces_candidate_with_doc_evidence(self):
-        fake = fake_llm()
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)), \
-                patch.object(miner, 'call_llm_messages', fake):
+        self.company.content = llm_json()
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)):
             stats, candidates = self.run_import()
         expected_chunks = len(import_doc.chunk_text(NORMAL_DOC))
         self.assertEqual(stats['chars'], len(NORMAL_DOC))
         self.assertEqual(stats['chunks'], expected_chunks)
         self.assertTrue(stats['eligible_chunks'])
         self.assertEqual(stats['candidates'], 1)
-        self.assertTrue(fake.calls, '正常文档必须送去提炼')
+        self.assertTrue(self.company.complete_calls, '正常文档必须送去提炼')
+        call = self.company.complete_calls[0]
+        self.assertEqual(call['home'], str(self.home))
+        self.assertEqual(call['purpose'], 'digest')
+        self.assertEqual(call['messages'][-1]['role'], 'user')
         refs = candidates[0]['evidence_refs']
         self.assertEqual(len(refs), 1)
         self.assertTrue(refs[0].startswith(TOKEN + '#'), refs)
@@ -148,25 +146,24 @@ class NormalImportTests(ImportCase):
             self.assertEqual(miner.filter_hits(row['name'] + '\n' + row['text']), [])
 
     def test_candidate_text_with_sensitive_content_is_dropped_at_candidate_layer(self):
-        fake = fake_llm(text='给客户的报价按底价的九折执行，不要外传。')
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)), \
-                patch.object(miner, 'call_llm_messages', fake):
+        self.company.content = llm_json(text='给客户的报价按底价的九折执行，不要外传。')
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)):
             stats, candidates = self.run_import()
         self.assertEqual(candidates, [])
         self.assertEqual(stats['dropped_candidates']['filtered'], 1)
         self.assertIsNone(stats['output'])
 
     def test_allow_rules_controls_principle_kind(self):
-        fake = fake_llm(kind='principle', text='对外口径：价格一律以报价单为准，不在群里报底价。')
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)), \
-                patch.object(miner, 'call_llm_messages', fake):
+        self.company.content = llm_json(
+            kind='principle', text='对外口径：价格一律以报价单为准，不在群里报底价。')
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)):
             stats, candidates = self.run_import()
         self.assertEqual(candidates, [], '默认不允许 principle')
         self.assertEqual(stats['dropped_candidates']['invalid'], 1)
 
-        clean_rule = fake_llm(kind='principle', text='对外统一口径：信息以合同文本为准。')
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)), \
-                patch.object(miner, 'call_llm_messages', clean_rule):
+        self.company.content = llm_json(
+            kind='principle', text='对外统一口径：信息以合同文本为准。')
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)):
             stats2, candidates2 = self.run_import(allow_rules=True)
         self.assertEqual(len(candidates2), 1)
         self.assertEqual(candidates2[0]['kind'], 'principle')
@@ -174,8 +171,8 @@ class NormalImportTests(ImportCase):
     def test_stats_never_contain_document_body(self):
         marker = '这是一段只在正文里出现的标记文字'
         doc = '# 标题\n\n' + marker + '\n\n' + NORMAL_DOC
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(doc)), \
-                patch.object(miner, 'call_llm_messages', fake_llm()):
+        self.company.content = llm_json()
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(doc)):
             stats, _candidates = self.run_import()
         payload = json.dumps(stats, ensure_ascii=False)
         self.assertNotIn(marker, payload)
@@ -185,11 +182,10 @@ class NormalImportTests(ImportCase):
 class RejectionAndChunkingTests(ImportCase):
     def test_doc_with_phone_is_rejected_without_echoing_body(self):
         doc = NORMAL_DOC + '\n对接人手机号 13800138000，有事直接打。\n'
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(doc)), \
-                patch.object(miner, 'call_llm_messages',
-                             side_effect=AssertionError('拒绝的文档不许送去提炼')):
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(doc)):
             stats, candidates = self.run_import(dry_run=True)
         self.assertEqual(candidates, [])
+        self.assertEqual(self.company.complete_calls, [], '拒绝的文档不许送去提炼')
         self.assertEqual(stats['rejected']['filters'], ['pii'])
         payload = json.dumps(stats, ensure_ascii=False)
         self.assertNotIn('13800138000', payload)
@@ -204,25 +200,35 @@ class RejectionAndChunkingTests(ImportCase):
 
     def test_long_doc_is_chunked_and_dry_run_makes_no_llm_call(self):
         doc = ('公司流程说明：审批走 OA，单据按项目编号归档，便于季度对账。\n\n' * 300)
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(doc)), \
-                patch.object(miner.urllib.request, 'urlopen',
-                             side_effect=AssertionError('dry-run 不许联网')) as urlopen:
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(doc)):
             stats, candidates = self.run_import(dry_run=True)
-        self.assertEqual(urlopen.call_count, 0)
+        self.assertEqual(self.company.complete_calls, [])
         self.assertEqual(candidates, [])
         self.assertGreater(stats['chunks'], 5)
         self.assertEqual(stats['llm_calls'], 0)
         self.assertIsNone(stats['output'])
         self.assertFalse((self.repo / 'var').exists(), 'dry-run 不该创建候选目录')
 
-    def test_missing_key_is_reported_without_network(self):
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)), \
-                patch.object(miner.urllib.request, 'urlopen',
-                             side_effect=AssertionError('没 key 不许联网')) as urlopen:
-            stats, candidates = self.run_import(api_key=None, base_url=None)
-        self.assertEqual(urlopen.call_count, 0)
+    def test_unauthorized_is_disabled_and_does_not_read_doc(self):
+        self.company.allowed = False
+        with patch.object(import_doc, 'fetch_doc',
+                          side_effect=AssertionError('未授权不许读文档')):
+            stats, candidates = self.run_import()
         self.assertEqual(candidates, [])
-        self.assertIn('MINER_LLM_KEY', stats['error'])
+        self.assertEqual(stats['state'], 'unauthorized')
+        self.assertIn('未授权', stats['error'])
+        self.assertEqual(self.company.complete_calls, [])
+
+    def test_model_network_error_is_sanitized(self):
+        secret = 'https://llm.invalid/v1?token=sk-live-secret'
+        self.company.error = OSError('cannot connect to %s' % secret)
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)):
+            stats, candidates = self.run_import()
+        self.assertEqual(candidates, [])
+        payload = json.dumps(stats, ensure_ascii=False)
+        self.assertNotIn(secret, payload)
+        self.assertNotIn('sk-live-secret', payload)
+        self.assertIn('OSError', stats['error'])
 
     def test_chunk_text_has_overlap_and_respects_bounds(self):
         chunks = import_doc.chunk_text('a' * 2500, size=1200, overlap=100)
@@ -320,8 +326,6 @@ class CliEntryTests(ImportCase):
     def test_main_dry_run_prints_stats_and_returns_0(self):
         out = io.StringIO()
         with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)), \
-                patch.object(miner.urllib.request, 'urlopen',
-                             side_effect=AssertionError('dry-run 不许联网')), \
                 redirect_stdout(out):
             code = import_doc.main(['--doc', DOC_URL, '--dry-run', '--home', str(self.home)])
         self.assertEqual(code, 0)
@@ -339,25 +343,24 @@ class CliEntryTests(ImportCase):
         stats = json.loads(out.getvalue())
         self.assertEqual(stats['rejected']['filters'], ['pii'])
 
+    def test_cli_has_no_endpoint_or_key_flags(self):
+        for flag in ('--base-url', '--api-key-env', '--model'):
+            with self.assertRaises(SystemExit):
+                import_doc.parse_args(['--doc', DOC_URL, flag, 'x'])
+
+    def test_import_signature_has_no_credential_parameters(self):
+        parameters = set(inspect.signature(import_doc.import_doc).parameters)
+        self.assertFalse(parameters & {'base_url', 'api_key', 'key', 'model'})
+
 
 class AllowBizAndDenyTests(ImportCase):
     """C-03：``--allow-biz`` 只放宽业务词；``--deny-candidate-regex`` 在候选层做否定。"""
 
     BIZ_DOC = NORMAL_DOC + '\n毛利=平台售价-采购成本的差额，仅供参考。\n'
 
-    def fake_llm(self, text, kind='fact'):
-        calls = []
-
-        def call(base_url, api_key, model, messages, timeout=None):
-            calls.append(messages)
-            user = messages[-1]['content'] if messages else ''
-            ref = user.split('ref=', 1)[1].split()[0].strip() if 'ref=' in user else None
-            return [{'name': '预算流程', 'text': text, 'kind': kind, 'expose': 'know',
-                     'confidence': 0.7, 'evidence_refs': [ref] if ref else [],
-                     'reason': '流程'}]
-
-        call.calls = calls
-        return call
+    def set_llm(self, text, kind='fact', refs=None):
+        self.company.content = llm_json(name='预算流程', text=text, kind=kind,
+                                        confidence=0.7, refs=refs or [TOKEN + '#0'])
 
     def test_allow_biz_releases_doc_level_business_words(self):
         with patch.object(import_doc, 'fetch_doc', fake_fetch(self.BIZ_DOC)):
@@ -379,20 +382,19 @@ class AllowBizAndDenyTests(ImportCase):
         self.assertNotIn('sk-abcdefgh', payload)
 
     def test_deny_candidate_regex_drops_and_counts(self):
-        fake = self.fake_llm('佣金计佣权重按季度结算口径执行，详见附表。')
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)), \
-                patch.object(miner, 'call_llm_messages', fake):
+        self.set_llm('佣金计佣权重按季度结算口径执行，详见附表。')
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)):
             blocked, _candidates = self.run_import(
                 deny_candidate_patterns=[r'佣金|计佣', r'权重'])
+            self.set_llm('佣金计佣权重按季度结算口径执行，详见附表。')
             allowed, _candidates2 = self.run_import()
         self.assertEqual(blocked['candidates'], 0)
         self.assertEqual(blocked['dropped_candidates']['denied'], 1)
         self.assertEqual(allowed['candidates'], 1)
 
     def test_deny_regex_counts_only_hits(self):
-        fake = self.fake_llm('数据架构分为三层，每层只做一件事。')
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)), \
-                patch.object(miner, 'call_llm_messages', fake):
+        self.set_llm('数据架构分为三层，每层只做一件事。')
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(NORMAL_DOC)):
             stats, candidates = self.run_import(deny_candidate_patterns=[r'佣金|计佣'])
         self.assertEqual(stats['dropped_candidates']['denied'], 0)
         self.assertEqual(len(candidates), 1)
@@ -408,9 +410,9 @@ class AllowBizAndDenyTests(ImportCase):
                     'text': '\n\n'.join(block['body'] for block in blocks),
                     'blocks': blocks, 'identity': 'user'}
 
-        fake = self.fake_llm('归因数据分三层：点击、订单、结算。', kind='fact')
-        with patch.object(import_doc, 'fetch_doc', fetch), \
-                patch.object(miner, 'call_llm_messages', fake):
+        self.set_llm('归因数据分三层：点击、订单、结算。', kind='fact',
+                     refs=[TOKEN + '#0', TOKEN + '#1'])
+        with patch.object(import_doc, 'fetch_doc', fetch):
             stats, candidates = self.run_import(dry_run=False,
                                                 exclude_heading_patterns=[r'佣金|权重'])
         self.assertEqual(stats['excluded_heading_chunks'], 1)
@@ -475,12 +477,11 @@ class RedactPiiTests(ImportCase):
         self.assertGreater(stats['eligible_chunks'], 0)
 
     def test_prompt_and_candidates_never_see_raw_pii(self):
-        fake = fake_llm()
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(self.PII_DOC)), \
-                patch.object(miner, 'call_llm_messages', fake):
+        self.company.content = llm_json()
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(self.PII_DOC)):
             stats, candidates = self.run_import(dry_run=False, redact_pii=True)
         self.assertNotIn('rejected', stats)
-        prompt = fake.calls[0][-1]['content']
+        prompt = self.company.complete_calls[0]['messages'][-1]['content']
         self.assertIn('<email>', prompt)
         self.assertIn('<phone>', prompt)
         self.assertIn('<id>', prompt)
@@ -504,13 +505,12 @@ class RedactPiiTests(ImportCase):
     def test_feishu_ids_are_replaced_even_inside_urls(self):
         doc = (NORMAL_DOC + '\n账号 ou_12345678abcdef、群 oc_abcdef1234、'
                '应用 cli_abcd1234、消息 om_xyz12345，文档链接 https://a.example.test/x?ou_abcdefgh123\n')
-        fake = fake_llm()
-        with patch.object(import_doc, 'fetch_doc', fake_fetch(doc)), \
-                patch.object(miner, 'call_llm_messages', fake):
+        self.company.content = llm_json()
+        with patch.object(import_doc, 'fetch_doc', fake_fetch(doc)):
             stats, candidates = self.run_import(dry_run=False, redact_pii=True)
         self.assertNotIn('rejected', stats)
         self.assertEqual(stats['redacted']['feishu_id'], 5)  # 4 个 + URL 里 1 个
-        prompt = fake.calls[0][-1]['content']
+        prompt = self.company.complete_calls[0]['messages'][-1]['content']
         for placeholder in ('<open_id>', '<chat_id>', '<app_id>', '<message_id>'):
             self.assertIn(placeholder, prompt)
         self.assertIn('https://a.example.test/x?', prompt)  # URL 本身保留

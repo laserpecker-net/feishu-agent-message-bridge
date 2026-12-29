@@ -300,17 +300,21 @@ class PipelineTests(unittest.TestCase):
         store.app_recent.side_effect = lambda chat, sender, since: 0
         self.assertFalse(store.app_reply_blocked(job, now, daily_cap=20))
 class ReminderTests(unittest.TestCase):
-    """到点提醒：服务心跳里抢一条发一条。"""
+    """到点提醒：由心跳入队，再通过 sender 发送。"""
 
     def test_a_due_reminder_is_sent_once_without_at_anyone(self):
         transport = Mock()
         transport.send_text.return_value = 'om_reminder'
-        service = build_service(self, transport=transport)
+        service = build_service(self, config={'sending_enabled': True}, transport=transport)
         now_ms = int(time.time() * 1000)
         row, duplicate = service.store.add_reminder(now_ms - 1000, '给张三打电话', '打电话给张三',
                                                     'oc_owner', 'om_source', now_ms - 3600000)
         self.assertFalse(duplicate)
         service.fire_reminders()
+        transport.send_text.assert_not_called()
+        delivery = service.store.claim_outbox(time.time(), 120)
+        service.send_say_row(delivery)
+        self.assertEqual(transport.send_text.call_args.kwargs['dedupe_uuid'], delivery['uuid'])
         body = transport.send_text.call_args[0][1]
         self.assertIn('⏰ 提醒你：给张三打电话', body)
         self.assertNotIn('@', body)  # @ 人会让 bridge 收到自己的消息，等于自己派活
@@ -323,7 +327,7 @@ class ReminderTests(unittest.TestCase):
 
     def test_a_reminder_that_is_not_due_yet_is_left_alone(self):
         transport = Mock()
-        service = build_service(self, transport=transport)
+        service = build_service(self, config={'sending_enabled': True}, transport=transport)
         now_ms = int(time.time() * 1000)
         service.store.add_reminder(now_ms + 600000, '给张三打电话', '打电话给张三', 'oc_owner',
                                    'om_source', now_ms)
@@ -331,33 +335,44 @@ class ReminderTests(unittest.TestCase):
         self.assertFalse(transport.send_text.called)
         self.assertEqual(len(service.store.reminders()), 1)
 
-    def test_a_failed_send_is_retried_then_given_up_on(self):
-        transport = Mock()
-        transport.send_text.side_effect = TransportError('boom', 'network')
-        service = build_service(self, transport=transport)
-        now_ms = int(time.time() * 1000)
-        service.store.add_reminder(now_ms - 1000, '给张三打电话', '打电话给张三', 'oc_owner',
-                                   'om_source', now_ms)
-        for _ in range(3):
-            service.fire_reminders()
-        self.assertEqual(transport.send_text.call_count, 3)
-        # 三次都失败就不再无限重试；失败原因留在库里，`remind status` 能看见。
-        service.fire_reminders()
-        self.assertEqual(transport.send_text.call_count, 3)
-        failed = [row for row in service.store.reminders(live_only=False) if row['state'] == 'failed']
-        self.assertEqual(len(failed), 1)
-        self.assertIn('boom', failed[0]['last_error'])
-
-    def test_a_reminder_stuck_in_sending_is_recovered_on_startup(self):
-        # 抢到之后、标记 sent 之前进程被杀：不能静默丢一条提醒（due 只查 pending）。
+    def test_paused_reminders_stay_pending_and_resume_once(self):
         service = build_service(self)
-        now_ms = int(time.time() * 1000)
-        row, _ = service.store.add_reminder(now_ms - 1000, '给张三打电话', '打电话给张三',
-                                            'oc_owner', 'om_source', now_ms)
-        self.assertIsNotNone(service.store.claim_reminder(row['id']))
-        self.assertEqual(service.store.due_reminders(now_ms), [])
+        row, _ = service.store.add_reminder(1, 'call', 'call', 'oc_owner', 'om_source', 0)
+        service.fire_reminders()
+        self.assertIsNone(service.store.claim_outbox(time.time(), 120))
+        self.assertEqual(len(service.store.due_reminders(100)), 1)
+        config = dict(service.config, sending_enabled=True)
+        (service.home / 'config.json').write_text(json.dumps(config))
+        service.fire_reminders()
+        self.assertEqual(service.store.recover_reminders(), 0)
+        service.fire_reminders()
+        self.assertTrue(service.store.cancel_reminder(row['id']))
+        self.assertIsNone(service.store.claim_outbox(time.time(), 120))
+
+    def test_reminder_uses_outbox_retry_and_failure_state(self):
+        service = build_service(self, config={'sending_enabled': True})
+        service.store.add_reminder(1, 'call', 'call', 'oc_owner', 'om_source', 0)
+        service.fire_reminders()
+        for i in range(service.store.MAX_SEND_ATTEMPTS):
+            item = service.store.claim_outbox(time.time(), 120)
+            self.assertTrue(service.store.fail_outbox(item['row_id'], item['attempt_id'], time.time(), 'boom', 0))
+        self.assertIsNone(service.store.claim_outbox(time.time(), 120))
+        failed = service.store.reminders(live_only=False)[0]
+        self.assertEqual(failed['state'], 'failed')
+        self.assertEqual(failed['last_error'], 'boom')
+        service.notify_owner = Mock(return_value=True)
+        service.fire_reminders()
+        service.fire_reminders()
+        service.notify_owner.assert_called_once()
+        self.assertEqual(service.notify_owner.call_args.args[1], 'remind-failed:%s' % failed['id'])
+
+    def test_pre_upgrade_unknown_reminder_is_not_blindly_repeated(self):
+        service = build_service(self)
+        service.store.add_reminder(1, 'call', 'call', 'oc_owner', 'om_source', 0)
+        service.store.connection.execute("UPDATE reminders SET state='sending'")
         self.assertEqual(service.store.recover_reminders(), 1)
-        self.assertEqual([item['id'] for item in service.store.due_reminders(now_ms)], [row['id']])
+        self.assertEqual(service.store.due_reminders(100), [])
+        self.assertIn('核实', service.store.reminders(live_only=False)[0]['last_error'])
 
     def test_registering_the_same_source_message_twice_keeps_one_reminder(self):
         service = build_service(self)
@@ -373,16 +388,57 @@ class ReminderTests(unittest.TestCase):
         # 挂起期间不响；恢复后这一批带"晚了多少分钟"补发，而不是假装按时。
         transport = Mock()
         transport.send_text.return_value = 'om_reminder'
-        service = build_service(self, transport=transport)
+        service = build_service(self, config={'sending_enabled': True}, transport=transport)
         now_ms = int(time.time() * 1000)
         service.store.add_reminder(now_ms - 15 * 60000, '给张三打电话', '打电话给张三',
                                    'oc_owner', 'om_source', now_ms - 3600000)
         service.fire_reminders()
+        transport.send_text.assert_not_called()
+        delivery = service.store.claim_outbox(time.time(), 120)
+        service.send_say_row(delivery)
+        self.assertEqual(transport.send_text.call_args.kwargs['dedupe_uuid'], delivery['uuid'])
         body = transport.send_text.call_args[0][1]
         self.assertIn('晚了 15 分钟', body)
 
 
 class CollectorWindowTests(unittest.TestCase):
+    def test_incomplete_reconciliation_keeps_cursor_until_success(self):
+        transport = SearchTransport(result={})
+        service = build_service(self, transport=transport)
+        transport.collect = Mock(side_effect=[
+            {'ids': ['om_first'], 'next_token': None, 'notice': 'bot_incomplete'},
+            {'ids': ['om_first', 'om_next'], 'next_token': None, 'notice': None}])
+        self.assertEqual(service.collect_scan('live')['notice'], 'bot_incomplete')
+        prior = service.store.get_scan('live')['watermark_ms']
+        self.assertEqual(service.store.inbox_pending_count(), 1)
+        self.assertIsNone(service.collect_scan('live')['notice'])
+        self.assertGreater(service.store.get_scan('live')['watermark_ms'], prior)
+        self.assertEqual(service.store.inbox_pending_count(), 2)
+
+    def test_slow_knowledge_does_not_block_scan_and_stop_skips_next_stage(self):
+        service = build_service(self, transport=SearchTransport(result={
+            'ids': ['om_live'], 'next_token': None, 'notice': None}))
+        entered, resume = threading.Event(), threading.Event()
+
+        def slow(home):
+            entered.set()
+            resume.wait(5)
+
+        with patch('bridge.knowledge_sync.sync_once', slow), patch('bridge.knowledge_tasks.run_once') as run:
+            thread = threading.Thread(target=service.knowledge)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                service.collect_scan('live')
+                self.assertEqual(service.store.inbox_pending_count(), 1)
+                self.assertTrue(thread.is_alive())
+            finally:
+                service.stop.set()
+                resume.set()
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            run.assert_not_called()
+
     def test_notice_ingests_partial_ids_and_shrinks_configured_width_to_floor(self):
         # P1-02: shrink by half of the *configured* width, never below the floor, and keep the
         # IDs the platform did return before dropping the cursor.
@@ -618,6 +674,11 @@ class SelfScanTests(unittest.TestCase):
         service.sync_self_scan()
         self.assertFalse(service.store.get_scan('self')['active'])
 
+    def test_disabled_self_scan_never_falls_back_to_group_search(self):
+        service, transport = self.service(enabled=False)
+        self.assertTrue(service.collect_scan('self')['skipped'])
+        self.assertFalse(transport.calls)
+
     def test_self_scan_searches_only_the_teach_chat(self):
         service, transport = self.service()
         service.sync_self_scan()
@@ -760,7 +821,7 @@ class LifecycleTests(unittest.TestCase):
         # P2-10: one failed status write must not take the whole service down.
         service = build_service(self, config={'sending_enabled': True})
         calls = []
-        for name in ('collector', 'details', 'sender'):
+        for name in ('collector', 'details', 'sender', 'knowledge'):
             setattr(service, name, lambda: service.stop.wait(10))
         service.config['heartbeat_seconds'] = 0.01
         def failing_status():
@@ -970,7 +1031,7 @@ class ExternalModeTests(unittest.TestCase):
         # 真机 16:08：私聊里的回答生成好了，sender 却按「群已不在清单」判死（needs_attention）。
         # 教材私聊是 p2p，永远不会出现在 inventory 的群清单里——必须单独放行。
         service = self.service()
-        message = dict(self.message, chat_id='oc_teach')
+        message = dict(self.message, chat_id='oc_teach', sender={'id': 'ou_target', 'sender_type': 'user'})
         service.transport = FakeTransport(message)
 
         def get_message(mid):
@@ -1149,6 +1210,12 @@ class TeachIntakeTests(TeachEntryCase):
         self.assertEqual(self.receipts(), [])
         self.assertFalse((service.home / 'teachings.jsonl').exists())
         return payload
+
+    def test_other_sender_cannot_enter_owner_inference_even_via_reconciliation(self):
+        service = self.service(external=True)
+        row = self.deliver(service, teach_message('生成客户文件', sender='ou_other'))
+        self.assertEqual((row['state'], row['error']), ('ignored', 'not_channel_owner'))
+        self.assertEqual(self.events(service), [])
 
     def test_a_teaching_like_sentence_goes_to_the_model_untouched(self):
         service = self.service(external=True)
@@ -1410,7 +1477,7 @@ class SenderKindCases(unittest.TestCase):
                       service.store.get_outbox(row_id)['error'])
 
     # --- send_guard -----------------------------------------------------
-    def test_say_guard_ignores_the_reply_idempotency_window(self):
+    def test_say_guard_stops_at_the_same_idempotency_window(self):
         service = self.build()
         row_id, _ = service.store.append_outbox('om_input', 'say', '收到')
         outgoing = service.store.claim_outbox(time.time(), 120)
@@ -1418,7 +1485,10 @@ class SenderKindCases(unittest.TestCase):
         service.store.connection.execute(
             'UPDATE outbox SET first_send_at=? WHERE row_id=?', (time.time() - 4000, row_id))
         service.store.connection.commit()
-        service.send_guard(outgoing)()                           # say 不受 3300s 窗口约束
+        with self.assertRaises(TransportError):
+            service.send_guard(outgoing)()
+        self.assertIsNone(service.store.claim_outbox(time.time() + 121, 120))
+        self.assertEqual(service.store.get_outbox(row_id)['state'], 'needs_attention')
 
 
 class TaskCardCase(TeachEntryCase):

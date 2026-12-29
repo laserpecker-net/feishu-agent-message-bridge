@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -145,6 +146,23 @@ class ReplayTests(PendingCase):
         self.assertEqual(rows[0]['attempts'], 1)
         # 失败也记节流时间：下一轮不要立刻再撞一次必失败的请求
         self.assertEqual(self.state()['last_replay_ms'], NOW + 1000)
+
+    def test_drip_timeout_keeps_rows_and_is_not_counted_as_success(self):
+        """慢速滴流的 usage 被绝对截止线切断：HTTP 200 不算数，盘上的行必须保留。"""
+        knowledge_pending.append(self.home, 'e1', ['k-1'], now_ms=NOW)
+        self.double.respond_with(Response(status=200, json_body=usage_payload(),
+                                          drip_ms=15, chunk_bytes=1,
+                                          drip_headers=False, drip_body=True))
+        started = time.monotonic()
+        result = knowledge_pending.replay(self.home, now_ms=NOW + 1000,
+                                          deadline=time.monotonic() + 0.35)
+        elapsed = time.monotonic() - started
+        self.assertTrue(result['attempted'])
+        self.assertEqual(result['error'], 'timeout')
+        self.assertEqual(result['dropped'], 0)
+        self.assertEqual(knowledge_pending.count(self.home), 1)
+        self.assertEqual(knowledge_pending.read(self.home)[0]['attempts'], 1)
+        self.assertLess(elapsed, 0.7)
 
     def test_throttled_within_60s(self):
         knowledge_pending.append(self.home, 'e1', ['k-1'], now_ms=NOW)

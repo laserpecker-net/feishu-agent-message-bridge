@@ -33,7 +33,6 @@
 | `config.json` | 本机 bridge 配置（`target_open_id`、署名等） | 含账号 open_id | `python3 install.py` 生成；**它属于安装产物，不属于源码** |
 | `*.dump` | KS 库全量备份（`pg_dump -Fc`：共享教材正文 + `owner_open_id`） | 大文件，且含正文与账号 ID | 按 `KS-RUNBOOK.md` §5.1 的备份脚本生成；恢复演练见 §8.2，验证完删掉 |
 | `knowledge-state.json` | 共享教材客户端降级状态（`consecutive_failures` / `until_ms` / `usage_lost_total`） | 本机运行历史（跑过哪些 claim、什么时候降级） | 客户端自动创建；删掉即重置（下次 claim 重新探一次 KS） |
-| `<bridge home>/miner.env` | 本地挖掘用的 LLM 凭证（`MINER_LLM_BASE/MODEL/KEY`，0600） | 真 key；两台机当前复用同一把，换 key 要一起换 | `install` 后手工建（`chmod 600`）；`tools/mine_teachings.py` 启动自动加载，已有环境变量优先。**不要放进仓库目录** |
 | `knowledge-pending.jsonl` | 待重放的 usage 计量（`event_ref` + `teaching_ids`） | 含本机事件 id 与教材 id，属于运行数据 | 同上；TTL 24 小时后客户端自己清（`usage_lost_total` 记丢失） |
 | `ks.sqlite3` | 历史占位：KS v1 从第一天就用 PG，从未写 SQLite | 一旦出现就是旧快照/误拷，里面有什么说不清 | **不要建**；见到就删（`.gitignore` 的 `*.sqlite3` 已经兜住） |
 

@@ -120,7 +120,7 @@ sys.exit(2)
 
 class DryRunTests(SheetCase):
     def test_dry_run_counts_and_drops_without_writing(self):
-        with patch.object(miner.urllib.request, 'urlopen',
+        with patch('http.client.HTTPSConnection.request',
                           side_effect=AssertionError('确定性路径不该联网')) as urlopen:
             stats, candidates = self.run_import(dry_run=True)
         self.assertEqual(urlopen.call_count, 0)
@@ -411,7 +411,7 @@ class ReplaceTests(SheetCase):
         calls = []
         with patch.object(import_sheet.shared_teach, 'revoke_teaching',
                           side_effect=lambda home, ks_id, client_req_id=None: calls.append(ks_id)), \
-                patch.object(miner.urllib.request, 'urlopen',
+                patch('http.client.HTTPSConnection.request',
                              side_effect=AssertionError('dry-run 不许联网')):
             stats, _candidates = self.run_replace(dry_run=True)
         self.assertEqual(calls, [])

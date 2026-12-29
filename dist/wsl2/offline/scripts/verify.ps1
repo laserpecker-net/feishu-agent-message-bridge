@@ -48,7 +48,7 @@ if (-not (Test-Path -LiteralPath $Installer)) {
 
 Write-Step '验收项（与 01 的 E 阶段完全同一套断言）'
 Write-Host '  WSL 内：pid1=systemd、普通用户 uid>=1000、python3/sqlite3/curl/git/npm/lark-cli 都在、Node >= 18'
-Write-Host '  Windows：sshd 服务在跑、22 端口有真的 SSH banner（不是 WSL 转发）'
+Write-Host '  默认不要求 Windows sshd，远程支持单独授权'
 Write-Host ''
 
 # 同进程调用：PS 5.1 里 `& script.ps1` 的 exit 只结束那个脚本、退出码留在 $LASTEXITCODE，

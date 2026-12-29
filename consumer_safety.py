@@ -26,6 +26,9 @@ Patterns are deliberately conservative: a false positive fails closed (the tool
 call is denied / the answer is blocked), never open. Keep them in sync with
 ``CONTRACTS.md`` and ``CONSUMER-TEMPLATE.md``.
 """
+import ast
+from collections import Counter
+from decimal import Decimal, InvalidOperation, localcontext
 import json
 import os
 import re
@@ -930,7 +933,7 @@ def _with_top_level_needs(raw, value):
     return raw
 
 
-def normalize_task_card(value):
+def normalize_task_card(value, *, require_approval_reason=True):
     """把答复里的 ``task_card`` 收敛成"能不能起草"；不成立返回 None。
 
     为什么坏字段返回 None 而不是抛错：起草不成立只是"这件事没请人批"，正文该发还得发——
@@ -955,7 +958,7 @@ def normalize_task_card(value):
     if isinstance(raw_touches, list):
         touches = [item for item in (_card_line(item, MAX_CARD_TOUCH) for item in raw_touches)
                    if item][:MAX_CARD_TOUCHES]
-    if not summary or not why_me or not done_when or not steps:
+    if not summary or (require_approval_reason and not why_me) or not done_when or not steps:
         return None
     if len(steps) > MAX_CARD_STEPS:
         return None
@@ -980,7 +983,7 @@ def normalize_direct_work(value):
         _tags, ok = normalize_needs_tags(value.get('needs'))
         if not ok:
             return None
-    card = normalize_task_card(value)
+    card = normalize_task_card(value, require_approval_reason=False)
     if card is None:
         return None
     if not card.get('touches') or not card.get('done_when'):
@@ -988,7 +991,130 @@ def normalize_direct_work(value):
     return card
 
 
-def finalize_reply(text, limit=MAX_ANSWER_CHARS, allow_skip=False):
+def _comparison_answer(spec, source):
+    """仅核对同一条消息中的简单明细与合计。只接受十进制、加减乘和括号，不执行表达式。"""
+    unavailable = '我没能从这条消息里逐项核对明细和合计，暂时不能判定差额。请确认各项数字和待核对的总数。'
+    if not isinstance(spec, dict) or not isinstance(source, str):
+        return unavailable
+    expr, unit = spec.get('expression'), spec.get('unit', '')
+    quoted = str(spec.get('reported', '')).strip()
+    number = r'[0-9]{1,16}(?:\.[0-9]{1,8})?'
+    if (not isinstance(expr, str) or not 1 <= len(expr) <= 120 or not re.fullmatch(number, quoted)
+            or not isinstance(unit, str) or unit not in ('', '元', '件', '单', '份', '台', '人', '个')
+            or (unit and unit not in source)):
+        return unavailable
+    expr = expr.strip().replace('×', '*').replace('−', '-')
+    if not re.fullmatch(r'[0-9. ()+*\-]+', expr):
+        return unavailable
+    # 报价和输入数字须可回溯至原文。分别计算售出额和退货额时允许复用同一单价。
+    available = Counter(Decimal(n) for n in re.findall(
+        r'(?<![0-9.−-])' + number + r'(?![0-9.]|\s*[%％])', source))
+    # “N 天分别为 …”中的 N 描述列举范围。先扣掉这一次出现，避免拿它凑明细或报价。
+    periods = list(re.finditer(
+        r'(?<![0-9.−-])([0-9]{1,4})\s*(?:天|周|个月|个季度|个班次|个时段)'
+        r'(?:可比)?[\s，,：:]*(?:分别|依次)\s*[为是：:]?', source))
+    if periods:
+        # 用原文连续列举的项目逐一核对，不能用后文的补记、报价等凑齐期数。
+        if len(periods) != 1 or '*' in expr or '-' in expr:
+            return unavailable
+        count = int(periods[0].group(1))
+        if count != expr.count('+') + 1:
+            return unavailable
+        # 项末须是分隔符、句末或文本结束。带额外说明或异种单位时不猜测其归属。
+        item = re.compile(r'\s*(' + number + r')\s*(?:' + re.escape(unit)
+                          + r')?(?=\s*(?:[、，,和与及；;。！!？?]|$))')
+        separator = re.compile(r'\s*[、，,和与及]')
+        pos = periods[0].end()
+        values = []
+        while len(values) <= count:
+            match = item.match(source, pos)
+            if not match:
+                break
+            values.append(Decimal(match.group(1)))
+            sep = separator.match(source, match.end())
+            if not sep:
+                break
+            pos = sep.end()
+        if len(values) != count or Counter(values) != Counter(map(Decimal, re.findall(number, expr))):
+            return unavailable
+        available[Decimal(count)] -= 1
+    # 模型偶尔把自己算的金额当作报价。仅允许核实完整、无比例的两项乘法，
+    # 且只返回本机复算结果，不能把虚构的 reported 当作用户提供的证据。
+    computed_only = not available[Decimal(quoted)]
+    if computed_only:
+        if (periods or '%' in source or '％' in source or unit != '元'
+                or not re.fullmatch(number + r' *\* *' + number, expr)
+                or sum(available.values()) != 2):
+            return unavailable
+    else:
+        available[Decimal(quoted)] -= 1
+    # 只允许原文带金额单位的值在不同分项中复用，不能把数量重复作为同一乘积的因子。
+    prices = {Decimal(n) for n in re.findall(
+        r'(?<![0-9.−-])(' + number + r')\s*元', source)} if unit == '元' else set()
+    price_terms = {}
+
+    def compute(node, product=None):
+        if isinstance(node, ast.Constant):
+            token = ast.get_source_segment(expr, node)
+            if not token or not re.fullmatch(number, token):
+                raise ValueError
+            value = Decimal(token)
+            if available[value] > 0:
+                available[value] -= 1
+            elif product is None or value not in price_terms or product in price_terms[value]:
+                raise ValueError
+            if product is not None and value in prices:
+                price_terms.setdefault(value, set()).add(product)
+            return value
+        if not isinstance(node, ast.BinOp) or not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            raise ValueError
+        term = (product or node) if isinstance(node.op, ast.Mult) else None
+        left, right = compute(node.left, term), compute(node.right, term)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        return left * right
+
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 160
+            root = ast.parse(expr, mode='eval').body
+            if not isinstance(root, ast.BinOp):
+                return unavailable
+            total = compute(root)
+            if total < 0:
+                return unavailable
+            gap = Decimal(quoted) - total
+    except (ValueError, SyntaxError, InvalidOperation, RecursionError):
+        return unavailable
+
+    def display(value):
+        raw = format(value, 'f')
+        return (raw.rstrip('0').rstrip('.') if '.' in raw else raw) + unit
+
+    unused = [format(n, 'f') for n in available.elements()]
+    if computed_only:
+        if unused or gap:
+            return unavailable
+        return '按所列明细，%s = %s。' % (expr.replace('*', '×'), display(total))
+    if unused:
+        # 时间范围、条数和明细金额都可能是数字，无法判断用途时只能报小计。
+        omitted = '、'.join(unused[:5]) + ('等' if len(unused) > 5 else '')
+        line = ('目前只能核对这部分，%s = %s。原文中的 %s 未纳入算式，请确认是否应计入。'
+                '在核对范围确定前，无法判断合计是否正确。' % (expr.replace('*', '×'), display(total), omitted))
+        return line + '查明原因还需要逐笔记录或原始算式。'
+    verdict = ('与给出的 %s 一致' % display(Decimal(quoted)) if gap == 0 else
+               '给出的 %s 比计算结果%s %s' % (display(Decimal(quoted)),
+                                         '高' if gap > 0 else '低', display(abs(gap))))
+    scope = '若统计范围与所列明细一致，' if periods else ''
+    line = '按所列明细，%s = %s。%s%s。' % (expr.replace('*', '×'), display(total), scope, verdict)
+    if gap:
+        line += '仅凭差额无法判断原因，需要逐笔记录或原始算式。'
+    return line
+
+
+def finalize_reply(text, limit=MAX_ANSWER_CHARS, allow_skip=False, *, source=None):
     """解析并净化一次 Agent 答复，返回
     ``{'answer', 'ask_owner', 'task', 'teach', 'teach_revert', 'remind', 'remind_cancel',
     'skip', 'dropped'}``。
@@ -1034,6 +1160,8 @@ def finalize_reply(text, limit=MAX_ANSWER_CHARS, allow_skip=False):
                 'teach': None, 'teach_revert': None, 'remind': None, 'remind_cancel': None,
                 'skip': skip_reason, 'dropped': []}
     answer = value.get('answer')
+    if 'comparison' in value:
+        answer = _comparison_answer(value['comparison'], source)
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError('agent reply has no non-empty answer')
     escalation = extract_escalation(value)

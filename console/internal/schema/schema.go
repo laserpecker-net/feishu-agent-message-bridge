@@ -1,7 +1,7 @@
 // Package schema 是 PG 库 kb 的结构定义与迁移入口。
 //
 // 与 KS 同一做法：迁移内嵌在二进制里、启动时幂等执行；**不做 down migration**，
-// 回滚只回二进制并要求 schema 向后兼容（spec §14）。启动时版本高于本二进制就拒绝启动。
+// 启动时版本高于本二进制就拒绝启动。跨版本回退要恢复匹配的升级前数据库快照。
 package schema
 
 import (
@@ -13,7 +13,7 @@ import (
 )
 
 // Version 是当前二进制理解的 schema 版本。
-const Version = 1
+const Version = 2
 
 const ddlV1 = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -155,6 +155,19 @@ CREATE TABLE IF NOT EXISTS sync_log (
 CREATE INDEX IF NOT EXISTS sync_log_machine ON sync_log (open_id, label, at_ms DESC);
 `
 
+// ddlV2 把"投递中"与"远端已生效"分开记录：claimed_at_ms 标记在途行，
+// ks_state 增加 revoking（已要求撤回、但远端可能还在）。
+const ddlV2 = `
+ALTER TABLE ks_outbox ADD COLUMN IF NOT EXISTS claimed_at_ms bigint;
+
+ALTER TABLE ks_link DROP CONSTRAINT IF EXISTS ks_link_ks_state_check;
+ALTER TABLE ks_link ADD CONSTRAINT ks_link_ks_state_check
+    CHECK (ks_state IN ('pending', 'ok', 'failed', 'revoking'));
+
+-- 每个 item 同一时刻只投递最早的一条意图；索引让"取队头"不必全表排序。
+CREATE INDEX IF NOT EXISTS ks_outbox_item_order ON ks_outbox (item_id, created_ms, id);
+`
+
 // Migrate 在一个事务里建表并落版本；重复执行安全。
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	current, err := currentVersion(ctx, pool)
@@ -174,6 +187,9 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, ddlV1); err != nil {
 		return fmt.Errorf("执行 DDL：%w", err)
+	}
+	if _, err := tx.Exec(ctx, ddlV2); err != nil {
+		return fmt.Errorf("执行 DDL v2：%w", err)
 	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO schema_migrations (version, applied_ms) VALUES ($1, $2)

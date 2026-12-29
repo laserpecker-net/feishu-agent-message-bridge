@@ -145,6 +145,7 @@ class DropPendingTests(unittest.TestCase):
         store.begin_scan('live', 0, 1)
         store.ingest_search_page('live', ['om_1'], None, now)
         store.emit_event('message', 'message:om_1', {'message_id': 'om_1'}, now)
+        store.emit_event('work', 'work:fixture', {'message_id': 'om_1'}, now)
         store.emit_event('attention', 'attention:om_2', {'message_id': 'om_2'}, now)
         store.emit_event('attention', 'attention:om_3', {'message_id': 'om_3'}, now)
 
@@ -339,6 +340,76 @@ class ServiceHoldTests(unittest.TestCase):
         self.assertIn('已恢复', transport.replies[-1][1])
         self.assertEqual(service.store.meta('backfill_target_ms'),
                          hold.read_state(service.home)['last_release_at_ms'])
+
+    def test_only_a_switch_can_end_hold(self):
+        from bridge import commands
+        transport = FakeControlTransport()
+        service = build_service(self, config={'self_chat_ids': ['oc_self']}, transport=transport)
+        service.enter_hold('cli', 1000)
+        for word, entry in commands.COMMANDS.items():
+            if entry['verb'] in ('hold', 'release'):
+                continue
+            for term in (word,) + tuple(entry['aliases']):
+                msg = control_message(term, create_ms=1001000)
+                self.assertFalse(service.handle_control_message(msg, 1002), term)
+                self.assertTrue(service.held())
+        self.assertEqual(transport.replies, [])
+
+    def test_bot_hold_survives_restart_and_only_polls_owner_dm(self):
+        from bridge.gateway import Gateway
+        from unittest.mock import Mock
+        cfg = {'identity': {'mode': 'bot', 'owner_open_ids': ['ou_target'],
+                            'bot': {'app_id': 'cli_demo', 'sidecar': 'service'}}}
+        service = build_service(self, config=cfg)
+        service.transport.reply = Mock()
+        service.run_command('hold', None, 'oc_private', 'om_hold', 1000)
+        service.transport.reply.assert_called_once()
+        gateway = Gateway(service.store, service.home, 'fake', clock=lambda: 1001)
+        _, result = gateway.dispatch('POST', '/v1/ingest', {'X-Bridge-Token': 'fake'},
+                                     '{"message_id":"om_window"}', remote='127.0.0.1')
+        self.assertEqual(result['queued'], 0)
+        self.assertIsNone(service.store.message_row('om_window'))
+        restarted = Service(service.home, service.config)
+        self.addCleanup(restarted.close)
+        restarted.transport.reply = Mock()
+        msg = control_message('上班', chat='oc_private', create_ms=1002000)
+        restarted.transport.chat_messages = Mock(return_value=([msg, msg], True))
+        restarted.control_tick(1003)
+        self.assertFalse(restarted.held())
+        restarted.transport.reply.assert_called_once()
+        self.assertEqual(restarted.store.inbox_pending_count(), 0)
+
+    def test_first_owner_dm_can_resume_cli_hold_without_teach_chat(self):
+        from bridge.gateway import Gateway
+        from unittest.mock import Mock
+        config = {'identity': {'mode': 'bot', 'owner_open_ids': ['ou_target'],
+                               'bot': {'app_id': 'cli_demo', 'sidecar': 'service'}}}
+        service = build_service(self, config=config)
+        service.enter_hold('cli', 1000)
+        gateway = Gateway(service.store, service.home, 'fake', clock=lambda: 1001)
+        for sender in ('ou_unknown', 'ou_target'):
+            event = {'sender': {'sender_type': 'user', 'sender_id': {'open_id': sender}},
+                     'message': {'chat_type': 'p2p', 'chat_id': 'oc_private', 'message_id': 'om_new'}}
+            code, result = gateway.dispatch('POST', '/v1/ingest', {'X-Bridge-Token': 'fake'},
+                                            json.dumps({'event': event}), remote='127.0.0.1')
+            self.assertEqual((code, result['queued']), (200, 0))
+            if sender == 'ou_unknown':
+                self.assertFalse(service.control_chat_ids())
+        msg = control_message('上班', chat='oc_private', create_ms=1001000)
+        service.transport.chat_messages = Mock(return_value=([msg], True))
+        service.transport.reply = Mock()
+        service.control_tick(1002)
+        self.assertFalse(service.held())
+        service.transport.reply.assert_called_once()
+        self.assertEqual(service.store.inbox_pending_count(), 0)
+
+    def test_delayed_poll_preserves_command_order(self):
+        transport = FakeControlTransport([control_message('下班', mid='om_h', create_ms=990000),
+                                          control_message('上班', mid='om_r', create_ms=995000)])
+        service = build_service(self, config={'self_chat_ids': ['oc_self']}, transport=transport)
+        service.control_tick(1000)
+        self.assertFalse(service.held())
+        self.assertEqual(len(transport.replies), 2)
 
     def test_control_channel_ignores_strangers_and_chatter(self):
         transport = FakeControlTransport([

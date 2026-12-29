@@ -29,6 +29,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 import threading
 import time
 
@@ -191,10 +192,8 @@ WORKBENCH_KINDS = ('dsh-web', 'dsh-desktop')
 #: 调 Windows 侧的桌面版 CLI（Windows）。两者**只是实现方式不同**，功能必须一致。
 LAUNCH_MODES = ('direct', 'cmd-interop')
 
-#: 七种结局。`done` 之外都必须带交接包。
-#: `WorkResult.kind` 的**完整**取值（9 种）。`policy_violation` 由 `_classify` 产生，
-#: 以前漏在这行元组里，于是"结局有几种"在代码里有 8 和 9 两个答案（2026-11-30 review）。
-RESULT_KINDS = ('done', 'lock_conflict', 'timeout', 'stalled', 'no_final', 'policy_violation',
+#: done 之外都必须带交接包。
+RESULT_KINDS = ('done', 'incomplete', 'lock_conflict', 'timeout', 'stalled', 'no_final', 'policy_violation',
                 'workdir',
                 'credential_missing', 'cli_unavailable', 'error')
 
@@ -266,8 +265,41 @@ def sandbox_profile(home, work_root=None, dsh_home=None, endpoints=()):
         lines.append('(deny file-read* (subpath "%s"))' % (home / name))
     lines.append('(deny file-read* (subpath "%s"))' % (Path.home() / '.ssh'))
     lines.append('(deny file-read* (subpath "%s"))' % (Path.home() / '.aws'))
+    lines.append('(deny file-read* (subpath %s))' % json.dumps(str(Path.home()/'.feishu-assistant-identities'), ensure_ascii=False))
     return '\n'.join(lines) + '\n'
 
+
+def task_profile(work_root, space_root, cwd, run_dir, private):
+    profile = sandbox_profile(work_root)
+    if private:
+        # Mac panel jobs may use only their own space within private data roots.
+        # The launcher itself needs its installed DSH and this run's overlay.
+        import pwd
+        homes = {Path.home().resolve(),Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()}
+        protected = {h/name for h in homes for name in (
+            'Documents','Desktop','Downloads','FeishuAssistant','feishu-work','.codex','.lark-cli','.config','.ssh','.aws',
+            '.feishu-cleanup-archive','feishu-app-config.yaml','FeishuPersonalAgent-backups',
+            'Library/Application Support/FeishuPersonalAgent',
+            'Library/Application Support/FeishuPersonalAgent-Backups')}
+        protected.update([work_root, work_root.with_name(work_root.name+'-Backups')])
+        if space_root:
+            protected.add(Path(space_root).resolve())
+        if cwd and Path(cwd).name == 'space':
+            protected.add(Path(cwd).resolve().parent.parent)
+        for folder in sorted(protected):
+            profile += '(deny file-read* (subpath %s))\n' % json.dumps(str(folder),ensure_ascii=False)
+        for folder in (cwd, run_dir):
+            for parent in Path(folder).resolve().parents:
+                if any(parent.is_relative_to(root) for root in protected):
+                    profile += '(allow file-read-metadata (literal %s))\n' % json.dumps(str(parent),ensure_ascii=False)
+            profile += '(allow file-read* (subpath %s))\n' % json.dumps(str(Path(folder).resolve()),ensure_ascii=False)
+    path = Path(run_dir) / 'sandbox.sb'
+    path.write_text(profile, encoding='utf-8')
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
 
 def sandbox_argv(argv, profile_path, binary='sandbox-exec'):
     """把真正的命令包进 ``sandbox-exec -f <profile> …``。"""
@@ -333,9 +365,20 @@ def overlay_text(credential_route, role=DEFAULT_ROLE, needs=None):
     return '\n'.join(rows) + '\n'
 
 
-def write_overlay(path, credential_route, role=DEFAULT_ROLE, needs=None):
+def write_overlay(path, credential_route, role=DEFAULT_ROLE, needs=None, *, model=None):
     """Write the private overlay 0600 inside this run's directory."""
     text = overlay_text(credential_route, role, needs)
+    if model is not None:
+        from .desk_models import MODELS, PROVIDERS, Channel, gateway_patch
+        if isinstance(model, Channel):
+            text += gateway_patch(model)
+            route = model[:2]
+        elif (isinstance(model, tuple) and len(model) == 2
+              and model[0] in PROVIDERS and model[1] in MODELS):
+            route = model
+        else:
+            raise ValueError("请选择已核实的模型。")
+        text += "- id: agent-default-model\n  config:\n    provider: %s\n    model: %s\n" % route
     with os.fdopen(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as file:
         file.write(text)
     os.chmod(str(path), 0o600)
@@ -606,6 +649,11 @@ def kill_interop(process):
         kill_group(process)
 
 
+def headless_argv(binary, overlay):
+    """The managed overlay must be last, including inside the macOS sandbox."""
+    return [str(binary), 'headless'] + extra_patch_args() + ['--patch', str(overlay), '--json', '-']
+
+
 def generate_headless(binary, overlay, run_dir, workdir, prompt, stop_event, receipt, *,
                       timeout=None, max_output_bytes=None, kill=None, events=None,
                       argv=None, env_overrides=None, idle_timeout=None):
@@ -645,8 +693,7 @@ def generate_headless(binary, overlay, run_dir, workdir, prompt, stop_event, rec
                 # 顺序即优先级（后叠加的覆盖先前的）：**机器级层在前、消费者冻结层在后**。
                 # 反过来时，机器层的任何一行都能把沙箱/审批/禁用工具重新打开，
                 # 与"overlay 由 CONTRACTS 冻结"的声明相反（2026-11-30 圆桌 P2）。
-                argv = [str(binary), 'headless'] + extra_patch_args() + \
-                    ['--patch', str(overlay), '--json', '-']
+                argv = headless_argv(binary, overlay)
             process = subprocess.Popen(argv,
                                        cwd=str(workdir), stdin=source, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, env=environment,
@@ -931,7 +978,26 @@ class WorkResult:
     work_dir: "str | None" = None
 
 
-def collect_artifacts(space, limit=ARTIFACT_LIMIT):
+def check_delivery(text, artifacts):
+    """工作端声明未完成或所承诺的文件不存在时，不能仅凭进程成功退出就报完成。"""
+    lines = (text or '').strip().splitlines()
+    paths = {item['path'] for item in artifacts}
+    body = []
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        if line.startswith('[未完成]'):
+            reason = '\n'.join(lines[index:]).strip()[len('[未完成]'):].strip()
+            return False, scrub(reason) or '所需工作未完成。'
+        if line.startswith('[交付文件]'):
+            path = line[len('[交付文件]'):].strip().strip('`').removeprefix('./')
+            if path not in paths:
+                return False, '未能在产物清单中确认所需文件，请核对文件名和生成结果。'
+        else:
+            body.append(raw)
+    return True, '\n'.join(body).strip()
+
+
+def collect_artifacts(space, limit=ARTIFACT_LIMIT, *, strict=False):
     """产物清单：扫**工作目录本身**，跳过隐藏文件/目录与符号链接，报相对路径、字节数与摘要。
 
     上限两条（``ARTIFACT_LIMIT``）：最多列这么多个文件；超过就截断清单——
@@ -962,6 +1028,8 @@ def collect_artifacts(space, limit=ARTIFACT_LIMIT):
             try:
                 size = path.stat().st_size
             except OSError:
+                if strict:
+                    raise
                 continue
             item = {'path': str(relative), 'bytes': int(size)}
             digest = _file_digest(path, size)
@@ -969,7 +1037,8 @@ def collect_artifacts(space, limit=ARTIFACT_LIMIT):
                 item['sha256'] = digest
             found.append(item)
     except OSError:
-        pass
+        if strict:
+            raise
     return found, truncated, skipped
 
 
@@ -983,7 +1052,9 @@ class Workbench:
 
     def __init__(self, config=None, *, cli=None, home=None, work_root=None, workspace=None,
                  cwd=None, space_root=None, timeout=None, max_output_bytes=None, stop=None,
-                 kind=None, allow_truncating_redirect=False, role=None, idle_seconds=None):
+                 kind=None, allow_truncating_redirect=False, role=None, idle_seconds=None, assistant_home=None):
+        self.assistant_home = assistant_home
+        self.private_desk = False
         block = dict((config or {}).get('workbench') or {})
         self.config = config or {}
         self.kind = kind or block.get('kind') or 'dsh-web'
@@ -1041,17 +1112,10 @@ class Workbench:
 
     def _sandbox_enabled(self):
         block = (self.config.get('worker') or {}) if isinstance(self.config, dict) else {}
-        return bool(block.get('sandbox'))
+        return bool(block.get('sandbox') or (self.private_desk and sys.platform == 'darwin'))
 
     def _sandbox_profile(self, run_dir):
-        profile = sandbox_profile(self.work_root)
-        path = Path(run_dir) / 'sandbox.sb'
-        path.write_text(profile, encoding='utf-8')
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        return path
+        return task_profile(self.work_root, self.space_root, self.cwd, run_dir, self.private_desk)
 
     # -- 自检 ---------------------------------------------------------------
     def prepare(self):
@@ -1104,7 +1168,9 @@ class Workbench:
             if env_home and Path(env_home).expanduser().resolve() != self.home.resolve():
                 raise WorkbenchError('配置的 workbench.home 与环境变量 DSH_HOME 不一致：%s vs %s'
                                      % (self.home, env_home), 'cli_unavailable')
-        if not self.home.is_dir():
+        from . import access, personal
+        dedicated = self.assistant_home and access.private(personal.config(self.assistant_home))
+        if not self.home.is_dir() and not dedicated:
             raise WorkbenchError('workbench.home 不存在：%s' % self._display(self.home),
                                  'cli_unavailable')
         if not self.workspace.is_dir():
@@ -1313,7 +1379,9 @@ class Workbench:
         return _paths()
 
     def credential_route(self):
-        route = credential_route(str(self.workspace))
+        from . import access, personal
+        route = ('stored' if self.assistant_home and access.private(personal.config(self.assistant_home))
+                 else credential_route(str(self.workspace)))
         if self.credential_overlay == 'auto':
             return route
         wanted = {'stored': 'stored', 'env': 'env', 'dotenv': 'dotenv'}[self.credential_overlay]
@@ -1451,20 +1519,27 @@ class Workbench:
                     overlay_path.unlink()
                 except OSError:
                     pass
-            overlay = write_overlay(overlay_path, route, self.role, needs)
+            from . import desk_models
+            model = desk_models.selected(self.assistant_home, self.role, self._binary())
+            receipt["model"] = model[1] if model else "inherited"
+            overlay = write_overlay(overlay_path, route, self.role,
+                                    () if self.private_desk else needs, model=model)
+            generated = False
             try:
+                from . import access
                 argv, _ = self._argv_for(overlay)
                 if self._sandbox_enabled() and self.launch == 'direct' and argv is None:
                     # 沙箱只包真正的执行子进程（worker 自己还要写桥的库，不能一起关）。
-                    inner = [str(self._binary()), 'headless'] + extra_patch_args() + \
-                        ['--patch', str(overlay), '--json', '-']
+                    inner = headless_argv(self._binary(), overlay)
                     argv = sandbox_argv(inner, self._sandbox_profile(work_dir))
                 text = generate_headless(self._binary(), overlay, work_dir, self.cwd, prompt,
                                         stop, receipt, timeout=self.timeout,
                                         max_output_bytes=self.max_output_bytes, events=events,
-                                        argv=argv, env_overrides=self._env_overrides(),
+                                        argv=argv, env_overrides={**self._env_overrides(), **access.env(model)},
                                         kill=self._kill_for(), idle_timeout=self.idle_seconds)
+                generated = True
             finally:
+                desk_models.record_call(self.assistant_home,self.role,model,generated)
                 try:
                     os.unlink(overlay)
                 except OSError:
@@ -1484,11 +1559,15 @@ class Workbench:
             kind, failure = 'error', scrub('%s: %s' % (type(error).__name__, error))
         duration = time.monotonic() - started
         artifacts, truncated, symlinks = collect_artifacts(self.cwd)
+        if kind == 'done':
+            complete, text = check_delivery(text, artifacts)
+            if not complete:
+                kind, failure = 'incomplete', text.replace(str(self.cwd), '工作目录')
         handoff = None
         if kind != 'done':
             handoff = self._handoff(task_id, requirement, events, artifacts, None,
                                     self.cwd, failure)
-            self._write_handoff(work_dir, handoff)
+            self.write_handoff(work_dir, handoff)
         return WorkResult(ok=(kind == 'done'), kind=kind, text=(text if kind == 'done' else failure or ''),
                           session_id=events.session_id or '', duration_seconds=round(duration, 3),
                           output_bytes=int(receipt.get('output_bytes') or 0),
@@ -1624,15 +1703,28 @@ class Workbench:
                        session_id=session_id, resume_command=resume,
                        failure=failure or '未知原因')
 
-    def _write_handoff(self, work_dir, handoff):
-        markdown = work_dir / 'handoff.md'
-        payload = work_dir / 'handoff.json'
-        for path, text in ((markdown, handoff.as_markdown()),
-                           (payload, json.dumps(handoff.as_dict(), ensure_ascii=False, indent=2) + '\n')):
-            mode = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-            with os.fdopen(os.open(str(path), mode, 0o600), 'w') as stream:
-                stream.write(text)
-            try:
-                os.chmod(str(path), 0o600)
-            except OSError:
-                pass
+    @staticmethod
+    def write_handoff(work_dir, handoff):
+        owns_fd = not isinstance(work_dir, int)
+        fd = os.open(work_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) if owns_fd else work_dir
+        try:
+            write_private_at(fd, 'handoff.md', handoff.as_markdown())
+            write_private_at(fd, 'handoff.json', json.dumps(handoff.as_dict(), ensure_ascii=False, indent=2) + '\n')
+        finally:
+            if owns_fd:
+                os.close(fd)
+
+
+def write_private_at(folder, target, text):
+    """Publish a new private file without following a previous receipt or temporary file."""
+    tmp = '.' + uuid.uuid4().hex + '.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(text)
+        os.replace(tmp, target, src_dir_fd=folder, dst_dir_fd=folder)
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=folder)
+        except FileNotFoundError:
+            pass

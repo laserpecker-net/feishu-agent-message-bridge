@@ -197,7 +197,7 @@ class FormattingTests(unittest.TestCase):
 class DoctorTests(unittest.TestCase):
     def _check(self, status_data):
         report = {'pid': 1, 'heartbeat_age_seconds': 1.0, 'mode': 'running',
-                  'workers': {'collector': True, 'details': True, 'sender': True}}
+                  'workers': {'collector': True, 'details': True, 'sender': True, 'knowledge': True}}
         checks = cli._doctor_checks(report, status_data, {'target_open_id': 'ou_target'}, True)
         lines = [check for check in checks if check['name'] == 'capabilities']
         self.assertEqual(len(lines), 1, 'doctor 必须始终给出恰好一条 capabilities 行')

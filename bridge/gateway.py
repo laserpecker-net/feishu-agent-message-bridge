@@ -283,7 +283,25 @@ class Gateway:
 
     def _ingest(self, body):
         self._require_loopback()
-        ids = self.ingest_message_ids(self._json_body(body))
+        payload = self._json_body(body)
+        ids = self.ingest_message_ids(payload)
+        from . import hold
+        state = hold.read_state(self.home)
+        if state.get('active'):
+            # CLI 首次挂起时可能尚无可轮询的私聊。侧车只提示会话，不决定开关；
+            # 服务重新从飞书读取并验证发送人、正文和时间。业务内容不落库。
+            event = payload.get('event') or {}
+            if isinstance(event, dict):
+                message, sender = event.get('message'), event.get('sender')
+                if (isinstance(message, dict) and message.get('chat_type') == 'p2p'
+                        and isinstance(message.get('chat_id'), str) and message['chat_id']
+                        and isinstance(sender, dict) and sender.get('sender_type') == 'user'
+                        and isinstance(sender.get('sender_id'), dict)):
+                    from .identity.factory import is_push_owner
+                    if is_push_owner(self._config(), sender['sender_id'].get('open_id')):
+                        self.store.set_meta('hold_owner_channel', {
+                            'since': state.get('since_ms'), 'chat': message['chat_id']})
+            return 200, {'ok': True, 'queued': 0, 'duplicates': 0, 'held': True}
         result = self.store.enqueue_messages(ids, self.clock())
         return 200, {'ok': True, 'queued': result['queued'], 'duplicates': result['duplicates']}
 

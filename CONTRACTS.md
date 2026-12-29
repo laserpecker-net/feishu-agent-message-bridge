@@ -1,5 +1,9 @@
 # Integration contracts
 
+[工作台跟进与设置](docs/workspace-control.md)定义群任务可见性、私人操作、关联分析、设置生效和同步暂停的边界。
+
+[个人安装、连接与权限契约](docs/assistant-onboarding.md#系统设计与责任分工)定义本机工作台、个人开关、版本兼容、KM 连接以及新旧安装的权限语义。
+
 All `now`, leases, next_due and timestamps are Unix **seconds** float, except fields/ranges named `_ms`. Python 3.9 stdlib only. Thread-safe Store owns **one SQLite connection per thread** (WAL/FULL, `busy_timeout=30000`, `foreign_keys=ON`; `connection` is a read-only property returning the current thread's one, created lazily), with RLock around write transactions — SQLite `threadsafety=1` forbids sharing a connection across threads. Rows are plain dicts. State schema is version **13** (`PRAGMA user_version`; the one fact is `bridge/store.py:SCHEMA_VERSION`); **升级是一条五步链：v7 → `tools/migrate-outbox-v8.py` → `tools/migrate-tasks-v9.py` → `tools/migrate-work-v10.py` → `tools/migrate-tasks-v11.py` → `tools/migrate-outbox-v12.py` → `tools/migrate-tasks-v13.py` 才能启动**（代码遇到 v7/v8/v9/v10/v11/v12 直接拒绝并打印下一步该跑哪个工具，文案的唯一来源是 `bridge/store.py:_MIGRATION_CHAIN`），更新的版本同样在打开时拒绝 —— 旧代码打不开新库，回滚必须先退库（见 `docs/ops-remote-manage.md` §4）。**v8 与 v11→v12 都重建 `outbox`：文档里“纯加表型迁移可以摘表退版本号”的捷径对这两步不成立**。
 
 ## 接入层（tailnet，KS 访问；2026-12-01 起）
@@ -29,9 +33,15 @@ as_bot 用独立应用/身份，不受此限。判据在 KS 侧：`tools/ks-acco
 `install.py --tailnet-join --tailnet-ks-host --tailnet-label`（装 Tailscale → 入网 → 写 knowledge 段），
 之后 `install.py --enroll --enroll-token-file`（或 `feishu-bridge enroll`）做自上报。
 
-**超时预算按目标分档**：回环保留原有紧预算（connect 100–300ms / retrieve 500ms 总额）；**非回环**
-（tailnet/内网/域名）至少 connect 3s、总额 8s，claim 的 KS 块总预算按目标 700ms（回环）/ 4000ms（非回环）
-两档。≤700ms 的"claim 内 KS 总预算"只对回环成立。
+管理请求可按目标地址调整超时。事件领取统一使用下文规定的 KS 总预算。
+
+## 发布、回滚与体检
+
+`bridge/release.py` 按相对路径列出运行文件。桥的子包、消费者入口、侧车源码和依赖声明、选装的 AgentKit 一起决定版本。构建、回执和回滚复用清单。生成的缓存和 node_modules 不计入源码摘要。临时服务目录只写文件，安装器不会在宿主服务管理器里激活它。
+
+回滚前核对目标摘要、数据库版本和已安装组件。使用旧清单生成的目录可能无法通过新校验。保留升级前的完整备份和源码，不能通过重命名目录或放宽校验强行切换。回滚会在原作用域重载桥和已启用的托管单元，在本次启动的 PID、桥心跳、角色登记和机器人运行记录都对应目标版本后才报告成功。若退出码为 3，current 已改变，激活尚未确认。修复原作用域的权限或单元后，对同一目标重试回滚，运行 `feishu-bridge doctor --assert`。只切换目录不能替换进程已加载的模块。
+
+`consumer status` 列出角色、登记时间、有效租约和进程启动时解析的版本。最近 120 秒有登记或仍持有有效租约视为活跃。活跃的回话端和工作端都必须上报与安装一致的版本。外接消费者在登记时传入 `--release`，版本缺失也会由体检报告。只有工作端时，回话能力仍缺失。发送暂停、挂起或回话端未就绪时，`reply_ready` 为 false。该字段只说明消费者和开关的状态，身份、网络与平台回读另行验证。启用发送或安装托管角色后，缺少必需消费者会令体检失败。主动挂起允许停止轮询。人工确认的工作按任务轮次记录接手人、时间和收尾命令，超过 24 小时提示核对，不自动结案或重派。
 
 ## Store(path)
 
@@ -75,7 +85,7 @@ Agent returns dict {answer:str,model:str,session_id:str,artifact_dir:str}. Valid
 
 ## CLI / installer
 
-`cli` commands (foreground/start/stop/restart/rollback/status/pause/resume/logs/doctor) are offline-safe: launchd queries time out and report `loaded:false+error` instead of raising; `launch_status` parses `state`/`pid`/`last terminating signal`/`last exit code` (`(never exited)` is kept as text). stop/start/restart hold `home/cli.lock` (flock, non-blocking) and retry bootout-wait/enable/bootstrap/kickstart with backoff (the unload wait is 120s, longer than launchd's effective 60s exit timeout); `start` additionally re-runs bootout+bootstrap when `installation.json` and `status.json` disagree on the release, so a freshly installed release also reloads the on-disk plist; `rollback --list` / `rollback --to <release_id>` repoints `current` at an installed release after verifying its digest, updates `installation.json` (`rolled_back_from`/`rolled_back_at`) and requires a following restart; if bootstrap still fails after the service was unloaded they exit non-zero with explicit `feishu-bridge start` recovery guidance. DSH/Codex adapters accept an optional `--workspace /abs/path` (env `FEISHU_CONSUMER_WORKSPACE`): it becomes the cwd and the **single** root the sandbox confines writes to (`workspace-write` = that root + the host/platform temp areas — `writableRoots()` in the DSH sandbox owns that meaning; there is no per-directory grant list, and reads are permitted everywhere under every mode); without it the private run dir is the cwd and writes stay there. To let the agent write in more places, move the root up to a **common parent** — never to a directory that contains the bridge home, `~/.ssh`, or `$DSH_HOME`, because widening the root also hands those to the agent. Both entry points can reply, retrieve information, and complete tasks under the shared capability model (see the DSH/Codex section below); `consumer_runtime.require_posix_runtime()` rejects native Windows before any claim. The Cursor adapter (`agentkit-consumer.py --agent cursor`) can reply, retrieve information, and apply fixes; `consumer_workspace` in `config.json` is an optional project root added with `--add-dir`, while cwd stays on the private runtime. Cursor permission grants are process-wide rather than path-scoped. `config.json` is read as a whole at process start; `sending_enabled`/`target_open_id` are re-read on every send gate, but every other key (including `live_interval_seconds`/`self_scan_seconds`) only takes effect after `feishu-bridge restart`. `status` reports `update_pending` when installation.json `release_id` differs from status.json `running_release` (the running process resolves its release once at import, so an install without restart always shows as drift); `receiving_healthy` additionally requires collector watermark lag < 300s when published. `doctor` prints JSON with launchd/plist/release/attention and never raises on transport/config errors. `tools/attention_watch.py` is a read-only attention inspector: it never claims/acks and keeps its state/log under the bridge home (never the repo working tree). `tools/remote_doctor.py` is the read-only remote inspector: it drives the system `ssh` binary (usable over a Tailscale network), sends only query commands to Windows/WSL2/macOS, prints JSON plus an optional Markdown report, exits 1 when any check fails and 2 when the host is unreachable, and has no write/fix mode — it never writes to the peer, never runs `install.py`/`*.ps1`. Tailscale/SSH is an **access layer, not a third topology** (see `WINDOWS-DECISION.md`): Windows needs Windows OpenSSH Server because Tailscale SSH server is not available there, while WSL2/Linux can use `tailscale up --ssh`. On Linux/WSL2 (`bridge/host.py`) the same commands map to `systemctl --user` (with `XDG_RUNTIME_DIR` defaulted to `/run/user/<uid>` when the session lacks it) (`systemd_status`, unit `io.feishu-agent.bridge.service`); `status`/`doctor` report `service_backend` + `systemd`, and `install.py` writes a systemd user unit instead of launchd plists. `events timeout <秒>` 设置外部回复超时（60..86400，默认 600）；没有 enable/disable。 `notify` 是给本人发私聊的唯一出口（顶层命令，不是 events 子命令）：正文只从 stdin/`--body-file` 读、按 `--dedupe-key`（默认正文哈希）去重、每小时上限、发送前附带 `config.json` 的 `signature`；`--dry-run` 只做检查与去重判断；`sending_enabled=false`（pause）时拒绝发送。成功发送会把 `owner_dm_chat_id` 记进 `home/notify.json`，供以后做「本人私聊回复 → 事件」的回路。 `-Mode Install` 的 D 托管阶段（`finalize-systemd.sh`）在**首装与升级两条路径上都会执行**：系统级 unit、scoped sudoers、重启 bridge、重载已安装的 DSH 消费者。重载消费者只有一处实现 `dist/wsl2/wsl/reload-consumer.sh`（`sudo -n systemctl restart`，并用 unit 的 `ActiveEnterTimestamp` 前后对比自证；没装则跳过），验收侧由 `verify.sh` 的 `consumer_release` 断言兜住（消费者启动时间必须晚于 `installation.json` 的 `installed_at`，否则 exit 3）——消费者与 bridge 一样在 import 时把 release 定死，`release_match` 只看 bridge 会漏掉它。 A failed `systemctl --user enable` is reported as `service_enabled:false` plus start guidance instead of aborting an already-committed install (release/config/unit are on disk by then). `feishu-bridge consumer status` reads only the authoritative `consumers` table (every consumer refreshes `last_seen_at` each poll) and returns `consumers` / `live_consumers` / `healthy` / `installed_release` / `hold` / `idle_expected` / `note`; when `hold.active` is true the consumer deliberately stops claiming and stops re-registering, so `healthy:false` is a fact while `idle_expected:true` says it is the expected idle state rather than a stopped consumer (the note names the hold clock/`by` instead of guessing "可能已停止"); the retired engine's `consumer-status.json` is never consulted, and there is no `consumer start|stop|restart` anymore.
+`cli` commands (foreground/start/stop/restart/rollback/status/pause/resume/logs/doctor) are offline-safe: launchd queries time out and report `loaded:false+error` instead of raising; `launch_status` parses `state`/`pid`/`last terminating signal`/`last exit code` (`(never exited)` is kept as text). stop/start/restart hold `home/cli.lock` (flock, non-blocking) and retry bootout-wait/enable/bootstrap/kickstart with backoff (the unload wait is 120s, longer than launchd's effective 60s exit timeout); `start` additionally re-runs bootout+bootstrap when `installation.json` and `status.json` disagree on the release, so a freshly installed release also reloads the on-disk plist; `rollback --list` / `rollback --to <release_id>` repoints `current` at an installed release after verifying its digest, updates `installation.json` (`rolled_back_from`/`rolled_back_at`) and verifies activation in the original service scope; if bootstrap still fails after the service was unloaded they exit non-zero with explicit `feishu-bridge start` recovery guidance. DSH/Codex adapters accept an optional `--workspace /abs/path` (env `FEISHU_CONSUMER_WORKSPACE`): it becomes the cwd and the **single** root the sandbox confines writes to (`workspace-write` = that root + the host/platform temp areas — `writableRoots()` in the DSH sandbox owns that meaning; there is no per-directory grant list, and reads are permitted everywhere under every mode); without it the private run dir is the cwd and writes stay there. To let the agent write in more places, move the root up to a **common parent** — never to a directory that contains the bridge home, `~/.ssh`, or `$DSH_HOME`, because widening the root also hands those to the agent. Both entry points can reply, retrieve information, and complete tasks under the shared capability model (see the DSH/Codex section below); `consumer_runtime.require_posix_runtime()` rejects native Windows before any claim. The Cursor adapter (`agentkit-consumer.py --agent cursor`) can reply, retrieve information, and apply fixes; `consumer_workspace` in `config.json` is an optional project root added with `--add-dir`, while cwd stays on the private runtime. Cursor permission grants are process-wide rather than path-scoped. `config.json` is read as a whole at process start; `sending_enabled`/`target_open_id` are re-read on every send gate, but every other key (including `live_interval_seconds`/`self_scan_seconds`) only takes effect after `feishu-bridge restart`. `status` reports `update_pending` when installation.json `release_id` differs from status.json `running_release` (the running process resolves its release once at import, so an install without restart always shows as drift); `receiving_healthy` additionally requires collector watermark lag < 300s when published. `doctor` prints JSON with launchd/plist/release/attention and never raises on transport/config errors. `tools/attention_watch.py` is a read-only attention inspector: it never claims/acks and keeps its state/log under the bridge home (never the repo working tree). `tools/remote_doctor.py` is the read-only remote inspector: it drives the system `ssh` binary (usable over a Tailscale network), sends only query commands to Windows/WSL2/macOS, prints JSON plus an optional Markdown report, exits 1 when any check fails and 2 when the host is unreachable, and has no write/fix mode — it never writes to the peer, never runs `install.py`/`*.ps1`. Tailscale/SSH is an **access layer, not a third topology** (see `WINDOWS-DECISION.md`): Windows needs Windows OpenSSH Server because Tailscale SSH server is not available there, while WSL2/Linux can use `tailscale up --ssh`. On Linux/WSL2 (`bridge/host.py`) the same commands map to `systemctl --user` (with `XDG_RUNTIME_DIR` defaulted to `/run/user/<uid>` when the session lacks it) (`systemd_status`, unit `io.feishu-agent.bridge.service`); `status`/`doctor` report `service_backend` + `systemd`, and `install.py` writes a systemd user unit instead of launchd plists. `events timeout <秒>` 设置外部回复超时（60..86400，默认 600）；没有 enable/disable。 `notify` 是给本人发私聊的唯一出口（顶层命令，不是 events 子命令）：正文只从 stdin/`--body-file` 读、按 `--dedupe-key`（默认正文哈希）去重、每小时上限、发送前附带 `config.json` 的 `signature`；`--dry-run` 只做检查与去重判断；`sending_enabled=false`（pause）时拒绝发送。成功发送会把 `owner_dm_chat_id` 记进 `home/notify.json`，供以后做「本人私聊回复 → 事件」的回路。 `-Mode Install` 的 D 托管阶段（`finalize-systemd.sh`）在**首装与升级两条路径上都会执行**：系统级 unit、scoped sudoers、重启 bridge、重载已安装的 DSH 消费者。重载消费者只有一处实现 `dist/wsl2/wsl/reload-consumer.sh`（`sudo -n systemctl restart`，并用 unit 的 `ActiveEnterTimestamp` 前后对比自证；没装则跳过），验收侧由 `verify.sh` 的 `consumer_release` 断言兜住（检查回话端与工作端实际登记的角色和版本）——消费者与 bridge 一样在 import 时把 release 定死，`release_match` 只看 bridge 会漏掉它。 A failed `systemctl --user enable` is reported as `service_enabled:false` plus start guidance instead of aborting an already-committed install (release/config/unit are on disk by then). `feishu-bridge consumer status` reads only the authoritative `consumers` table (every consumer refreshes `last_seen_at` each poll) and returns `consumers` / `live_consumers` / `healthy` / `installed_release` / `hold` / `idle_expected` / `note`; when `hold.active` is true the consumer deliberately stops claiming and stops re-registering, so `healthy:false` is a fact while `idle_expected:true` says it is the expected idle state rather than a stopped consumer (the note names the hold clock/`by` instead of guessing "可能已停止"); the retired engine's `consumer-status.json` is never consulted, and there is no `consumer start|stop|restart` anymore.
 
 `install.py` refuses to run from a review copy (`coordination/`, `review-snapshot`, `review-repaired`), preflights ownership (exact launcher/unit paths, not substrings) and binaries/config **before** mutating anything, keeps only the newest `FEISHU_RELEASE_KEEP` releases (default 10, 0 disables) and records the pruned ids, and `bridge/release.py` is the single authority for the release digest/id (installer, rollback and tests call it); the digest covers `bridge/*.py` **plus** the root consumer modules in `release.CONSUMER_FILES` (dsh/codex-consumer, consumer_runtime, consumer_safety, agent_prompt) — those are the files that actually write replies, so a bridge-only digest left the id (and `installed == running`) unchanged while the reply code had changed (see「身份与自称」and docs/HISTORY.md §4); the same list is the only definition, `install.py` copies from it; verifies `releases/<id>/bridge` file hashes against the source and rebuilds from scratch on mismatch (never promotes a half copy), then atomically swaps `current` (the commit point) and atomically writes config.json/plist/installation.json. New config keys are merged with `setdefault`: app_daily_reply_cap=20, artifact_retention_days=14, live_interval_seconds=3, self_scan_seconds=10, search_min_interval_seconds=1.0, backfill_interval_seconds=60, collector_backoff_seconds=10（这三个节奏值的唯一依据见「采集与延迟」；install 默认值与 service 的 fallback 由测试钉住不许漂移）. LaunchAgent keeps RunAtLoad/KeepAlive/ThrottleInterval=15 with `ExitTimeOut=60` (launchd reports 60 even when the plist says 90/120 on the reference macOS host, so the plist and the 40s shutdown budget are aligned to the observed value); the launcher shebang points at the interpreter that ran `install.py` (validated in preflight) and the plist PATH/USER are derived from the installing user, never hardcoded; 内置 analyst 删除后 `cursor-agent` 不再是安装前置条件（`--cursor-binary` / `CURSOR_BINARY` 一起删除）；`lark-cli` 仍是唯一硬要求，消费者由 `--with-dsh-consumer` 装，不装则安装器明确警告「桥会收但没人回」。The receipt carries release_id, source_sha256, installed_at, per-file hashes and a restart note. Install takes `install.lock` (and shares `cli.lock` with CLI mutations).
 
@@ -144,9 +154,20 @@ No files other than owned modules/tests are writable by workers. No external mes
 - **私聊里的命令只有一张表：[`bridge/commands.py`](bridge/commands.py)**：`帮助` / `状态` / `批准` / `重试` / `取消` / `进度` / `记下 …` / `忘掉` / `记忆` / `知识 [条数]` / `上班` / `下班`，
   每条命令都有**中文 usage**（`[]` 可选、`<>` 必填）；旧写法（`help` / `执行` / `记住：` / `撤回` / `清单`）是同一张表里的**别名**，不另写判定逻辑。一个字不差才执行（确定性字符串匹配，不经模型）；近似说法（「停一下」「继续」）不执行，回一句「命令要精确」（每个私聊 5 分钟最多一次）。
   `批准` 批一张等你点头的卡（`approval_kind='command'`，`hints` 收原话）：只有一张待批时可省略卡号，多张必须写 `批准 12`；`重试` 只针对卡住的活（`重试 7`）——**两个队列两个词**。**卡号 = `cards` 表里的 `card_no`**（正整数、单调递增、只增不重用；`task_id` 主键 + `card_no UNIQUE` 保证与任务**一一对应**），两个队列共用同一套编号；不是"列表序号"（会挪位），也不是 `tasks.rowid`（隐式 rowid 会被 `VACUUM` 重排）。卡号的**唯一来源**是 `Store.approval_queue()` / `blocked_queue()` 返回的 `card_no`（`created_at` 升序），`状态` 与 `执行` 共用它，所以两边说的「第 2 张」永远是同一张。
-  命令只在**本人 + 私聊**时生效，群里的命令一律不执行；命令就地落 `ignored`（`error=command:<动词>`），不进事件、不写教材。
+  命令按下表判定，命中后就地落 `ignored`（`error=command:<动词>`），不进事件、不写教材。
   说明书正文与切分只在 [`bridge/help.py`](bridge/help.py) 定义一次，命令表由 `commands.table_lines()` 生成（不会漂移）；终端 `feishu-bridge help`（`--json` 给正文与切好的多条）打印同一份。
-- **只认本人 + 私聊**：群里的命令一律不执行；`self_chat_ids` 白名单会话里仍要求 @ 本人，一对一私聊不要求 @。
+### 会话和命令边界
+
+| 会话 | 正常收件 | 确定性命令 | 挂起时 |
+|---|---|---|---|
+| 个人账号的普通群 | 搜索 @ 本人 | 非白名单在册群不执行 | 停止业务扫描 |
+| 个人账号的白名单会话 | 群扫描与控制轮询分开 | 须本人发送，控制词无需 @ | 只识别本人开关 |
+| 本人教材会话 | 启用后单独扫描，权限和发现条件满足时可自动启用 | 须本人发送 | 只识别本人开关 |
+| 个人账号的其它私聊 | 不逐个枚举 | 收到时本人发送且不在群册才可执行 | 不补答 |
+| 机器人群聊 | 推送和按会话对账 | 不执行 | 不入业务队列 |
+| 机器人私聊 | 长连接推送 | 仅本人私聊 | 仅保留本人通道线索并回读控制词 |
+
+机器人对账只在各会话都完整返回时推进水位。缺页和失败保留已收 ID，缩窗重试。
 - **反例都是有话说的**：近似说法不执行，但回一句引导语（`GUIDE`，每个私聊 5 分钟最多一次），不静默吞掉。
 
 ## 事件订阅通道（2026-11-05 单大脑 + L1 台账 + L2-b 归因 + 提醒）
@@ -262,7 +283,7 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
     审计靠这一列区分"飞书里发话"与"面板上点击"。老 bridge 没有这一档时，面板只显示卡、不给按钮。
     默认 lite 面板只批准、不执行，因此**不写 `executor`**；只有 `lite:false + sessionWork:true` 的
     旧会话内模式才在批准时写 `dsh-panel@host`，其余情况由实际领取者（worker/manual）写。
-  - `owner_direct`：**主人自己在群里下的写活**——不用再问他一遍（他刚在下令），但必须走干活端：
+  - `owner_direct`：**主人自己在群里或本人自聊下的写活**——不用再问他一遍（他刚在下令），但必须走干活端：
     独立工作目录、账本有痕迹、`executor` 与实际执行者一致（HTTP 网关拒绝 `owner_direct`）。
     2026-11-19 事故（回话端直接改仓库并提交、没有隔离和账本）之后补的口子。别人的活**永远不能**
     走这一档（`task direct` 会校验来源消息的发送者与身份，app / 非本人一律拒绝）。
@@ -297,7 +318,7 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 | 遇到"要动手的活" | 别人的 → 起草卡等批；主人自己的 → `owner_direct` 直派 | 干活 |
 
 - 沙箱在 `bridge/workbench.py`：`SANDBOX_MODES = {'replier': 'read-only', 'worker': 'workspace-write'}`，
-  `overlay_text(route, role)` / `write_overlay(path, route, role)`；两个 overlay 除这两行外**逐字相同**
+  `overlay_text(route, role)` / `write_overlay(path, route, role, model=...)` 统一生成每轮策略。模型选择不改变角色权限。
 - 能力模型同样按角色：`consumer_safety.ROLE_CAPABILITIES['replier']['execute'] = False`
 - 提示词：`agent_prompt.build_prompt(..., role='replier')` 带「只说话，不动手」段与越界出口；
   干活端的 prompt（`bridge/worker.build_prompt`）不含这一段
@@ -316,7 +337,7 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 
 - `tasks.needs`：这活需要什么能力（JSON 数组）。只有取值在
   `local-files / tests / docs / report / code` 内且**全部命中** worker 的能力清单，才算边界内；
-  任何其它标签、未知标签、或空数组 → 边界外。`needs` 从 `task_card`/`direct_work` 经
+  其它标签或未知标签都留给人。空数组也留给人，唯有本人直派的空需求可交给工作端。`needs` 从 `task_card`/`direct_work` 经
   `consumer_safety` → `task draft|direct` → `Store` **原样传递**；存储层只做小写/去重/限长，
   **不丢未知标签**（否则 `['docs','magic']` 会被剥成 `['docs']` 误派给 worker）。
 - `events.scope`：`worker`（自动干活端可领）/ `owner`（永远留给人）。`claim_events` 对
@@ -349,10 +370,10 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 这一节记录**当前真实环境**，不是目标。
 
 - worker 与 bridge **仍同一个 macOS 用户**（没建第二个账号），所以 `0600` 挡不住它；
-- **已收紧**：worker 跑 `dsh headless` 时用 `sandbox-exec` 套了一层文件笼子——
+- **可选文件隔离**：macOS 直启工作端且显式配置后，用 `sandbox-exec` 套了一层文件笼子——
   `<home>/config.json`、`gateway-token`、`miner.env`、`installation.json`、`~/.ssh`、`~/.aws`
   **读不到**（真机 smoke：`cat` 返回非零；`state.sqlite3` 仍可读、node 仍可跑）；
-  开关是 `config.json` 的 `worker.sandbox`（默认开；找不到 `sandbox-exec` 时自检失败，不静默降级）。
+  开关是 `config.json` 的 `worker.sandbox`（缺键时不启用额外隔离。启用后找不到 `sandbox-exec` 时自检失败）。
 - **按 needs 发工具包**：`local-files`/`tests` 的活关掉 `tool-web`（不能联网取数）；
   `docs`/`report`/`code` 保留。
 - **仍未收紧**：网络出口（macOS seatbelt 的 `network-outbound` 只接受 `*`/`localhost`，
@@ -388,11 +409,8 @@ Workbench(config, *, cli=None, home=None, workspace=None, cwd=None,
 
 - `run()` **不抛异常**：失败一律落到 `WorkResult.kind`，只有参数错才抛
 - `cwd` 是每次调用的显式参数（S3a 里是**每个活自己的独立目录** `work/<task_id>/space/`）；`workspace` 只是同一个值的声明
-- **九种结局**（`WorkResult.kind`，唯一来源 `bridge/workbench.py:RESULT_KINDS`；只按 `kind` 决定任务状态与人话）：`done` / `lock_conflict` / `timeout` / `policy_violation` /
-  `stalled`（**静默卡死**：连续 `idle_seconds` 秒没有任何进展事件，2026-11-30 加）/
-  `no_final`（进程没了但没交 final，机器睡过去）/ `credential_missing` / `cli_unavailable` / `error`。
-  `stalled` 与 `timeout` 必须分开：前者重试一次通常就好（进 `BLOCKED_KINDS`，群里问「回我执行」），
-  后者说明活太大要切开——把两种混成"超时了"，人得到的下一步建议就是错的
+- 工作状态由 `bridge/workbench.py` 的 `RESULT_KINDS` 和 `bridge/report.py` 的 `BLOCKED_KINDS` 决定。模型显式报告 `[未完成]`，或 `[交付文件]` 声明的相对路径没有进入实际产物清单时，工作结果为 `incomplete`，任务标记为受阻。未声明文件的普通文本结论仍可用于无文件任务。
+- `stalled` 表示长时间没有进展，需要确认能否重试。`timeout` 表示超过总时限，需要评估拆分任务。
 - **非 `done` 必须带交接包**（`Handoff`，九个字段：`task_id` `requirement` `last_step`
   `progress_lines` `artifacts` `workspace` `space` `session_id` `resume_command` `failure`），
   落盘 `work/<task_id>/handoff.md`（人看）+ `handoff.json`（机器看），0600。"只杀不交" = 失败
@@ -529,13 +547,8 @@ hints(主人批卡时说的话), attempt, card_source(card|title)}`。
 **落盘兜底**：干完先写 `<bridge home>/work/<task_id>/result-a<attempt>.json`（0600）再投递。
 重领同一事件时若发现它已存在，就走"补发"而**不重跑**（重跑会重写同一工作目录，结论也可能变了）。
 
-**文案只有一处**（`bridge/report.py`）：六种结局的群里那句话（`KIND_LINES`）、被拦住时请人回什么
-（`QUESTIONS`，统一是**回「重试」**）、成功摘要模板、`GROUP_LIMIT=800` 字符上限、
-私聊交接单分条（复用 `help.chunk_text` 的同一套规则）。所有外发文案都要过 `report.speakable()`
-——命中卡片那份 `BANNED_WORDS` 就报错，不许往人话里塞系统词。
+**结果文案**由 `bridge/report.py` 生成。模板经过 `speakable` 检查，模型正文去除内部标识。交付摘要回到来源会话，附件规则见[产物回传](#产物回传outbox-kindfileschema-v122026-11-30)。失败或受阻时，若能定位本人的私聊，还会分条提供交接单。
 
-- 成功：只在群里发（引用原消息）；失败/被拦住：群里一句摘要 + **私聊一份完整交接单**
-  （`Handoff.as_markdown()` 按段分条，多条带「（第 i/n 条）」，末条「（完）」）
 - 私聊发到哪：`report.dm_chat_for()` 取**批准这条活的那条消息所在会话**（批卡只可能在主人私聊发生）
 - `blocked` 同时写 `open_question`（那句"接着干"），主人回「重试」→ `Store.redispatch_blocked()`
   重派（`attempt+1`，新 `work` 事件）；最多 `worker.max_attempts`（默认 3）次，到顶落 `failed` 并说清"别派了"
@@ -597,14 +610,13 @@ hints(主人批卡时说的话), attempt, card_source(card|title)}`。
   （切换/重载/停用由随 release 分发的 `agentkit-consumerctl.py` 负责），Windows/WSL2 是系统级
   systemd unit。`feishu-bridge consumer status` 只读 `state.sqlite3` 的 `consumers` 表回答
   "现在谁在领事件"，不再看 `consumer-status.json`；
-- 回滚路径是 **release 回滚**（`feishu-bridge rollback --to <release_id>` + `restart`），
-  release 自包含，不依赖任何 plist 或旧引擎。
+- 回滚路径是 **release 回滚**（`feishu-bridge rollback --to <release_id>`），见[发布、回滚与体检](#发布回滚与体检)。
 
 时间预算与死线收尾（2026-10-31，内置 agent 已于 2026-11-05 删除）：这段契约原本描述 `bridge/agent.py` 的 `Agent.run` 如何把 `agent_timeout` 拆成检索预算 + finalize 预算、用小预算换一次禁止工具的二次收尾。内置 agent 删除后，同一套措辞仍在 `agent_prompt.py` 里（DSH/Codex 入口共用），但预算/超时/租约由各自的消费者决定：`dsh-consumer.py` 的 `TIMEOUT`、事件的 `--lease`。桥本身不再有任何超时参数。
 
 CLI：`feishu-bridge consumer status`（只读清单）。没有"开启接管"这一步：注册后消费者下一轮就领事件；要停止回答就停那个消费者进程（桥会积压并把 `consumer_offline` 判成 fail，这是有意的）。
 
-回滚：`events disable` 那条路已删除（开关不存在，`Store.rollback_external` 一起删了）。要撤销一条已发布的回复只有 release 回滚 + `feishu-bridge rollback --to <release_id>`；已提交的 outbox 行仍由 sender 发完（不可删、不可改）。
+回滚：`events disable` 那条路已删除（开关不存在，`Store.rollback_external` 一起删了）。版本回滚不会撤销飞书中已经发出的回复。已提交的 outbox 行仍受当前发送门禁与投递状态约束。
 
 应用防循环预算只有一个检查点：`Store.complete_external_reply` 在 `BEGIN IMMEDIATE` 里对首个 Outbox 检查（`app_daily_cap=20`、600s 内 3 条、同会话生命周期 2 条），因此不同 consumer 同时提交也绕不过去；幂等重复已提交正文不受新增预算阻断。内置路径的那次前置检查随内置 agent 一起删除。
 
@@ -632,14 +644,18 @@ CLI：`feishu-bridge consumer status`（只读清单）。没有"开启接管"�
 每次运行在私有 run 目录写 0600 的 overlay，并调用：
 
 ```text
-dsh headless --patch <run_dir>/consumer-overlay.yml [--patch $DSH_HOME/feishu-consumer.patch.yml] --json -
+dsh headless [--patch $DSH_HOME/feishu-consumer.patch.yml] --patch <run_dir>/consumer-overlay.yml --json -
 ```
 
-第二层 `--patch` 是**可选的机器级补丁**：只有用户 DSH home 里存在 `feishu-consumer.patch.yml` 时才传（`bridge/workbench.py` 的 `extra_patch_args()`；`dsh-consumer` 导出同名别名，agentkit 的 DSH adapter 也复用同一个函数——三个入口的 argv 必须一字不差）。它解决的是「这台机器的 DSH 不走官方 provider 路由」：例如内部 OpenAI 兼容网关在 DSH profile 里以 `- id: llm-pi-ai` + `- id: agent-default-model` 配好，headless 若不叠加这两行就会 `MISSING_CREDENTIAL: … provider route "deepseek-official"`。该补丁属于**机器配置**（provider/model/网关地址 + `apiKeyEnv` 名字），不属于消费者策略，因此不进本仓、也不改任何全局 DSH 配置；密钥值仍由 `$DSH_HOME/.credentials.yaml` 的 `refs` 按 `apiKeyEnv` 解析。文件不存在时 argv 与旧版逐字节相同，`run.json` 的 `extra_patch` 记录本次实际用的路径（没有则 `null`）。
+公司个人版只用[公司通道](docs/personal-pilot.md)，与机器补丁互斥。以下补丁仅适用于没有启用公司个人版的独立消费者。
+
+首个可选 `--patch` 是**机器级补丁**：只有用户 DSH home 里存在 `feishu-consumer.patch.yml` 时才传（`bridge/workbench.py` 的 `extra_patch_args()`；`dsh-consumer` 导出同名别名，agentkit 的 DSH adapter 也复用同一个函数——三个入口的 argv 必须一字不差）。它解决的是「这台机器的 DSH 不走官方 provider 路由」：例如内部 OpenAI 兼容网关在 DSH profile 里以 `- id: llm-pi-ai` + `- id: agent-default-model` 配好，headless 若不叠加这两行就会 `MISSING_CREDENTIAL: … provider route "deepseek-official"`。该补丁属于**机器配置**（provider/model/网关地址 + `apiKeyEnv` 名字），不属于消费者策略，因此不进本仓、也不改任何全局 DSH 配置；密钥值仍由 `$DSH_HOME/.credentials.yaml` 的 `refs` 按 `apiKeyEnv` 解析。文件不存在时 argv 与旧版逐字节相同，`run.json` 的 `extra_patch` 记录本次实际用的路径（没有则 `null`）。
 
 同一目录下还有**可选的机器级环境文件** `$DSH_HOME/feishu-consumer.env`（`KEY=VALUE` 每行一条，`#` 注释，`export ` 前缀可选；`dsh-consumer.extra_env()`，两个入口同一函数，agentkit 侧在 `env_patch` 里先铺机器值再强制写策略键）。机器级 `--patch` 层**排在消费者 overlay 之前**（后叠加者优先）：这样机器层能补 provider 之类的启动配置，却改不掉冻结的沙箱/审批/禁用工具行。它存在的原因是有些机器事实**必须进子进程环境、而且必须早于进程启动**：内部 CA 的 `NODE_EXTRA_CA_CERTS` 就是这种——macOS 钥匙串信任 Node 读不到（`research/facts-dsh.md` §2.4），缺它模型请求直接 `SELF_SIGNED_CERT_IN_CHAIN`，而 DSH 自己的 `.env` 加载太晚。这里只允许放环境变量：**`DSH_HOME` 由消费者强制覆盖、`DSH_PERMISSION_MODE` 不许机器文件透传（我们不再设它，它也不是沙箱机制），机器配置改不掉「私有 home」这条不变量；沙箱不由环境变量决定**（见 §DSH 入口：角色分离的唯一机制是 overlay 的静态 `sandbox-policy`/`approval`/`permission` 行）。文件不存在时子进程环境与旧版逐字节相同，`run.json` 的 `extra_env` 只记变量名（不记值）。
 
-overlay 内容固定为（`--patch` 是已核实的 launcher 选项，按 profile 层之后应用 `- id:` 行）：
+[本人钱包与审计契约](docs/assistant-gateway.md)要求账号绑定与发放预算独立处理。统一扫码、个人直连、服务端配额绑定和按需找资料见[接入与交付契约](docs/managed-access.md)。公司个人版的安装、网关凭据、知识提炼与资料授权见[桌面试点契约](docs/personal-pilot.md)。回复和执行分别选型，默认也固定公司通道。安装缺配置、通道冲突、型号失效时拒绝调用。每次模型返回按本人、用途、通道和型号记录结果。工作台单独授权检索文本、个人问答提炼和链接摘要。旧设备首次升级默认关闭这三项。模型目录核对只展示本机批准的交集，不改策略。非公司版独立 DSH 消费者仍按原生配置管理，不能用于公司桌面安装。个人工作台任务不启用网页工具。
+
+干活端的基础 overlay 为（`--patch` 是已核实的 launcher 选项，按 profile 层之后应用 `- id:` 行）：
 
 ```yaml
 - id: sandbox-policy
@@ -779,7 +795,7 @@ CLI：`feishu-bridge chats`（默认 `--list`，列出会话 id + 群名；`--al
 **为什么不用 config 里的"静音名单"**：静音是"我不想回"，这里是"平台不让我回"——两者的触发条件、
 解除方式、该不该提醒人都不一样；混成一个键，下一站就是"到底是我不回还是发不出去"说不清。
 
-**语义**：挂起 = L2 逻辑挂起。进程/心跳/worker 全活（名单见 `bridge/service.py:WORKER_NAMES`），但**零采集、零入队、零回复**；
+**语义**：挂起 = L2 逻辑挂起。进程/心跳/worker 全活（名单见 `bridge/service.py:WORKER_NAMES`），但**停止业务采集、入队和回复**，控制通道仍会访问飞书；
 恢复时把挂起窗口从 24h 回填时间轴上永久切掉（`apply_release_floor`），不会把下班期间的历史消息
 补回来重新答一遍。
 
@@ -787,10 +803,11 @@ CLI：`feishu-bridge chats`（默认 `--list`，列出会话 id + 群名；`--al
 - CLI：`feishu-bridge hold [-r 原因] [--by 标识]` / `release`，两者**幂等**；`hold` 在
   `update_pending=true`（装完新 release 但进程仍在旧版）时**拒绝执行**并提示先 `restart`。
 - 自动命令通道：轮询 `im/v1/messages`（`container_id_type=chat`），只认
-  `self_chat_ids` 白名单里的会话 + 本人发送，判定**复用** [`bridge/commands.py`](bridge/commands.py)
+  上表允许的会话和本人发送的消息，判定**复用** [`bridge/commands.py`](bridge/commands.py)
   的精确命令表——只有 `下班` / `上班` 两个词能改变挂起状态；`挂起/恢复/hold/off/on/release`
   这些同义词**不算命令**（2026-11-18 主人拍板：命令要一个字不差），在控制通道里当普通消息处理。
-  按 message_id 去重、`create_ms` 须晚于上次切换，控制消息不写库。
+  按 message_id 去重，比较指令创建时间。挂起文件保留最近开关和控制会话，网关只缓存本人私聊线索。
+- 执行中挂起会中止本轮并留下交接单。结论、附件入队、任务状态和事件确认同事务提交。已提交且尚未发起的本轮结论和提醒延后发送。结果未知的请求不自动补发。
 - `status`：`mode=running|held`、`held/held_since/held_by/held_reason/last_release_at/
   dropped_during_hold/dropped_total/control_channel`；`receiving_healthy=false` 在 `held` 下是**预期**。
 - `doctor --assert`：机器可读断言（服务/心跳/认证/release 一致/worker 全活/积压与
@@ -798,8 +815,7 @@ CLI：`feishu-bridge chats`（默认 `--list`，列出会话 id + 群名；`--al
 
 **消费者契约（重要）**：挂起期间**不接受新回复**，避免「事件变 done、消息被丢掉、消费者以为送达」：
 
-- HTTP 网关 `POST /v1/events/<id>/reply` → `409 {"error":{"code":"held"}}`，租约保持，恢复后同一
-  claim 仍可 reply。
+- HTTP 网关 `POST /v1/events/<id>/reply` → `409 {"error":{"code":"held"}}`，清队会作废旧租约，不能靠原 claim 补答。
 - `feishu-bridge events reply` → 非零退出 + 明确提示，同样不改事件状态（可用 `fail` 退回队列）。
 
 ## 教材通道（teach，2026-11-05）
@@ -860,17 +876,17 @@ CLI：`feishu-bridge chats`（默认 `--list`，列出会话 id + 群名；`--al
 
 | 层 | 位置 | 谁写 | 坏掉时 |
 |---|---|---|---|
-| 真身 | `home/teachings.jsonl`（只追加，0600，flock） | 只有 `bridge/teach.py` | 行坏 → 计数进 `teach status` 的 `bad_lines`，其余照常生效 |
+| 本机缓存 | `home/teachings.jsonl`（0600，flock） | 本地教学追加，知识同步按快照重建 | 行坏 → 计数进 `teach status` 的 `bad_lines`，其余照常生效 |
 | 派生索引 | `home/memory.sqlite3`（FTS5；没编 FTS5 的 SQLite 退化成普通表） | `bridge/memory.py`，**可随时删** | 删掉/损坏 → 下次检索自动重建；绝不把"索引读不出来"当成"记忆没了" |
 | 这一轮的注入 | `payload.teachings`（形状不变） | `memory.retrieve()` | 索引不可用 → 资料段空着，原因写进 `error` |
 
 `teach.entries(home)` 是 jsonl 的**唯一**重放读者（带 `status`/`confidence` 默认值，旧行没有这些字段就按
-`status=active`、`confidence=1.0` 算，**不迁移、不改写历史**）；`memory.retrieve()` 只吃它的输出。
+`status=active`、`confidence=1.0` 算，**不迁移、不改写历史**）；`km.catalog()` 将重放结果与当前账号和个人快照核对。具体决策见[权限与验收](docs/personal-assistant.md#知识从查阅到复用)。
 
 检索规则（`memory.retrieve(home, text, max_chars=TEACHING_MAX_CHARS)`）：
 
 1. **必修**：`principle`/`style`/`feedback` 中 `status=active` 且 `confidence ≥ 0.5`，按「置信度 × 新近度」取前 20 条；
-2. **选修**：拿消息正文做检索，`fact`/`pointer` 最多 8 条，排序 = 词面权重（IDF）× 覆盖率 × 置信度 × 新近度
+2. **选修**　按消息或任务要求查标题和正文。`fact`/`pointer`/`lesson` 合计至多 8 条。优先完整标题和明确短语，再按词面权重、覆盖率、标题命中、置信度和新近度排序
    （新近度半衰期 180 天）；
 3. **预算**：整段 ≤ `TEACHING_MAX_CHARS`(4000)，超了先砍资料再砍低置信度准则；没注入的条数写在 `omitted` 里，
    不假装全都给了；
@@ -881,7 +897,7 @@ CLI：`feishu-bridge chats`（默认 `--list`，列出会话 id + 群名；`--al
 （两端现在都核过：Windows 侧 Python 3.12.3 / sqlite 3.45.1 自带 `fts5=yes`、`trigram=yes`，索引 `index_mode=fts5`
 且中文能命中，见 [docs/HISTORY.md](docs/HISTORY.md) §18.7。即便如此仍然不引入对分词器版本的依赖——
 自造分词的行为由测试钉住，换一台机器不该换一套检索结果。）
-索引只覆盖**资料**（`fact`/`pointer`）里 `status=active` 的条目：准则每轮必给、不参与检索；撤回的条目不进索引
+索引覆盖归属已核实的有效资料和教训，含标题。准则按预算提供，撤回的条目不进索引
 （`memory.index_entries()` 是唯一口径，`status()`/`rebuild()`/`retrieve()` 共用）。只有准则没有资料时，
 索引文件不存在就是正确状态（`index_mode=idle`、`in_sync=true`），不报红。
 
@@ -908,15 +924,15 @@ CLI：`feishu-bridge chats`（默认 `--list`，列出会话 id + 群名；`--al
 **口径**（改这三条之前先想清楚，否则数字会撒谎）：分位数用 nearest-rank 不插值；`verified_at`/`sent_at`
 都空的消息只计入 `deliver_missing`，不算 0 秒；负区间（时钟回拨）只计 `negatives`，不进分位数。
 
-**硬下限：飞书搜索接口的索引延迟实测 11.1 秒**（发出后每秒搜一次，第 11 次才搜到同一条）。所以
-`collect` 不可能压到 11 秒以下——采集节奏再快也没用，这不是我们能改的部分。
+历史单次群聊搜索在发出后约 11 秒才搜到消息。索引延迟会变化，不能把单个样本当成固定下限。
+启用的本人自聊直接读取指定会话时间窗，避免等待群聊搜索索引。
 
 三个节奏配置，各有唯一依据：
 
 | 键 | 默认 | 依据 |
 |---|---|---|
-| `live_interval_seconds` | 3 | 索引延迟 11s 是下限；再小只增加调用不减少延迟 |
-| `self_scan_seconds` | 10 | 教材私聊不是实时对话，10 秒足够 |
+| `live_interval_seconds` | 3 | 群聊搜索需考虑索引时延与接口负载 |
+| `self_scan_seconds` | 10 | 本人自聊轮询间隔，实际耗时还包括接口与调度等待 |
 | `search_min_interval_seconds` | 1.0 | 客户端节流。**曾经写死 10 秒**，实测连发 10 次、间隔 1 秒全部成功且无 230020，而它直接成为采集延迟的主项（改 `live_interval_seconds` 完全看不出效果）。真限流的权威信号是服务端 230020，传输层本来就会冻结 60 秒 |
 
 改动这三者的效果必须用 `feishu-bridge latency` 的前后分位数证明，不接受"感觉快了"。
@@ -992,12 +1008,8 @@ store 侧：sent/failed/timeout 三种终局都落 turn、重试成功后只剩 
 现在它是采集器里的一个独立扫描 `self`：
 
 - 只在教学启用期间存在：启用时 `begin_scan('self')`，停用时 `reset_scan('self')`（`Service.sync_self_scan`）。
-- 30 秒一拍（`self_scan_seconds`），**不做历史回填**：起点是 `max(service_epoch, teach.enabled_at_ms)`，
-  启用之前的私聊历史一条都不收。
-- 搜索用 `transport.search(..., chat_id=<teach chat>)`，飞书的过滤条件是
-  `{"chat_ids":[oc_…],"is_at_me":true}`——只这一个会话里 @ 本人的消息。
-  搜索接口**不登记就不搜私聊**（默认只搜群）：这是隐私边界，所以会话必须显式指定，
-  `teach enable --self` 就是把这个"显式"从手抄 id 变成自动认出。
+- 间隔见[采集与延迟](#采集与延迟)。起点取 `max(service_epoch, teach.enabled_at_ms)`，不回填启用之前的私聊历史。
+- 个人模式只读已登记会话的时间窗。本机按会话、本人发送、@ 本人、精确时间和撤回状态过滤，只将命中的消息 ID 送进详情流程。未登记或关闭时跳过，禁止转成群搜索。机器人模式仍用会话对账。
 - 搜索的时间区间只到**秒**，所以任何扫描窗口都不许窄于 1 秒（`MIN_SCAN_SPAN_MS`）：
   窄于 1 秒的两端截断成同一时刻，请求必被拒；而被拒的边界看着"合法"（start<end），
   游标就不会重算 —— 每一拍重试同一对边界，一条消息也进不来。窄了就**跳过这一拍**，
@@ -1023,14 +1035,14 @@ store 侧：sent/failed/timeout 三种终局都落 turn、重试成功后只剩 
 现在全删了。bridge 里不存在"这句话是教材还是派活"的判断代码（`route_decision`/`command_for`/
 `intent_for`/`is_tagged`/`parse_text` 都已删除，`tests/test_teach.py::NoRoutingLeftTests` 钉住）。
 
-模型是唯一判读者，判出什么就按什么办，并且**只回一条**（本人选了"只回一条，接受等 10~15 秒"）：
+对于进入 self_intent 的消息，模型负责判读，并且**只回一条**（本人选了"只回一条，接受等 10~15 秒"）：
 
 | 判成 | 模型怎么做 |
 |---|---|
 | 教材（长期偏好/规矩/事实） | 答复 JSON 里给 `teach: {kind, name, text}`（**不自己敲命令写**），运行时代调 `feishu-bridge teach add --kind … --name … --text … --message-id …`；写盘规矩（类型白名单、长度、条数上限、名称归一与去重、按来源消息幂等）仍在 `bridge.teach.add_from_model` |
 | 操作：查清单/看一条/复盘 | 自己跑 `feishu-bridge teach list / show <id> / reflect`（**只读**），把真实输出报回去 |
 | 操作：撤回 | 答复 JSON 里给 `teach_revert: "t-0007"`（说不出条目号时写 `"last"`），运行时代跑 `teach revert`；值只认 id 与 `last`，其余丢弃（会进 argv） |
-| 派活 | 直接做，回报做了什么、结果、还缺什么 |
+| 派活 | 回话端只读，由工作端接单。一次回执给出卡号、自动排队或等待人工接手的实际状态。用「进度 卡号」分别查执行和投递，附件入队不能当成已送达 |
 | 提问 | 直接答 |
 | 只表达态度（抱怨/骂/夸/闲聊） | 不记教材、不辩解；回一句人话 + 一个封闭问题（两个选项）；同一件事第二次还含糊就给"可撤销的默认"；**抱怨里带具体做法时按教材记（feedback）** |
 | 到点提醒（「1 小时后提醒我给张三打电话」） | 答复 JSON 里给 `remind: {at, text, name}`（`at` 是**绝对时间**，以 payload 的 `create_at` 为基准），运行时代跑 `remind add`；只支持一次性，说不清时间就问一句 |
@@ -1097,7 +1109,7 @@ store 侧：sent/failed/timeout 三种终局都落 turn、重试成功后只剩 
 - 条目形状：`{v,rev,op,id("t-0007"),kind,expose,name,text,at_ms,message_id,reply_to,ref,by}`；
   `op ∈ {add,disable,supersede}`。`kind` 由**模型**判（`principle/style/feedback/fact/pointer/lesson`
   六选一，白名单在 `add_from_model` 里卡），`expose` 由 kind 的默认档决定；模型报错/越界整条不写。
-  `expose=say` 可原样说出，`expose=know` 只可用于调整做法、**不许原样念给提问方**。
+  `expose=say` 在接收者获准时可引用，`expose=know` 仅供内部参考，两者均不构成共享授权。
 - 提示词：`agent_prompt.TEACHING_MAX_CHARS = 4000` 是唯一上限；`bridge/teach.py` 别名引用。
   四个渲染点（`dsh-consumer.py`、`codex-consumer.py`、`agentkit/driver.py`、两份 `SESSION-PROMPT*.txt`）
   逐字包含同一份 `agent_prompt.TEACHING_RULES`；
@@ -1172,10 +1184,9 @@ KS（Knowledge Service）侧只是**共享副本**，只在成员**显式分享*
 
 三条推论（改这条链之前先认这三条）：
 
-1. **没有常驻的 KS 客户端**：不存在后台线程/连接池/定时器；一切跨进程状态只能落在两个本机 0600
-   文件里（`home/knowledge-state.json` 计数与时间戳、`home/knowledge-pending.jsonl` 待重放计量）。
-2. **claim 内最多两次 KS 调用**（retrieve、usage），总预算 **≤700 ms**；**任何一次失败都不许让
-   claim 失败**——远端拿不到就纯本地，"回答不受影响"是这一节最硬的一条。
+1. 采集与教材同步分线程。知识线程串行运行同步、链接提炼和挖掘调度，挂起后不启动下一阶段。KS 计量和熔断状态存本机。
+2. 领取事件时，检索、计量重放、上报和探测共用一条单调时钟截止时间。所有地址适用同一总预算。远端不可用时用本地教材，未结算的计量留待重试。
+
 3. **回答路径不碰 KS**：`answered` 阶段的上报走独立通道，不计入 claim 预算。
 
 ### 身份：`(open_id, label)` 白名单，v1 无 token、无口令
@@ -1196,7 +1207,7 @@ KS（Knowledge Service）侧只是**共享副本**，只在成员**显式分享*
 |---|---|---|
 | `POST /v1/retrieve` | connect 100 / read 400 / **总 500 ms**，0 重试 | 热路径只读，失败就丢远端 |
 | `POST /v1/usage` | connect 50 / read 150 / **总 200 ms**，0 重试（失败转 pending 重放） | 计量不许拖慢回答 |
-| 一次 claim 的 KS 总预算 | **≤700 ms**（500 + 200） | claim 额外耗时可预期 |
+| 一次 claim 的 KS 总预算 | **≤700 ms**（所有远端阶段合计） | claim 额外耗时可预期 |
 | 请求 `budget_ms` | ≤8 条 query → `300`；9–12 条 → `320`；**必须 < read 400**（留 80 ms 余量） | 否则服务端用满预算时客户端先超时，整批远端白丢 |
 | 事件 → 查询映射 | claim 一次最多 50 条事件，**只有前 12 条**做远端检索（claim 顺序）；第 13 条起只走本地，日志 `queries_truncated_n` | 50 条全发会把 body 和预算一起撑爆 |
 | `local_hashes` | 请求级一份、**≤500 条**（32 hex/条 ≈16 KB），按 `at_ms DESC` | 按 query 各带一份会爆 64 KiB body |
@@ -1278,6 +1289,8 @@ F-06/F-07 补。
 - **正本 / 缓存**：控制台 PG 是唯一权威；每台机器的 `home/teachings.jsonl` 是**缓存**，
   只能由 `bridge/knowledge_sync.py` 原子重写（与 `teach.py` 共用 `home/teach.lock`）。
   `teach add` 仍然本机先落盘（离线也即时生效），同时写 `knowledge-report.jsonl` 上报，失败自动重试。
+- **离线重放**采用稳定的 client_ref、服务端 ID 与本地操作 ID。显示编号不能作为远端修改依据。设备决定优先按 server_id 核对所属账号。上报每批最多 500 条，回包只消除已确认操作。下载默认每页 50 条，超时在原游标缩页重试。首次升级从头对账，分页按实际持久化的最大 rev 续读，全部读完才提交账户水位。无法确定归属的旧操作保留待核实。
+- **共享与撤回**分开记录用户决定和团队库交付状态。个人条目已转私有或已拒绝时，团队副本仍可能处于 revoking。相同条目的请求串行，超时保留原操作，迟到的共享成功须按当前意图补撤回。只有远端确认撤回、明确不存在或确定从未投递，才能视为已经撤回。
 - **两个入口，按监听器分**：公网 443 只服务网页与飞书扫码登录（`/v1/*` 一律 404）；
   内网 8480（+ tailnet socket-proxy）才是设备 API（`/v1/sync|report|bootstrap`）。
   设备身份沿用 `(open_id, label)` 自报白名单，**无 token**，与 KS v1 同一互信级；因此设备 API 绝不上公网。
@@ -1312,17 +1325,8 @@ F-06/F-07 补。
 
 ## 提醒（remind，2026-11-06）
 
-一次性到点提醒，**由 bridge 心跳发出**，不在消费者会话里"睡一觉再发"——消费者随时会超时、
-重启、换 release，睡在它进程里的定时器一定丢；bridge 是这台机器上唯一长期活着的进程。
+一次性提醒由心跳调度。暂停发送或挂起期间保持待办，恢复后按实际入队时间标注延迟。到点后 `Store.queue_reminder` 将提醒和带稳定请求键的 say 放在同一事务，发送端核对身份和开关。平台受理后标 sent，无法确认时保留失败原因并提示本人核实。旧版卡在 sending 且无投递记录的提醒不会自动重发。
 
-- 存储：`state.sqlite3` 的 `reminders` 表（v7 起建表；库结构现为 v8）。**和事件库同一个文件**：
-  另开一个库就会出现"CLI 说设上了、服务读的是另一个文件"，真机 2026-11-06 踩过。
-- 计时：服务心跳（`heartbeat_seconds`，默认 3s）里 `fire_reminders()`：
-  `due_reminders` → `claim_reminder`（pending→sending，抢到才发，两个进程不会发两遍）→
-  `send_text` → `sent`。发失败退回 pending，连续 3 次记 `failed` 并留下 `last_error`（`remind status` 可见）。
-- 挂起（hold）期间不响；恢复后补发并在正文里注明「原定 …，晚了 N 分钟」——迟到要说，不能假装准时。
-- 服务启动时把卡在 `sending` 的提醒放回 `pending`（`store.recover_reminders`）：抢到之后、标记发出
-  之前进程被杀，这条否则会永远停在 sending——既不响也不报错，等于静默丢一条提醒。
 - 正文由 `bridge/remind.body_for` 统一拼，**绝不 @ 任何人**（@ 会让 bridge 收到自己的消息，
   等于自己给自己派活），并照常带署名（`render_reply`），否则本人会以为提醒是他自己发的。
 - 时间只认本地时区：`2026-11-06 21:40`、`21:40`（今天没到算今天，过了算明天）、毫秒数；
@@ -1342,10 +1346,10 @@ sender 线程按「同一条消息里 `seq` 最小的那条」逐条发出。任
   `send_retract_row` / `send_file_row` / teach 回执 / 提醒）。它们可以调用
   `Transport.reply|send_text|send_dm|delete_message|send_file`；**新出站方法必须同时加进
   `tests/test_single_exit.py:SEND_METHODS`**，否则这道闸对新路径是空的（2026-11-30 就漏过 `send_file`）。
-- **唯一例外（控制面回执）**：`bridge/cli.py` 的 `_notify`（私聊提醒）与 `_send_hold_notice`
+- **控制面回执**：`bridge/cli.py` 的 `_notify`（私聊提醒）与 `_send_hold_notice`
   （挂起/恢复回执）。理由：桥接挂起时 sender 是停的，状态通知若也排队，「已经挂起了」这句话
   永远发不出去。二者都只能调 `Transport.send_dm|send_text`，不收编进 outbox，**S2 收编**；
-  收编前它们是白名单里的显式例外，不是「另一条可以随便用的路」。
+  服务内的开关指令也由 `_switch` 直接回执，挂起时不经过业务队列。
   **任务卡私聊不算新例外**：它由 `task draft` 发（走 `_send_owner_notice`，与 `notify` 同一条
   实现），批准/作废的群消息走 `Store.announce` → outbox → sender，没有第三条出口。
 - **发布权**：外部消费者只能通过 `feishu-bridge events reply|say|retract` 或网关
@@ -1511,6 +1515,16 @@ cwd = 目标目录 / `--idempotency-key`）。
 POSIX 绝对路径，它打不开。所以提示词的说法是"在这台机器的这个路径"，远程消费者必须**明说读不到**，
 不许假装看过（`agent_prompt._attachment_section` 已写死这句）。
 
+## 私聊工作台和个人经验
+
+操作、数据边界和验收以[个人助理五个工作场景](docs/personal-assistant.md)为准。精确命令由 `bridge/commands.py` 解析。已核实本人私聊的明确工作台意图走 `desk_language`，其他自然对话继续交给模型。仅允许通过身份、会话和消息时效校验的本人操作。个人账号还须在已登记的自聊会话。原有「复盘」仍由问答端理解，带卡号的「复盘 12」才查询任务。「记忆」按页列出可引用条目，另报仅供参考的数量。本人完整查阅由本机工作台提供。
+
+## 明细验算
+
+只核对一条消息中的明细和已给出的合计时，回话端可以返回 `comparison`。桥使用原文中的数字和报价，以十进制独立执行加减乘，直接呈现算式与差额。允许在分项乘法中复用同一单价。对明确按时间段逐项列举的加法，核对原文连续列出的明细、时段数与算式中的各项，全部对应时按相同范围给出条件结论。遇到未纳入的原文数字只报小计并请用户核对范围。数值无法对应原文、输入缺失或算式不支持时说明未能核实。有差额时直接说明还需要原始记录才能判断原因，不能根据差额虚构错账过程。
+
+这项校验依赖模型识别核对意图及列出算式，不能证明字段选择或业务口径正确。涉及税率、除法、换算、跨消息上下文和其他自由回答时仍需按资料核对。判据见 `tests/test_consumer_safety.py::ComparisonTests`。
+
 ## 产物回传（outbox `kind='file'`，schema v12，2026-11-30）
 
 干活端的产物真的发成飞书文件消息，而不是只给一段路径。
@@ -1519,12 +1533,12 @@ POSIX 绝对路径，它打不开。所以提示词的说法是"在这台机器�
 |---|---|
 | schema | **v12**：`outbox.kind` 允许 `'file'`，新增 `attach TEXT`（`{path,name,bytes,sha256}`）。迁移 `tools/migrate-outbox-v12.py`（重建表；**不可逆**，旧 release 打不开 v12） |
 | 谁排 | `Worker._upload_plan()`：只认 `status.json.capabilities` 里 `upload_file == verified`（**服务进程探测的那份快照**，干活端不自己探测）；最多 `UPLOAD_LIMIT=3` 个；符号链接/非普通文件跳过 |
-| 顺序 | 摘要 `say` 先入队（seq 在前），文件随后；摘要里写「另外 N 个文件我单独发在群里」——**只在真的要发时**才写（能力不足时一个字都不提） |
+| 顺序 | 摘要 `say` 先入队，附件按序跟进。摘要报告已排队、未排队的文件数。用「进度 卡号」查询本轮任务及实际投递情况。 |
 | 幂等 | outbox uuid = `sha256('file:<task>:<attempt>:<序号>')[:40]`；重放认回同一行 |
 | 发送前校验 | `Service._artifact_problem()`：必须是**允许的工作根**（`<home>/work` 或配置的 `worker.work_root`——Windows cmd-interop 把产物放在 `/mnt/<盘符>…`，只认 home 会让 Windows 上一个文件都发不出去）下的普通文件、非符号链接、大小与摘要都对得上、≤`FILE_SEND_LIMIT_BYTES=20MiB`。任一不符 → `fail_outbox(permanent=True)`，**不重试**（宁可让人自己去取） |
 | 发送 | `Identity.send_file()` → `lark-cli im +messages-send --file <名字>`，cwd = 文件所在目录，`--idempotency-key` = outbox uuid（重试不会发成两条） |
 | 回执 | `Store.outbox_file_sent()`：记 `sent` + `reply_id`（拿得到就记）。**没有回读校验**——文件消息读回来证明不了字节，与其做一个证明不了任何事的校验，不如把校验放在发送前 |
-| 能力 | `capabilities.upload_file`（`im:resource`）。缺权限时 `can()` 为假 → 不排队、不承诺（fallback：群里只给路径） |
+| 能力 | `capabilities.upload_file`（`im:resource`）未确认时只发摘要，列明未排队文件数和本地相对位置。 |
 
 判据：`tests/test_artifact_upload.py`（能力门禁、顺序、幂等、允许根、大小/摘要/符号链接拒发、Windows `work_root`）、
 `tests/test_outbox_v12_migration.py`（行数/状态/uuid/row_id 不变、失败回滚、在途行、dry-run）、
@@ -1627,3 +1641,5 @@ python3 install.py --identity-mode bot \
 
 **doctor 在 bot 模式多一条硬判据**：`identity_sidecar`（单元是否 loaded）——
 只报 `identity_channel=ws` 不够，单元没起来那条行仍是 ok（2026-11-20 真机教训：装了不启动）。
+
+工作台资料授权只对本人本机有效。目录授权、逐层浏览、打开预览、向任务提供片段分别判断，旧的本层授权不得随升级扩大。Mac 与 WSL2 的根目录范围和 Windows 数据盘验收条件以[资料区说明](docs/personal-pilot.md#每天怎么用)为准。

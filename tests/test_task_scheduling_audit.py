@@ -49,6 +49,16 @@ class RecoveryAndExpiryCases(unittest.TestCase):
             "SELECT id,state,scope,dedupe_key,attempts FROM events WHERE kind='work' "
             "AND dedupe_key LIKE ? ORDER BY id", ('work:%s%%' % task_id,)).fetchall()]
 
+    def test_deadline_and_expiry_use_current_card_in_transaction(self):
+        draft = self.store.draft_task('oc_group', 'deadline', self.now)
+        end = self.now + approval.CARD_TTL_SECONDS
+        decision = dict(approval_mid='om_yes', approval_kind='command', hints_text='做')
+        self.assertTrue(self.store.approve_task(draft['id'], now=end, **decision)['expired'])
+        self.assertTrue(self.store.reject_task(draft['id'], now=end, approval_mid='om_no')['expired'])
+        self.assertTrue(self.store.approve_task(draft['id'], now=end-1, **decision)['applied'])
+        self.assertIsNone(self.store.expire_card(draft, end, approval.CARD_TTL_SECONDS))
+        self.assertEqual(self.store.get_task(draft['id'])['state'], 'running')
+
     def test_recovery_closes_old_event_and_reapproval_has_one_claimable(self):
         task = self.make_task(['local-files'])
         claimed = self.store.claim_events('dsh-worker', self.now, limit=1, kind='work')
@@ -98,6 +108,48 @@ class RecoveryAndExpiryCases(unittest.TestCase):
         notes = [step.get('note') or '' for step in self.store.get_task(task['id'])['steps']]
         self.assertFalse(any('机器' in note and '没接' in note for note in notes))
 
+    def test_old_panel_handoff_needs_latest_event_and_matching_approval_clock(self):
+        task = self.make_task([])
+        event = self.events(task['id'])[0]
+        db = self.store.connection
+        db.execute("UPDATE events SET state='done',consumer='dsh-manual',acked_at=? WHERE id=?",
+                   (self.now + 1, event['id']))
+        db.execute("UPDATE tasks SET attempts=4,approval_kind='panel' WHERE id=?", (task['id'],))
+        db.execute('DROP TABLE task_takeovers')
+        self.store.close()
+        self.store = Store(self.home / 'state.sqlite3')
+        self.assertEqual(self.store.get_task(task['id'])['human_work']['accepted_by'], 'dsh-manual')
+        db = self.store.connection
+        db.execute('DROP TABLE task_takeovers')
+        db.execute("UPDATE tasks SET started_at=?,approved_at=? WHERE id=?",
+                   (self.now + 2, self.now + 2, task['id']))
+        self.store.close()
+        self.store = Store(self.home / 'state.sqlite3')
+        self.assertNotIn('human_work', self.store.get_task(task['id']))
+
+    def test_old_panel_event_ack_after_upgrade_uses_same_round_match(self):
+        task = self.make_task([])
+        self.store.connection.execute("UPDATE tasks SET attempts=4,approval_kind='panel' WHERE id=?",
+                                      (task['id'],))
+        event = self.store.claim_events('dsh-manual', self.now, limit=1, kind='work',
+                                        event_id=self.events(task['id'])[0]['id'])[0]
+        self.assertTrue(self.store.ack_event('dsh-manual', event['id'], self.now, claim_token=event['claim_token']))
+        self.assertEqual(self.store.get_task(task['id'])['human_work']['accepted_by'], 'dsh-manual')
+        self.assertEqual(self.store.recover_tasks(self.now + 90000), 0)
+
+    def test_panel_ack_of_returned_task_is_manual_until_finish(self):
+        task = self.make_task(['local-files'])
+        self.store.release_to_owner(task['id'], self.now, reason='需人工处理', no_actions_taken=True)
+        self.store.register_consumer('panel', 'dsh', self.now, role='panel')
+        event = self.store.claim_events('panel', self.now, limit=1, kind='work',
+                                        event_id=self.events(task['id'])[0]['id'])[0]
+        self.assertTrue(self.store.ack_event('panel', event['id'], self.now, claim_token=event['claim_token']))
+        current = self.store.get_task(task['id'])
+        self.assertEqual(current['human_work']['accepted_by'], 'panel')
+        self.assertEqual(cli._work_backlog(self.home)['human_work']['count'], 1)
+        self.store.finish_task(current, 'done', self.now + 1)
+        self.assertEqual(cli._work_backlog(self.home)['human_work']['count'], 0)
+
     def test_doctor_sees_running_task_without_pending_work(self):
         # owner 任务 → 精确领取 → ack；任务保持 running（人已接手但未 finish），事件已 done。
         task = self.make_task([])
@@ -106,15 +158,21 @@ class RecoveryAndExpiryCases(unittest.TestCase):
         token = event[0]['claim_token']
         self.assertTrue(self.store.ack_event('dsh-manual', event[0]['id'], self.now,
                                              claim_token=token))
+        self.store.prune_expired(self.now + 900000, include_done=True)
+        self.assertIsNone(self.store.get_event(event[0]['id']))
+        current = self.store.get_task(task['id'])['human_work']
+        self.assertEqual(current['accepted_by'], 'dsh-manual')
+        self.assertEqual(self.store.recover_tasks(self.now + 90000), 0)
         self.store.close()
         backlog = cli._work_backlog(self.home)
         self.assertIsNotNone(backlog)
-        self.assertEqual(backlog['orphan_running']['count'], 1)
+        self.assertEqual(backlog['orphan_running']['count'], 0)
+        self.assertEqual(backlog['human_work']['count'], 1)
         checks = cli._doctor_checks({'pid': 1, 'heartbeat_age_seconds': 1.0}, {}, {}, True,
                                     home=self.home)
-        line = [item for item in checks if item['name'] == 'orphan_running_tasks']
+        line = [item for item in checks if item['name'] == 'human_work']
         self.assertEqual(len(line), 1)
-        self.assertEqual(line[0]['status'], 'warn')
+        self.assertEqual(line[0]['status'], 'ok')
         self.assertIn('task finish', line[0]['detail'])
         self.store = Store(self.home / 'state.sqlite3')
 

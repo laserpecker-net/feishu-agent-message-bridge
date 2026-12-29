@@ -9,6 +9,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import shlex
 import stat
 import sqlite3
 import subprocess
@@ -74,7 +75,7 @@ IDENTITY_SIDECAR_DIR = 'sidecar'
 #: release 里"直接被 launchd/systemd exec"的入口脚本后缀；其余模块是 0600。
 EXECUTABLE_ENTRY_SUFFIXES = ('-consumer.py', '-worker.py')
 #: agentkit 是可选层（`--with-agentkit` 才装）：入口 + 适配器包。
-AGENTKIT_FILES = ('agentkit-consumer.py', 'agentkit-consumerctl.py')
+AGENTKIT_FILES = brelease.AGENTKIT_FILES
 #: adapter → bridge 侧的 consumer kind（--kind 的白名单）
 #: 刻意不含 'fake'：fake 适配器只用于 `python3 -m agentkit` 的平台自检，
 #: 把它装成常驻消费者会让假答案去 claim 真实飞书消息。
@@ -88,10 +89,12 @@ PARKED_DIR = 'disabled-consumers'
 # 身份回复」的根因（见 docs/HISTORY.md §4）。旧安装的 config 里已存着自己的值，不需要
 # 代码再认识某一个具体的人。
 TARGET_OPEN_ID_HELP = (
-    '安装必须显式指定你自己的飞书 open_id，不能沿用仓库作者的历史默认值。'
+    '安装未能确定本人飞书 open_id，请登录个人账号或显式指定。'
     '取值：lark-cli auth status --json 输出里的 identities.user.openId（ou_ 开头）；'
     '首次安装用 TARGET_OPEN_ID=ou_xxx 传入，之后会写进 config.json，升级时自动沿用。'
 )
+CHANNEL_ENV = 'FEISHU_ASSISTANT_CHANNEL_FILE'
+CHANNEL_NAME = '.feishu-personal-agent-channel.json'
 CONFIG_DEFAULTS = {
     'app_daily_reply_cap': 20,
     'artifact_retention_days': 14,
@@ -110,6 +113,56 @@ REVIEW_COPY_PARTS = ('coordination', 'review-snapshot', 'review-repaired')
 LAUNCHER_TEMPLATE = ('%s\nimport sys\nfrom pathlib import Path\nhome=Path(%r)\n'
                      'sys.path.insert(0,str(home/"current"))\nfrom bridge.cli import main\n'
                      'raise SystemExit(main(str(home)))\n')
+
+
+def channel_is_explicit(environ=None):
+    return bool(((environ or os.environ).get(CHANNEL_ENV) or '').strip())
+
+
+def company_channel(home, environ=None):
+    """返回本人公司网关文件路径；只定位，不解析内容（严格的通道校验在 read_channel）。
+
+    显式路径（含前后空格）必须存在；默认路径缺失时返回 None，交给 model_access_problem 提示。
+    链接或非普通文件一律拒绝，避免把同事的私密文件间接引进来。
+    """
+    raw = ((environ or os.environ).get(CHANNEL_ENV) or '').strip()
+    path = Path(raw).expanduser() if raw else Path(home) / CHANNEL_NAME
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError('公司模型通道不能是链接或特殊文件：%s。请让 IT 放一份本人专用的普通文件。' % path)
+    if not path.is_file():
+        if raw:
+            raise ValueError('找不到公司模型通道文件：%s。请让 IT 把本人专用的通道配置放到该路径，'
+                             '或取消 %s 后重试。不要复制同事的配置。' % (path, CHANNEL_ENV))
+        return None
+    return path
+
+
+def managed_credential_route():
+    """DSH 受管凭据来源；只报来源名（env/stored/dotenv），绝不读取密钥值。"""
+    from bridge import workbench
+    return workbench.credential_route()
+
+
+def model_access_problem(channel, dsh_binary, credential_route):
+    """公司个人首装的唯一判据：网关文件 + DSH + 受管凭据，不能用通用登录替代。"""
+    missing = []
+    if channel is None:
+        missing.append('本人网关文件（公司模型通道）~/%s（或 %s 指定的路径）' % (CHANNEL_NAME, CHANNEL_ENV))
+    if not dsh_binary:
+        missing.append('DSH CLI')
+    if credential_route != 'stored':
+        from bridge import access
+        try:
+            isolated=channel and access.private({'assistant_channel':access.desk_models.read_channel(Path(channel))})
+        except (OSError,ValueError):
+            isolated=False
+        if not isolated:
+            missing.append('DSH 受管凭据（~/.dsh/.credentials.yaml 或本人助理专用连接）')
+    if not missing:
+        return None
+    return ('公司个人版首装未就绪，缺少：%s。请让公司 IT 准备本人专用公司模型通道文件并安装 DSH，'
+            '再用本人公司账号完成 DSH 登录、生成受管凭据；通用登录、他人的配置或密钥都不算。'
+            '该提示直接显示在安装窗口，无需查看 setup.log。' % '；'.join(missing))
 
 
 def _atomic_write(path, data, mode=0o600):
@@ -163,12 +216,12 @@ def _file_hashes(paths):
     return brelease.file_hashes(paths)
 
 
-def _release_digest(source):
-    return brelease.release_digest(source)
+def _release_digest(source, *, agentkit=False):
+    return brelease.release_digest(source, agentkit=agentkit)
 
 
-def _release_id(source):
-    return brelease.release_id(source)
+def _release_id(source, *, agentkit=False):
+    return brelease.release_id(source, agentkit=agentkit)
 
 
 RELEASE_NAME = re.compile(r'[0-9a-f]{16}\Z')
@@ -227,41 +280,46 @@ def _guard_source(source):
         raise RuntimeError('Refusing to install from a review copy; run install.py from the canonical source')
 
 
-def _verify_release(source, release):
-    """校验（必要时从零重建）releases/<id>/bridge，返回 bridge 文件名→sha256。
-
-    P2-20：目录存在不再等于内容完整；缺失/不一致一律 rmtree 后重拷，拷完再校验一次，
-    失败清理半成品并抛错 —— 绝不把半成品 release 交给 current。
-    """
-    source = Path(source)
-    release = Path(release)
-    expected = _file_hashes(_bridge_files(source))
-    if not expected:
+def _verify_release(source, release, *, agentkit=False):
+    """先构建隔离副本，再校验完整清单。相同版本禁止原地覆盖运行文件。"""
+    source, release = Path(source), Path(release)
+    expected = brelease.manifest(source, agentkit=agentkit)
+    if not any(name.startswith('bridge/') for name in expected):
         raise RuntimeError('Source bridge directory has no Python files: %s' % (source / 'bridge'))
-    bridge = release / 'bridge'
-    if bridge.is_dir() and not bridge.is_symlink():
-        existing = sorted(bridge.glob('*.py'))
-        # release 必须是不变副本：符号链接目录/文件一律重建，不能被“哈希一致”蒙混过关。
-        if all(path.is_file() and not path.is_symlink() for path in existing) \
-                and _file_hashes(existing) == expected:
+    if release.is_symlink():
+        raise RuntimeError('release 目录不能是符号链接')
+    if RELEASE_NAME.fullmatch(release.name) and _release_id(source, agentkit=agentkit) != release.name:
+        raise RuntimeError('源文件在安装期间发生变化，拒绝写入旧版本目录')
+    def mode(name):
+        return 0o700 if (name.endswith(EXECUTABLE_ENTRY_SUFFIXES)
+                         or name in AGENTKIT_FILES or name == 'sidecar/index.js') else 0o600
+
+    if release.is_dir():
+        try:
+            current = brelease.manifest(release)
+        except ValueError:
+            current = None  # 链接不可信，按损坏目录整份替换，绝不沿链接写入。
+        if current == expected and all((release / name).stat().st_mode & 0o777 == mode(name)
+                                       for name in expected):
             return expected
-    if bridge.is_symlink() or bridge.is_file():
-        bridge.unlink()
-    elif bridge.exists():
-        shutil.rmtree(bridge)
-    if release.exists() and not release.is_dir():
-        release.unlink()
-    release.mkdir(parents=True, exist_ok=True)
-    try:
-        shutil.copytree(source / 'bridge', bridge, ignore=shutil.ignore_patterns('__pycache__'))
-        copied = _file_hashes(sorted(bridge.glob('*.py')))
-        if copied != expected:
-            missing = sorted(set(expected) - set(copied))
-            raise RuntimeError('Release copy verification failed (missing=%s); refusing to promote %s'
-                               % (missing, release))
-    except BaseException:
-        shutil.rmtree(bridge, ignore_errors=True)
-        raise
+    release.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=release.parent, prefix='.build-') as root:
+        staged = Path(root) / 'new'
+        for name in expected:
+            _atomic_write(staged / name, (source / name).read_bytes(), mode(name))
+        if brelease.manifest(staged) != expected or (RELEASE_NAME.fullmatch(release.name)
+                                                    and brelease.release_id(staged) != release.name):
+            raise RuntimeError('Release copy verification failed: %s' % release)
+        # 不完整的同名副本只有在替代品校验通过后才移动。交换失败恢复原目录。
+        backup = Path(root) / 'broken'
+        if release.exists():
+            release.rename(backup)
+        try:
+            staged.rename(release)
+        except BaseException:
+            if backup.exists():
+                backup.rename(release)
+            raise
     return expected
 
 
@@ -300,16 +358,16 @@ def _launcher_script(home):
     return LAUNCHER_TEMPLATE % (host.launcher_shebang(sys.executable), str(home))
 
 
-def resolve_target_open_id(config=None, env=None, derived=None):
+def resolve_target_open_id(config=None, env=None, derived=None, *, explicit=None):
     """解析「这台机器的主人是哪个飞书账号」，绝不回落到仓库作者的历史默认值。
 
-    优先级：本次安装的环境变量 → 既有 config.json（升级时沿用）→ 报错。
+    优先级为显式参数、环境变量、已有配置、个人模式登录态。
     旧安装如果存的正是历史默认值，只提示不阻断——阻断会让作者本人现网的升级失败，
     而不阻断也不会把该值再扩散到新机器（它不再是任何默认值）。
     """
     env = os.environ if env is None else env
     existing = (config or {}).get('target_open_id')
-    target = env.get('TARGET_OPEN_ID') or existing or (derived or '')
+    target = explicit or env.get('TARGET_OPEN_ID') or existing or derived or ''
     if not target or not str(target).strip():
         raise RuntimeError(TARGET_OPEN_ID_HELP)
     target = str(target).strip()
@@ -390,55 +448,6 @@ def agentkit_sources(source):
     if not (source / AGENTKIT_DIR / 'adapters' / 'legacy.py').is_file():
         missing.append(AGENTKIT_DIR + '/adapters/legacy.py')
     return missing
-
-
-def _copy_consumer(source, release):
-    """把消费者运行时复制进 release（内容不同才写，返回 文件名→sha256）。
-
-    与 `_copy_agentkit` 同一套写法：release 是不变副本，写之前不删目录、只原子覆盖单个文件；
-    入口脚本给 0700，模块 0600。
-    """
-    source, release = Path(source), Path(release)
-    hashes = {}
-    for name in CONSUMER_FILES:
-        data = (source / name).read_bytes()
-        target = Path(release) / name
-        # 入口脚本必须可执行：launchd 直接 exec 它（不经过 python 解释器），0600 会得到
-        # `last exit code = 78: EX_CONFIG`，表现为"单元装了、进程起不来、日志还是空的"。
-        # 2026-11-19 部署现场就是踩在这条上（只认了 `-consumer.py`，漏了 `-worker.py`）。
-        mode = 0o700 if name.endswith(EXECUTABLE_ENTRY_SUFFIXES) else 0o600
-        if not (target.is_file() and not target.is_symlink() and target.read_bytes() == data):
-            _atomic_write(target, data, mode)
-        elif stat.S_IMODE(target.stat().st_mode) != mode:
-            os.chmod(str(target), mode)   # 内容一样但权限不对：只修权限，不重写文件
-        hashes[name] = hashlib.sha256(data).hexdigest()
-    return hashes
-
-
-def _copy_identity_sidecar(source, release):
-    """把 ``sidecar/``（Node 长连接桥）复制进 release。
-
-    为什么随 release 走：sidecar 是**运行时的一部分**（as_bot 的收消息通道），
-    不能指望运维机器上另有一份仓库副本；换 release 时它必须跟着换。
-    """
-    source_dir = Path(source) / IDENTITY_SIDECAR_DIR
-    if not source_dir.is_dir():
-        return {}
-    target_dir = Path(release) / IDENTITY_SIDECAR_DIR
-    target_dir.mkdir(parents=True, exist_ok=True)
-    hashes = {}
-    for item in sorted(source_dir.rglob('*')):
-        if not item.is_file() or item.name == 'node_modules' or '__pycache__' in item.parts:
-            continue
-        relative = item.relative_to(source_dir)
-        target = target_dir / relative
-        data = item.read_bytes()
-        mode = 0o700 if relative == Path('index.js') else 0o600
-        if not (target.is_file() and target.read_bytes() == data):
-            _atomic_write(target, data, mode)
-        hashes[str(relative)] = hashlib.sha256(data).hexdigest()
-    return hashes
-
 
 
 # ---------------------------------------------------------------------------
@@ -524,47 +533,39 @@ def _sidecar_secret(block):
     return path.read_text(encoding='utf-8').strip()
 
 
-#: sidecar 的依赖落在这（**持久**，跨 release 复用）：ESM 的 import 只从脚本所在目录往上找
-#: node_modules，所以应用与依赖必须同目录；放进 release 会破坏"release 是不变副本"。
-IDENTITY_SIDECAR_APP = 'identity-sidecar-app'
-
-
 def ensure_sidecar_deps(home, node_binary, npm_binary=None):
-    """把 sidecar 的 app 与依赖准备好（幂等）：返回可执行入口的绝对路径。
-
-    为什么安装器必须做这一步：sidecar 依赖 `@larksuiteoapi/node-sdk`，没装依赖时进程
-    一启动就崩——那正是"装了不启动"的老毛病。判据是**依赖目录真的存在**，不是"单元写了"。
-    """
-    home = Path(home)
-    source = home / 'current' / IDENTITY_SIDECAR_DIR
-    if not (source / 'index.js').is_file():
-        raise RuntimeError('release 里没有 sidecar/index.js：安装包不完整（先跑 install.py 构建 release）')
-    app = home / IDENTITY_SIDECAR_APP
-    app.mkdir(parents=True, exist_ok=True)
+    """只运行 current 下的侧车。依赖在临时目录准备，完成后一次移入对应版本。"""
+    app = Path(home) / 'current' / IDENTITY_SIDECAR_DIR
     entry = app / 'index.js'
-    payload = (source / 'index.js').read_bytes()
-    if not (entry.is_file() and entry.read_bytes() == payload):
-        _atomic_write(entry, payload, 0o700)
-    manifest = source / 'package.json'
-    target_manifest = app / 'package.json'
-    manifest_bytes = manifest.read_bytes() if manifest.is_file() else b'{}'
-    manifest_changed = not (target_manifest.is_file() and target_manifest.read_bytes() == manifest_bytes)
-    if manifest_changed:
-        _atomic_write(target_manifest, manifest_bytes, 0o600)
-    sdk = app / 'node_modules' / '@larksuiteoapi' / 'node-sdk'
-    if sdk.is_dir() and not manifest_changed:
+    if not entry.is_file() or not (app / 'package.json').is_file():
+        raise RuntimeError('release 里缺少 sidecar/index.js 或 package.json，先重新安装完整版本')
+    modules = app / 'node_modules'
+    if modules.is_symlink():
+        raise RuntimeError('侧车依赖目录不允许指向其它版本')
+    if (modules / '@larksuiteoapi' / 'node-sdk').is_dir():
         return entry
     npm = npm_binary or shutil.which('npm')
     if not npm:
-        raise RuntimeError('as_bot 需要 npm 装 sidecar 依赖（@larksuiteoapi/node-sdk）：'
-                           '把 npm 放进 PATH，或先在 %s 里手工 npm install --omit=dev' % app)
-    done = subprocess.run([npm, 'install', '--omit=dev', '--no-audit', '--no-fund', '--loglevel=error'],
-                          cwd=str(app), capture_output=True, text=True, timeout=600)
-    if done.returncode != 0 or not sdk.is_dir():
-        tail = ' '.join(((done.stderr or done.stdout or '').strip().splitlines() or [''])[-3:])[:300]
-        raise RuntimeError('sidecar 依赖安装失败（npm install 退出码 %s）：%s\n'
-                           '下一步：在 %s 里手工跑 npm install --omit=dev 看具体报错'
-                           % (done.returncode, tail, app))
+        raise RuntimeError('as_bot 需要 npm 安装侧车依赖，请把 npm 放进 PATH 后重试')
+    directory = app.resolve()
+    with tempfile.TemporaryDirectory(dir=directory.parent.parent, prefix='.deps-') as folder:
+        build = Path(folder)
+        shutil.copyfile(directory / 'package.json', build / 'package.json')
+        action = 'install'
+        if (directory / 'package-lock.json').is_file():
+            shutil.copyfile(directory / 'package-lock.json', build / 'package-lock.json')
+            action = 'ci'
+        done = subprocess.run([npm, action, '--omit=dev', '--no-audit', '--no-fund', '--loglevel=error'],
+                              cwd=str(build), capture_output=True, text=True, timeout=600)
+        if done.returncode or not (build / 'node_modules/@larksuiteoapi/node-sdk').is_dir():
+            detail = ' '.join((done.stderr or done.stdout or '').splitlines()[-3:])[:300]
+            raise RuntimeError('sidecar 依赖安装失败（npm %s 退出码 %s）：%s' %
+                               (action, done.returncode, detail))
+        if app.resolve() != directory:
+            raise RuntimeError('准备依赖时版本发生变化，请核对 current')
+        if modules.exists():
+            modules.rename(build / 'incomplete')
+        (build / 'node_modules').rename(directory / 'node_modules')
     return entry
 
 
@@ -580,11 +581,14 @@ def _sidecar_runtime_assets(home, block, *, node_binary, npm_binary=None):
                                        or 'http://127.0.0.1:%s/v1/ingest' % (bot.get('gateway_port') or 8787)),
              'FEISHU_INGEST_TOKEN_FILE=%s' % token_file,
              'FEISHU_LOG_LEVEL=%s' % (bot.get('log_level') or 'info')]
+    # 包装器以 /bin/sh 读取，路径可含空格，值必须逐项作为字面量。
+    lines = [key + '=' + shlex.quote(value) for key, value in
+             (line.split('=', 1) for line in lines)]
     env_path = home / IDENTITY_SIDECAR_ENV
     _atomic_write(env_path, ('\n'.join(lines) + '\n').encode('utf-8'), 0o600)
     wrapper = home / 'bin' / IDENTITY_SIDECAR_BIN
-    script_text = ('#!/bin/sh\nset -eu\nset -a\n. "%s"\nset +a\nexec "%s" "%s"\n'
-                   % (env_path, node_binary, script))
+    script_text = ('#!/bin/sh\nset -eu\nset -a\n. %s\nset +a\nexec %s %s\n'
+                   % tuple(shlex.quote(str(path)) for path in (env_path, node_binary, script)))
     _atomic_write(wrapper, script_text.encode('utf-8'), 0o700)
     return env_path, wrapper
 
@@ -595,7 +599,7 @@ def _identity_sidecar_service(home, wrapper):
                                    args=(), log_prefix='identity-sidecar')
 
 
-def install_identity_sidecar(home, block):
+def install_identity_sidecar(home, block, *, service_dir=None):
     """bot 模式：写 sidecar 资产 + 单元并让它跑起来；返回回执 dict。"""
     home = Path(home)
     node_binary = os.environ.get('NODE_BINARY') or shutil.which('node')
@@ -603,6 +607,8 @@ def install_identity_sidecar(home, block):
         raise RuntimeError('as_bot 需要 node（sidecar 长连接）：把 node 放进 PATH 或设 NODE_BINARY')
     env_path, wrapper = _sidecar_runtime_assets(home, block, node_binary=node_binary)
     unit_path = Path(host.service_path(IDENTITY_SIDECAR_LABEL))
+    if service_dir is not None:
+        unit_path = Path(service_dir) / unit_path.name
     unit_path.parent.mkdir(parents=True, exist_ok=True)
     definition = _identity_sidecar_service(home, wrapper)
     payload = plistlib.dumps(definition) if host.is_macos() else definition.encode('utf-8')
@@ -618,7 +624,7 @@ def install_identity_sidecar(home, block):
             'pid': reloaded.get('pid'), 'error': reloaded.get('error')}
 
 
-def retire_identity_sidecar(home):
+def retire_identity_sidecar(home, *, service_dir=None):
     """user 模式：把可能存在的 sidecar 单元/资产清掉（幂等；没有就返回 None）。
 
     为什么必须清：一台机器一种身份。留着 sidecar 等于 bot 通道还在收事件——那正是
@@ -626,6 +632,8 @@ def retire_identity_sidecar(home):
     """
     home = Path(home)
     unit_path = Path(host.service_path(IDENTITY_SIDECAR_LABEL))
+    if service_dir is not None:
+        unit_path = Path(service_dir) / unit_path.name
     removed = []
     real_unit_dir = _service_dir_is_real(unit_path.parent)
     state = host.service_state(IDENTITY_SIDECAR_LABEL) if real_unit_dir else {'loaded': False}
@@ -663,7 +671,7 @@ def _ingest_port(block):
     return port
 
 
-def install_ingest_gateway(home, block, *, launcher=None):
+def install_ingest_gateway(home, block, *, launcher=None, service_dir=None):
     """bot 模式：生成共享 token + 起回环 ingest 网关（幂等）。
 
     为什么安装器必须做这两件：sidecar 启动后第一件事就是读 ``<home>/gateway-token``，
@@ -677,6 +685,8 @@ def install_ingest_gateway(home, block, *, launcher=None):
     port = _ingest_port(block)
     launcher = Path(launcher) if launcher else home / 'bin' / 'feishu-bridge'
     unit_path = Path(host.service_path(INGEST_GATEWAY_LABEL))
+    if service_dir is not None:
+        unit_path = Path(service_dir) / unit_path.name
     definition = host.service_definition(
         home, launcher, label=INGEST_GATEWAY_LABEL,
         args=('events', 'serve', '--host', '127.0.0.1', '--port', str(port)),
@@ -704,7 +714,7 @@ def install_ingest_gateway(home, block, *, launcher=None):
     return info
 
 
-def retire_ingest_gateway(home):
+def retire_ingest_gateway(home, *, service_dir=None):
     """user 模式：停掉并删掉 ingest 网关单元（幂等；没有就返回 None）。
 
     为什么必须清：一台机器一种身份。留着它等于在 user 模式下多开一个只回环的端口，
@@ -712,6 +722,8 @@ def retire_ingest_gateway(home):
     """
     home = Path(home)
     unit_path = Path(host.service_path(INGEST_GATEWAY_LABEL))
+    if service_dir is not None:
+        unit_path = Path(service_dir) / unit_path.name
     real_unit_dir = _service_dir_is_real(unit_path.parent)
     removed = []
     state = host.service_state(INGEST_GATEWAY_LABEL) if real_unit_dir else {'loaded': False}
@@ -733,28 +745,6 @@ def retire_ingest_gateway(home):
     return {'label': INGEST_GATEWAY_LABEL, 'removed': removed} if removed else None
 
 
-def _copy_agentkit(source, release):
-    """把 agentkit 运行时复制进 release 目录（先删后拷，release 必须是不变副本）。"""
-    source, release = Path(source), Path(release)
-    target = release / AGENTKIT_DIR
-    if target.is_symlink() or target.is_file():
-        target.unlink()
-    elif target.exists():
-        shutil.rmtree(target)
-    shutil.copytree(source / AGENTKIT_DIR, target,
-                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-    hashes = {}
-    for name in AGENTKIT_FILES:
-        data = (source / name).read_bytes()
-        _atomic_write(release / name, data,
-                      0o700 if name in ('agentkit-consumer.py', 'agentkit-consumerctl.py')
-                      else 0o600)
-        hashes[name] = hashlib.sha256(data).hexdigest()
-    for path in sorted(target.rglob('*.py')):
-        hashes[str(path.relative_to(release))] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return hashes
-
-
 def _service_path_keeping_parked(path, home):
     """如果该 plist 已被"停用"过（parked 副本存在），就写到 parked 位置去。"""
     path = Path(path)
@@ -771,7 +761,7 @@ def _remove_retired_consumer(home, service):
     removed = []
     plist = Path(service).with_name(RETIRED_CONSUMER_LABEL + '.plist')
     if plist.exists():
-        if host.is_macos():
+        if host.is_macos() and _service_dir_is_real(plist.parent):
             try:
                 subprocess.run(['/bin/launchctl', 'bootout',
                                 'gui/%s/%s' % (os.getuid(), RETIRED_CONSUMER_LABEL)],
@@ -840,7 +830,7 @@ def _remove_legacy_services(home, service_dir):
                 continue
             if 'feishu' not in label.lower() and not _plist_owned_by_bridge(plist, home):
                 continue
-            if host.is_macos() and root == Path(service_dir):
+            if host.is_macos() and root == Path(service_dir) and _service_dir_is_real(root):
                 try:
                     subprocess.run(['/bin/launchctl', 'bootout',
                                     'gui/%s/%s' % (os.getuid(), label)],
@@ -1046,23 +1036,17 @@ def _wait_consumer_live(home, consumer, timeout=45, fresh_seconds=45):
     pid 只证明进程起来了；没有凭证时会立刻退出、launchd 反复重拉，那种"看起来在跑"的
     状态必须暴露成 live=False，否则下一条 @ 又是没人答。
     """
-    from bridge.store import Store
+    from bridge.consumerctl import live_consumers
     deadline = time.time() + max(0, timeout)
+    target = (Path(home) / 'current').resolve().name
     while True:
-        store = None
         try:
-            store = Store(str(Path(home) / 'state.sqlite3'))
-            for row in store.consumers():
-                if row.get('name') == consumer and time.time() - (row.get('last_seen_at') or 0) < fresh_seconds:
+            for row in live_consumers(home, within=fresh_seconds):
+                if (row['consumer'] == consumer and row['running_release'] == target
+                        and row['last_seen_age_seconds'] < fresh_seconds):
                     return True
-        except (OSError, RuntimeError, sqlite3.Error):
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
             pass
-        finally:
-            if store is not None:
-                try:
-                    store.close()
-                except Exception:
-                    pass
         if time.time() >= deadline:
             return False
         time.sleep(1)
@@ -1095,6 +1079,8 @@ def _reload_existing_dsh_consumer(home, service_dir):
     existing = _existing_dsh_consumer(service_dir)
     if existing is None:
         return None
+    if not _service_dir_is_real(service_dir):
+        return {'label': DSH_CONSUMER_LABEL, 'reloaded': False, 'skipped': '临时单元目录，只写文件'}
     was_loaded = bool(host.service_state(DSH_CONSUMER_LABEL).get('loaded'))
     reloaded = host.reload_service(DSH_CONSUMER_LABEL, existing['plist'])
     live = _wait_consumer_live(home, existing['consumer']) if reloaded.get('ok') else False
@@ -1225,9 +1211,9 @@ def _reload_dsh_consumer(home, plist, consumer, kind, workspace, dsh_binary, dsh
     return info
 
 
-def _agentkit_service(home, release, agent, consumer, workspace):
+def _agentkit_service(home, agent, consumer, workspace):
     """agentkit consumer 的服务定义：复用 bridge 的 plist/systemd 模板，只换 ProgramArguments。"""
-    argv = [str(Path(release) / 'agentkit-consumer.py'), '--agent', agent,
+    argv = [str(Path(home) / 'current' / 'agentkit-consumer.py'), '--agent', agent,
             '--consumer', consumer, '--kind', AGENTKIT_KINDS.get(agent, 'other'),
             '--home', str(home)]
     if workspace:
@@ -1321,7 +1307,7 @@ def _guard_state_schema(source, home):
         % (version, wanted, source, step, database, step, database, tail or ''))
 
 
-def _preflight(source, home, service, link, lark_binary, config_path,
+def _preflight(source, home, service, link, lark_binary,
                agentkit=None, dsh=None):
     """所有会失败的前置检查集中在任何写操作之前（P2-21/D05 fail-after-mutation）。"""
     source, home, service, link = Path(source), Path(home), Path(service), Path(link)
@@ -1356,8 +1342,6 @@ def _preflight(source, home, service, link, lark_binary, config_path,
     if link.exists() or link.is_symlink():
         if not link.is_symlink() or link.resolve() != launcher.resolve():
             raise RuntimeError('Existing feishu-bridge command is not owned by this install')
-    config = _read_config(config_path)
-    resolve_target_open_id(config)
     if agentkit is not None:
         missing = agentkit_sources(source)
         if missing:
@@ -1426,6 +1410,9 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
     _guard_source(source)
     config_path = home / 'config.json'
     agentkit = None
+    kit_unit = service.with_name(AGENTKIT_LABEL + ('.plist' if host.is_macos() else '.service'))
+    if kit_unit.is_file() and not with_agentkit:
+        raise RuntimeError('已安装 AgentKit 单元，请用 --with-agentkit 和原消费者参数构建完整版本')
     if with_agentkit:
         agentkit = {'agent': agentkit_agent, 'consumer': agentkit_consumer,
                     'workspace': agentkit_workspace or None}
@@ -1436,35 +1423,52 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
                'workspace': str(Path(dsh_workspace).expanduser()) if dsh_workspace
                else str(Path.home() / 'dsh-workspace')}
     # 先做完全部会失败的检查，再创建 home/锁文件：契约要求 preflight 在任何写操作之前。
-    _preflight(source, home, service, link, lark_binary, config_path,
-               agentkit=agentkit, dsh=dsh)
+    _preflight(source, home, service, link, lark_binary, agentkit=agentkit, dsh=dsh)
+    previous = _read_config(config_path)
+    channel_file = (os.environ.get(CHANNEL_ENV) or '').strip()
+    if channel_file and not previous:
+        # 公司个人首装：网关文件 + DSH + 受管凭据三者缺一不可；升级保留既有登录。
+        try:
+            dsh_binary = _dsh_binary()
+        except SystemExit:
+            dsh_binary = None
+        problem = model_access_problem(
+            company_channel(Path.home(), {CHANNEL_ENV: channel_file}),
+            dsh_binary, managed_credential_route())
+        if problem:
+            raise RuntimeError(problem)
+    if not previous.get('target_open_id') and any((home / name).exists() for name in (
+            'state.sqlite3', 'teachings.jsonl', 'installation.json', 'memory.sqlite3')):
+        raise RuntimeError('检测到未绑定账号的历史数据，请恢复原账号配置后重试。')
+    mode = identity_mode or (previous.get('identity') or {}).get('mode') or (
+        'bot' if bot_app_id else 'user')
+    derived = None
+    if (mode == 'user' and not target_open_id and not os.environ.get('TARGET_OPEN_ID')
+            and not previous.get('target_open_id')):
+        derived = target_open_id_from_lark_cli(lark_binary)
+        if derived:
+            print('note: 从 lark-cli 登录态取到本人 open_id（as_user 首装）', file=sys.stderr)
+    target = resolve_target_open_id(previous, explicit=target_open_id, derived=derived)
     # 激活前的托管状态也要在动任何东西之前记下来（回执里要能回答"升级前它是否在跑"）。
-    was_loaded = bool(host.service_state(LABEL).get('loaded')) if activate else None
+    managed = _service_dir_is_real(service.parent)
+    was_loaded = bool(host.service_state(LABEL).get('loaded')) if activate and managed else None
     # 署名必须在切 current 之前解析/校验：否则长度非法会在「代码已提交」之后才抛错。
     chosen_signature = _resolve_install_signature(config_path, signature)
     home.mkdir(parents=True, exist_ok=True)
     # install.lock：并发安装互斥；cli.lock：与 CLI 的 restart/pause 串行，避免 config 读改写被回退。
     with _flock(home / 'install.lock', '另一个 install.py 进程正在安装；请等待其结束后重试'), \
             _flock(home / 'cli.lock', '另一个 feishu-bridge CLI 命令正在执行；请稍后重试 install.py'):
-        release_id = _release_id(source)
+        release_id = _release_id(source, agentkit=agentkit is not None)
         release = home / 'releases' / release_id
         # 配置内容同样先算好（纯计算，不碰 current）：切完 current 之后只剩原子写。
         pending_config = _merge_config_defaults(_read_config(config_path))
         pending_config['release_id'] = release_id
-        # 首装取"本人 open_id"的三条来源：显式 --target-open-id / TARGET_OPEN_ID > 既有 config；
-        # 都不在且身份是 user（=本机 lark-cli 已登录本人）时，从登录态推导——bot 模式绝不推导。
-        mode_for_target = (identity_mode
-                           or ((pending_config.get('identity') or {}).get('mode'))
-                           or ('bot' if bot_app_id else 'user'))
-        derived_target = None
-        if (mode_for_target == 'user' and not target_open_id
-                and not os.environ.get('TARGET_OPEN_ID')
-                and not pending_config.get('target_open_id')):
-            derived_target = target_open_id_from_lark_cli(lark_binary)
-            if derived_target:
-                print('note: 从 lark-cli 登录态取到本人 open_id（as_user 首装）', file=sys.stderr)
-        pending_config['target_open_id'] = resolve_target_open_id(
-            pending_config, derived=(target_open_id or derived_target))
+        if (pending_config.get('target_open_id') != previous.get('target_open_id')
+                or pending_config.get('identity') != previous.get('identity')):
+            raise RuntimeError('安装前检查后身份配置发生变化，请重新核对后安装')
+        if previous.get('target_open_id') and previous['target_open_id'] != target:
+            raise RuntimeError('此工作台已绑定其他账号，请用独立系统用户安装，禁止混用个人数据。')
+        pending_config['target_open_id'] = target
         # 身份块：**一台机器一种身份**。形状与合规性都在写任何文件之前定下来（契约：preflight 先于写盘）。
         identity_block = identity_config(
             pending_config, mode=identity_mode, owner_open_ids=owner_open_ids,
@@ -1501,6 +1505,14 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
             pending_config['knowledge'] = merged_knowledge
             for note in tailnet['notes']:
                 print('tailnet: %s' % note, file=sys.stderr)
+        if (not previous and identity_mode_value == 'user'
+                and ((home / 'workspace.enabled').is_file() or os.environ.get('FEISHU_PERSONAL_SETUP') == '1')):
+            from bridge.personal import KEY, first_run
+            pending_config[KEY] = first_run(target)
+        from bridge import company
+        company.provision(home, pending_config, identity_mode_value == 'user' and (
+            (home / 'workspace.enabled').is_file() or os.environ.get('FEISHU_PERSONAL_SETUP') == '1'
+            or 'company_required' in pending_config or 'assistant_channel' in pending_config))
         pending_config.setdefault('sending_enabled', False)
         pending_config.setdefault('lark_binary', str(lark_binary))
         # 内置 analyst 已删除：agent_timeout / cursor_binary 这两个键没有读者了，升级时一并抹掉。
@@ -1515,13 +1527,12 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
             print('warning: 未指定回复署名，将使用内置模板「%s」——模板里的账号名占位符会渲染成'
                   '这台机器当前登录的飞书账号姓名；想换成固定文案用 --signature 或环境变量 '
                   'SIGNATURE 指定' % DEFAULT_SIGNATURE, file=sys.stderr)
-        files = _verify_release(source, release)
-        consumer_files = _copy_consumer(source, release)
-        identity_sidecar_files = _copy_identity_sidecar(source, release)
-        files = dict(files, **consumer_files)
+        files = _verify_release(source, release, agentkit=agentkit is not None)
+        consumer_files = {name: files[name] for name in CONSUMER_FILES}
         if agentkit is not None:
             agentkit['release'] = str(release)
-            agentkit['release_files'] = _copy_agentkit(source, release)
+            agentkit['release_files'] = {k: v for k, v in files.items()
+                                         if k in AGENTKIT_FILES or k.startswith('agentkit/')}
         launcher = home / 'bin' / 'feishu-bridge'
         _atomic_write(launcher, _launcher_script(home).encode('utf-8'), 0o700)
         current = home / 'current'
@@ -1541,7 +1552,7 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
             if agentkit is not None:
                 agentkit_path = _service_path_keeping_parked(
                     service.with_name(AGENTKIT_LABEL + '.plist'), home)
-                definition = _agentkit_service(home, release, agentkit['agent'],
+                definition = _agentkit_service(home, agentkit['agent'],
                                                agentkit['consumer'], agentkit['workspace'])
                 _atomic_write(agentkit_path, plistlib.dumps(definition), 0o600)
                 agentkit['plist'] = str(agentkit_path)
@@ -1565,15 +1576,15 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
                 reload = None
             else:
                 _atomic_write(service, unit.encode('utf-8'), 0o600)
-                reload = _systemctl(['daemon-reload'])
-                enable = _systemctl(['enable', service.name])
+                reload = _systemctl(['daemon-reload']) if managed else None
+                enable = _systemctl(['enable', service.name]) if managed else None
                 service_info = {'service_unit': str(service),
                                 'service_backend': 'systemd', 'service_scope': 'user',
                                 'service_enabled': bool(enable and enable.returncode == 0)}
             if agentkit is not None:
                 unit_path = service.with_name(AGENTKIT_LABEL + '.service')
                 _atomic_write(unit_path,
-                              _agentkit_service(home, release, agentkit['agent'],
+                              _agentkit_service(home, agentkit['agent'],
                                                 agentkit['consumer'],
                                                 agentkit['workspace']).encode('utf-8'), 0o600)
                 agentkit['service_unit'] = str(unit_path)
@@ -1599,18 +1610,15 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
             worker_plist = _write_dsh_worker(home, Path(service).parent, dsh['worker'],
                                              dsh['binary'])
             service_info['dsh_worker_plist'] = str(worker_plist)
-        if agentkit is None:
-            _warn_stale_agentkit(service, home, release_id)
         _rewrite_external_config(home)
     # 保留策略：current 指向新 release 之后，才清理旧构建产物（FEISHU_RELEASE_KEEP=0 关闭）。
         pruned = _prune_releases(home, release_id)
         receipt = {'home': str(home), 'release_id': release_id, 'label': LABEL, **service_info,
                    'command': str(link), 'sending_enabled': bool(config.get('sending_enabled')),
-                   'source_sha256': _release_digest(source), 'installed_at': int(time.time()), 'files': files,
+                   'source_sha256': brelease.release_digest(release), 'installed_at': int(time.time()), 'files': files,
                    'consumer_files': consumer_files,
                    'pruned_releases': pruned,
-                   'note': ('installed and activated: 写盘后已执行 bridge restart 并等心跳刷新，'
-                            '结果在 receipt.activation；CLI 在激活失败时以退出码 3 结束')}
+                   'note': '文件已安装，是否完成激活请核对 activation。CLI 激活失败时退出码为 3'}
         if agentkit is not None:
             receipt['agentkit'] = agentkit
             receipt['agentkit']['note'] = ('LaunchAgent 只写不加载：先 agentkit-consumerctl.py register '
@@ -1622,7 +1630,10 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
     if activate:
         backend = ('systemd-system' if service_info.get('service_scope') == 'system'
                    else service_info.get('service_backend') or ('launchd' if host.is_macos() else 'systemd'))
-        activation = _activate(home, release_id, was_loaded, backend=backend)
+        if managed:
+            activation = _activate(home, release_id, was_loaded, backend=backend)
+        else:
+            activation = {'attempted': False, 'ok': False, 'skipped': '自定义单元目录，只写文件'}
     dsh_result = None
     worker_result = None
     if dsh is not None:
@@ -1640,11 +1651,11 @@ def install(source=None, home=None, plist=None, service=None, link=None, lark_bi
     if activate:
         if identity_mode_value == 'bot':
             # 先有 token 与回环网关，再起 sidecar：sidecar 启动第一件事就是读 token。
-            ingest_gateway_result = install_ingest_gateway(home, identity_block)
-            identity_result = install_identity_sidecar(home, identity_block)
+            ingest_gateway_result = install_ingest_gateway(home, identity_block, service_dir=service.parent)
+            identity_result = install_identity_sidecar(home, identity_block, service_dir=service.parent)
         else:
-            ingest_gateway_result = retire_ingest_gateway(home)
-            identity_result = retire_identity_sidecar(home)
+            ingest_gateway_result = retire_ingest_gateway(home, service_dir=service.parent)
+            identity_result = retire_identity_sidecar(home, service_dir=service.parent)
     receipt['identity'] = {'mode': identity_mode_value,
                            'sidecar': identity_result,
                            'ingest_gateway': ingest_gateway_result,
@@ -1702,27 +1713,6 @@ def _rewrite_external_config(home):
     _atomic_json(path, {'reply_timeout_seconds': timeout})
     print('note: external.json 已收敛为 {"reply_timeout_seconds": %d}（enabled 开关已删除，不再读）'
           % timeout, file=sys.stderr)
-
-
-def _warn_stale_agentkit(service, home, release_id):
-    """agentkit consumer 的 plist 指向绝对 release 路径（故意不跟随 current）。
-
-    所以只升级 bridge（不带 --with-agentkit）时，consumer 仍在旧代码上跑 —— 这条流水线最怕
-    「bridge 新、consumer 旧」的隐性不兼容，必须在安装输出里说出来。
-    """
-    path = Path(service).with_name(AGENTKIT_LABEL + ('.plist' if host.is_macos() else '.service'))
-    if not path.exists():
-        return
-    try:
-        text = path.read_text(errors='replace')
-    except OSError:
-        return
-    match = re.search(r'releases/([0-9a-f]{16})', text)
-    if match and match.group(1) != release_id:
-        print('warning: agentkit consumer 仍指向旧 release %s（本次装的是 %s）。\n'
-              '         要一起升级：python3 install.py --with-agentkit …（沿用原 consumer 名），'
-              '再 python3 agentkit-consumerctl.py restart'
-              % (match.group(1), release_id), file=sys.stderr)
 
 
 def verify_installation(home=None, wait_seconds=60, restart=True):
@@ -1954,7 +1944,7 @@ def main():
                         help='一次给全安装参数（JSON；里面写的相对路径按该文件所在目录解析）。'
                              '格式见 AGENT-INSTALL.md §0；与逐项开关同时给时，逐项开关优先')
     parser.add_argument('--target-open-id', default=None, metavar='ou_...',
-                        help='这台机的主人是哪个飞书账号（首装必填；as_user 缺省时从 lark-cli 登录态推导）')
+                        help='这台机的主人是哪个飞书账号（个人模式缺省时从 lark-cli 登录态推导，机器人首装须提供）')
     parser.add_argument('--verify', action='store_true',
                         help='装完再跑一次 doctor --assert（激活已由安装器完成；有 fail 时退出码 1）')
     args = parser.parse_args()
@@ -1998,7 +1988,8 @@ def main():
               '但没有大脑回答——下一步：python3 install.py --with-dsh-consumer'
               '（或按 CONSUMER-TEMPLATE.md 接一个外部消费者），然后 feishu-bridge doctor --assert 确认 '
               'consumer_offline 不再是 fail', file=sys.stderr)
-    if not (bridge_ok and consumer_ok):
+    worker = activation.get('dsh_worker')
+    if not (bridge_ok and consumer_ok and (worker is None or worker.get('live'))):
         # 3 = 代码已提交但没跑起来（与 Windows 安装器「3 systemd 未就绪」同一个含义）。
         raise SystemExit(3)
     if args.verify:

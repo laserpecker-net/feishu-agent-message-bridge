@@ -89,7 +89,7 @@ COMMANDS = {
         'verb': 'cancel',
         'usage': '取消  <任务卡片编号>',
         'what': '放弃一张卡：待批的不批了，卡住的也不再重试（历史留在那里，不删）。',
-        'when': '这件事不做了、或者是你误发的；40 分钟后它会自己作废，不必等。',
+        'when': '这件事不做了、或者是你误发的；过期后它会自己作废，不必等。',
         'example': '`取消 12`',
         'aliases': (),
     },
@@ -103,8 +103,8 @@ COMMANDS = {
     },
     '记忆': {
         'verb': 'list',
-        'usage': '记忆',
-        'what': '列出现在生效的记忆条目。',
+        'usage': '记忆  [页码]',
+        'what': '列出可引用条目和仅供参考的数量。',
         'when': '你想知道我到底记住了哪些规矩。',
         'example': '`记忆`',
         'aliases': ('清单',),
@@ -127,11 +127,37 @@ COMMANDS = {
     },
 }
 
+# 个人工作台也由同一张命令表派发。缺参数只显示用法，绝不猜记录号。
+_DESK = (
+    ('今日重点', '[页码]', '按优先级看需要你处理的事。', '每天开始工作时。', '今天有什么事', ('今天有什么事', '今天有什么事情需要我关注', '工作台')),
+    ('查证', '关键词', '查本人 KM、经验和当前任务。受限资料只提示命中。', '核对出处。', '查证 对账', ()),
+    ('复盘', '卡号', '看交付和验收记录'),
+    ('跟进', '[日期] 事项', '建个人跟进项，不通知他人。', '等待外部结果时。', '跟进 明天 核对退款', ('帮我跟进',)),
+    ('经验', '[编号]', '查私人经验、来源和反馈。', '查看或纠正可复用的方法。', '经验 E1', ('我的经验',)),
+    ('经验清单', '[页码]', '翻看生效和待确认的经验'),
+    ('验收', '卡号', '签收本轮结果'),
+    ('办结退回', '卡号', '关闭已处理的退回意见，保留记录'),
+    ('退回', '卡号 原因', '标注需修改，不会重新执行'),
+    ('更新跟进', 'F编号 进展', '记录新进展'),
+    ('完成跟进', 'F编号', '结束跟进'),
+    ('记经验', '主题｜做法', '起草本机经验'),
+    ('沉淀', '卡号 主题[｜做法]', '从任务提炼经验'),
+    ('确认经验', 'E编号', '启用草稿'),
+    ('纠正经验', 'E编号 新做法', '停用旧版并生成草稿'),
+    ('停用经验', 'E编号', '停用做法或取消草稿'),
+    ('经验反馈', 'E编号 有用或无用 [说明]', '评价复用效果'),
+)
+for _word, _usage, _what, *_extra in _DESK:
+    _when, _example, _aliases = _extra or ('查看工作台或复盘后的下一步。', _word, ())
+    COMMANDS[_word] = dict(verb='desk', usage=(_word + '  ' + _usage).rstrip(),
+                           what=_what, when=_when, example=_example, aliases=_aliases)
+
 #: 带**必填载荷**的命令前缀（载荷 = 空格/冒号后面的内容，不能为空）。
 PREFIX_COMMANDS = ('记下', '记住')
 
 #: 说明书里按这个顺序列命令：先高频，最后帮助（Linux 的 help 也放最后）。
-ADVERTISED = ('状态', '批准', '重试', '取消', '进度', '记下', '忘掉', '记忆', '知识', '上班', '下班', '帮助')
+ADVERTISED = ('状态', '批准', '重试', '取消', '进度', '记下', '忘掉', '记忆', '知识', '上班', '下班',
+              *(row[0] for row in _DESK if len(row) > 3), '帮助')
 
 #: 「批准」「重试」之外的旧写法里允许的作用域词（``执行 待批 2`` 这类向后兼容）。
 _EXECUTE_SCOPES = ('待批', '批准', '卡', '卡住', 'blocked', '重试', '接着干')
@@ -215,6 +241,17 @@ def match(text):
     value = _clean(text)
     if not value:
         return None
+    head, _, tail = value.partition(' ')
+    word = _alias_index().get(head, head)
+    # 不带卡号的「复盘」仍走原先的教材复盘，避免抢走日常问句。
+    if word == '复盘' and not re.fullmatch(r'#?[0-9]+', tail.strip()):
+        return None
+    if COMMANDS.get(word, {}).get('verb') == 'desk':
+        # 自然问句只做整句匹配。保留经验正文和跟进内容末尾的标点。
+        if not tail or word != '今日重点' or head == word:
+            raw = _MENTION.sub('', text or '').strip().partition(' ')[2].strip()
+            return 'desk', (word, raw if word in ('记经验', '沉淀', '纠正经验', '跟进',
+                                                 '更新跟进', '退回', '经验反馈') else tail.strip())
     payload = _remember_payload(value)
     if payload is not None:
         return ('remember', payload)
@@ -235,6 +272,8 @@ def match(text):
     if value.startswith('进度 '):
         rest = value[len('进度'):].strip()
         return ('progress', rest) if rest.isdigit() else None
+    if value.startswith('记忆 ') and value[3:].strip().isdecimal():
+        return ('list', value[3:].strip())
     # 「知识 <条数>」：可选参数（不给就最新 10 条）。
     if value == '知识':
         return ('knowledge_list', None)

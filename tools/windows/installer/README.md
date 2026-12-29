@@ -10,12 +10,12 @@ SSH 进来部署 bridge，**不在向导里装 bridge**。
 
 | 步骤 | 调用 | 干什么 |
 | --- | --- | --- |
-| P 前置 | `dist/wsl2/install-windows.ps1 -Mode Prereq -SkipOpenSsh` | WSL2、发行版、Linux 用户、apt/Node/lark-cli、体检 |
+| P 前置 | `dist/wsl2/install-windows.ps1 -Mode Prereq` | WSL2、发行版、Linux 用户、apt/Node/lark-cli、体检 |
 | S 接入 | `tools/windows/setup-remote-debug.ps1` | Tailscale 入网（auth key）、OpenSSH Server、管理员公钥、端口自检 |
 | C 证书 | `tools/windows/install-gateway-cert.ps1` | 网关根证书装到 Windows / WSL / Node 三处（也可单独跑，不需要安装包） |
 | D DSH | `dist/wsl2/wsl/install-dsh.sh` | DSH + 渠道配置（provider/baseURL/模型清单/默认模型）+ `/etc/feishu-bridge/dsh.env`（两个变量名同一个 key） |
 
-为什么 `-SkipOpenSsh`：sshd 的开启/防火墙/公钥是 S 阶段（`setup-remote-debug.ps1` → `install-openssh.ps1`）
+sshd 的开启/防火墙/公钥是 S 阶段（`setup-remote-debug.ps1` → `install-openssh.ps1`）
 的职责，P 阶段再开一次就是两套实现。
 
 ## 构建

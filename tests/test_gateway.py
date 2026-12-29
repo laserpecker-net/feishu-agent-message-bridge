@@ -494,12 +494,13 @@ class EventViewTeachingsTests(unittest.TestCase):
         job = self.store.claim_message('details', self.now, 10)
         self.store.complete_details(
             mid, job['attempt_id'], self.now + 1,
-            {'version': 'v1', 'chat_id': 'g1', 'sender_id': 's1', 'sender_type': 'user',
-             'raw_json': '{}', 'text': 'hello'},
+            {'version': 'v1', 'chat_id': 'oc_self', 'sender_id': 'ou_owner', 'sender_type': 'user',
+             'raw_json': '{}', 'text': text},
             state='external_queued',
             event={'kind': 'message', 'dedupe_key': 'message:' + mid,
                    'payload': payload if payload is not None else
-                   {'message_id': mid, 'chat_id': 'g1', 'sender_id': 's1', 'text': text}})
+                   {'message_id': mid, 'chat_id': 'oc_self', 'sender_id': 'ou_owner', 'personal': True,
+                    'sender_type': 'user', 'chat_type': 'p2p', 'text': text}})
 
     def enable(self):
         self.teach.config_path(self.home).write_text(json.dumps({'enabled': True, 'chat_id': 'oc_self'}))

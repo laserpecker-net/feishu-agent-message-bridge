@@ -4,6 +4,8 @@
 #       bash setup.sh --deps-only [--payload <载荷目录>]   # 只装 apt/node/lark-cli 就退出
 #   · 首次安装必须显式给 TARGET_OPEN_ID（取 lark-cli auth status --json 的 identities.user.openId）；
 #   · 升级/重装可以省略，会沿用 ~/.feishu-personal-agent/config.json 里已有的 target_open_id；
+#   · 公司模型通道零密钥：显式 FEISHU_ASSISTANT_CHANNEL_FILE 或本人默认
+#     ~/.feishu-personal-agent-channel.json；只传路径给 install.py，不读取/复制凭据；已装默认保留；
 #   · --payload 给离线载荷根（DESIGN §2 布局）：每一步都是「先探测 → 已就绪跳过 → 缺了先试载荷 →
 #     载荷不可用/没给才联网」。载荷给了但缺项会明确失败（exit 6），不静默回退成联网。
 # 前置：Windows 侧已 wsl --install -d Ubuntu，且发行版内 /etc/wsl.conf 启用了 systemd。
@@ -77,7 +79,7 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || die "参数 --payload 需要一个目录"
       PAYLOAD_DIR="$2"; shift ;;
     --payload=*) PAYLOAD_DIR="${1#--payload=}" ;;
-    --help|-h) sed -n '2,8p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --help|-h) sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) die "未知参数：$1（支持 --deps-only / --payload <dir> / --tailnet-join / --tailnet-ks-host / --tailnet-label / --tailnet-hostname / --enroll / --enroll-token-file / --enroll-url）" ;;
   esac
   shift
@@ -191,6 +193,39 @@ if [ "${AVAIL_KB:-0}" -lt 5242880 ]; then
 fi
 echo "源码目录：$SRC"
 echo "数据目录：$FEISHU_BRIDGE_HOME"
+echo "公司个人版：只从公司指定渠道获取安装包；lark-cli config init（应用/域）由管理员受控配置，本人只做 auth login；默认不开启飞书发送。"
+
+say "0.5 公司模型通道（零密钥：只记录路径，不读取或复制其中凭据）"
+# 显式值允许前后空格；默认只认本人固定路径。已装的默认通道保留不动（升级不覆盖）。
+unset DEEPSEEK_API_KEY
+CHANNEL_RAW="${FEISHU_ASSISTANT_CHANNEL_FILE:-}"
+CHANNEL_FILE="$(printf '%s' "$CHANNEL_RAW" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+CHANNEL_EXPLICIT=0
+if [ -n "$CHANNEL_FILE" ]; then CHANNEL_EXPLICIT=1; fi
+CHANNEL_DEFAULT="$HOME/.feishu-personal-agent-channel.json"
+if [ -n "$CHANNEL_FILE" ]; then
+  case "$CHANNEL_FILE" in
+    "~/"*) CHANNEL_FILE="$HOME/${CHANNEL_FILE#\~/}" ;;
+  esac
+  if [ -L "$CHANNEL_FILE" ] || { [ -e "$CHANNEL_FILE" ] && [ ! -f "$CHANNEL_FILE" ]; }; then
+    die "公司模型通道不能是链接或特殊文件：${CHANNEL_FILE}。请让 IT 放一份本人专用的普通文件。"
+  fi
+  [ -f "$CHANNEL_FILE" ] && [ -r "$CHANNEL_FILE" ] \
+    || die "找不到公司模型通道文件：${CHANNEL_FILE}。请让 IT 把本人专用的通道配置放到该路径，或取消 FEISHU_ASSISTANT_CHANNEL_FILE 后重试；不要复制同事的配置。"
+  export FEISHU_ASSISTANT_CHANNEL_FILE="$CHANNEL_FILE"
+  echo "公司模型通道：使用显式指定的本人文件（凭据由 DSH 引用，本脚本不读取内容）"
+elif [ "$CHANNEL_EXPLICIT" = "0" ] && [ -L "$CHANNEL_DEFAULT" ]; then
+  die "公司模型通道不能是链接：${CHANNEL_DEFAULT}。请让 IT 放一份本人专用的普通文件。"
+elif [ "$CHANNEL_EXPLICIT" = "0" ] && [ -f "$CHANNEL_DEFAULT" ]; then
+  if [ -f "$CONFIG_JSON" ]; then
+    echo "已安装：保留现有模型通道（需要更新时再显式设置 FEISHU_ASSISTANT_CHANNEL_FILE）。"
+  else
+    export FEISHU_ASSISTANT_CHANNEL_FILE="$CHANNEL_DEFAULT"
+    echo "公司模型通道：使用本人默认配置（凭据由 DSH 引用，本脚本不读取内容）"
+  fi
+else
+  echo "未找到公司模型通道文件；若安装时提示缺少模型通道，请让 IT 准备 ~/.feishu-personal-agent-channel.json（本人专用）。"
+fi
 
 say "1. 基础依赖（python3 sqlite3 curl ca-certificates git npm）"
 # 判据是「命令能不能跑」，不是 dpkg 认不认：
@@ -420,29 +455,35 @@ EOF
   exit 0
 fi
 
-say "4. 登录检查与 open_id 取值（凭证不进日志，脚本不代跑登录）"
-LARK_OPEN_ID="$(lark-cli auth status --json 2>/dev/null | python3 -c 'import json,sys
+# 桌面试点只用 WSL 本人账号的直接调用。复用安装器判据，不碰旧服务。
+say "3.5 检查公司网关和本人的模型凭据"
+LARK_OPEN_ID="$(cd "$SRC" && python3 -B - "$FEISHU_BRIDGE_HOME" <<'PYMODEL'
+from pathlib import Path
+import sys
+import install
+from bridge import access, company, assistant_login, host
+home = Path(sys.argv[1])
 try:
-    d = json.load(sys.stdin)
-    u = (d.get("identities") or {}).get("user") or {}
-    print(u.get("openId") or "")
-except Exception:
-    print("")' || true)"
-if [ -n "$LARK_OPEN_ID" ]; then
-  echo "lark-cli 已登录：openId=$LARK_OPEN_ID"
-  if [ -n "${TARGET_OPEN_ID:-}" ] && [ "$TARGET_OPEN_ID" != "$LARK_OPEN_ID" ]; then
-    warn "TARGET_OPEN_ID($TARGET_OPEN_ID) != 登录用户的 openId($LARK_OPEN_ID)"
-    warn "这样装出来的 bridge 会 authenticated=false（它每 60s 比对一次）。确认你要用哪个身份。"
-  fi
-else
-  cat <<'EOF'
-lark-cli 还没登录 —— 第 8 步验收会失败。手动执行（WSL2 终端里）：
-  lark-cli auth login     # 浏览器 OAuth；WSL 里没浏览器，把打印的 URL 复制到 Windows 浏览器打开
-  lark-cli auth status    # 期望 tokenStatus: valid / available: true
-  lark-cli auth status --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["identities"]["user"]["openId"])'
-装完重新跑本脚本（此时 TARGET_OPEN_ID 可省略，会沿用 config.json）。
-EOF
+    cfg = install._read_config(home / 'config.json')
+    install._dsh_binary()
+    company.provision(home, cfg, True)
+    binary = host.default_lark_binary()
+    if access.private(cfg):
+        owner = assistant_login.verify_profile(cfg['assistant_channel'],binary)
+    else:
+        _,owner = assistant_login.local_status(binary)
+    if not owner or cfg.get('target_open_id') not in (None, '', owner):
+        raise ValueError('飞书登录未完成或与已有工作台账号不匹配。')
+    print(owner)
+except (OSError, ValueError, RuntimeError) as error:
+    raise SystemExit(str(error))
+PYMODEL
+)" || die "请核对本人的飞书登录、DSH 与公司通道，原服务未切换。"
+say "4. 核对个人账号"
+if [ -n "${TARGET_OPEN_ID:-}" ] && [ "$TARGET_OPEN_ID" != "$LARK_OPEN_ID" ]; then
+  die "登录账号和指定账号不一致，原服务未切换。"
 fi
+export TARGET_OPEN_ID="$LARK_OPEN_ID"
 
 say "5. 确认 lark-cli 可用（桥不需要 Cursor：内置 analyst 已删除，回复由外部消费者负责）"
 # 以前的这一步会用 curl 装 cursor-agent，装不上就整机安装失败。现在桥里没有任何生成器，
@@ -466,11 +507,11 @@ fi
 # 3 不在这里 die —— WSL2 的系统级 unit 由随后的 D 托管（finalize-systemd.sh）真正 enable/restart，
 # 但必须说出来，否则又回到"装完没人知道它没在跑"。
 install_rc=0
-python3 "$SRC/install.py" "${INSTALL_ARGS[@]}" || install_rc=$?
+FEISHU_PERSONAL_SETUP=1 python3 "$SRC/install.py" "${INSTALL_ARGS[@]}" || install_rc=$?
 if [ "$install_rc" -eq 3 ]; then
   say "install.py 已提交代码但未能自行激活（exit 3）：D 托管阶段会负责真正启动"
 elif [ "$install_rc" -ne 0 ]; then
-  die "install.py 失败（exit $install_rc）：代码没有提交，修好后重跑本脚本"
+  die "install.py 失败（exit ${install_rc}）：代码没有提交，修好后重跑本脚本"
 fi
 
 say "7. 启用并启动服务"
@@ -486,12 +527,12 @@ WSL_DIR="$SRC/dist/wsl2/wsl"
 consumer_rc=0
 sudo bash "$WSL_DIR/install-dsh-consumer.sh" --user "$USER" || consumer_rc=$?
 if [ "$consumer_rc" -ne 0 ]; then
-  die "回话端安装/启动失败（exit $consumer_rc）：按上面 DSH_CONSUMER_FAIL 的下一步处理后重跑"
+  die "回话端安装/启动失败（exit ${consumer_rc}）：按上面 DSH_CONSUMER_FAIL 的下一步处理后重跑"
 fi
 worker_rc=0
 sudo bash "$WSL_DIR/install-dsh-worker.sh" --user "$USER" || worker_rc=$?
 if [ "$worker_rc" -ne 0 ]; then
-  die "干活端安装/启动失败（exit $worker_rc）：按上面 DSH_WORKER_FAIL 的下一步处理后重跑"
+  die "干活端安装/启动失败（exit ${worker_rc}）：按上面 DSH_WORKER_FAIL 的下一步处理后重跑"
 fi
 
 say '8. 验收（任一断言不通过就 exit 1；安装没完成 ≠ 差不多能用）'
@@ -597,6 +638,9 @@ def consumer_rows():
 
 
 rows = consumer_rows()
+installed = data.get('installed_release')
+if not installed or installed != data.get('running_release'):
+    fail('桥的运行版本与安装版本不符或未上报', '重启桥并核对 feishu-bridge status')
 for name, hint, unit in (('dsh-main', '回话端', 'io.feishu-agent.dsh-consumer'),
                          ('dsh-worker', '干活端', 'io.feishu-agent.dsh-worker')):
     row = next((r for r in rows if r.get('consumer') == name), None)
@@ -604,6 +648,8 @@ for name, hint, unit in (('dsh-main', '回话端', 'io.feishu-agent.dsh-consumer
         fail('%s %s 没登记（consumer status 里没有这一行）' % (hint, name),
              'sudo systemctl status %s --no-pager；没装就跑 dist/wsl2/wsl/install-%s.sh --user $(whoami)'
              % (unit, unit.rsplit('.', 1)[-1]))
+    elif row.get('role') != ('worker' if name == 'dsh-worker' else 'replier') or row.get('running_release') != installed:
+        fail('%s %s 角色或启动版本不符' % (hint, name), 'sudo systemctl restart %s' % unit)
     elif row.get('live') is not True:
         fail('%s %s 已登记但 live != true（进程没在领事件）' % (hint, name),
              'sudo journalctl -u %s -n 50 --no-pager' % unit)

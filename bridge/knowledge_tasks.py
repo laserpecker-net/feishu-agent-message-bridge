@@ -5,11 +5,23 @@
 - **只做白名单动作**：读链接、提炼候选；不接受任意命令、不接受任意路径；
 - **通读提炼**：整篇交给模型提炼结论/核心逻辑/核心观点，每条附原文链接（不切块）；
 - **失败要说明原因**（链接打不开 / 需要登录 / 读出来是空的），不静默；
-- **超限就截断**：单任务最多 200 条候选，超出记失败原因，不悄悄丢。
+- **超限就截断**：单任务最多 200 条候选，超出记失败原因，不悄悄丢；
+- **授权前置**：每轮先查 `company.permitted(home, 'digest')`，每个任务处理前再查一次，
+  digest 完成、上报候选前还要再查一次；未授权不拉任务、不抓链接、不上报。
+  未授权是正常的 disabled 状态（``ok=True, skipped='disabled'``），不是持续错误。
+  digest 授权与 mining 开关互不影响。
 """
-from . import knowledge_digest, knowledge_extract, knowledge_sync
+import http.client
+
+from . import knowledge_digest, knowledge_extract, knowledge_miner, knowledge_sync
 
 MAX_ITEMS_PER_TASK = 200
+
+
+def _disabled(report):
+    """授权关闭 = 正常停用，不是 service 的健康错误。"""
+    report.update({'ok': True, 'skipped': 'disabled', 'authorized': False})
+    return report
 
 
 def _report_status(home, task_id, state, *, item_count=0, error=''):
@@ -28,7 +40,7 @@ def _report_items(home, task, candidates):
         items.append({
             'client_ref': 'task:%s:%d' % (task.get('id'), len(items)),
             'kind': candidate.get('kind') or 'fact',
-            'expose': candidate.get('expose') or 'say',
+            'expose': 'know',
             'name': (candidate.get('name') or '')[:16],
             'text': candidate.get('text') or '',
             'state': 'pending',
@@ -44,9 +56,11 @@ def run_once(home, *, extractor=None, fetcher=None, digest_fn=None):
     """处理本轮领到的任务；返回可读报告（日志与测试用）。"""
     config = knowledge_sync.read_config(home)
     report = {'ok': True, 'tasks': 0, 'items': 0, 'failed': 0}
-    if not config.get('enabled'):
+    if not config.get('enabled') or config.get('personal_pull'):
         report['skipped'] = 'disabled'
         return report
+    if not knowledge_miner.permitted(home, knowledge_digest.PURPOSE):
+        return _disabled(report)
     pulled = knowledge_sync._request(config, 'GET', '/v1/sync?after_rev=0&limit=1&tasks=1')
     if not pulled.get('ok'):
         report.update({'ok': False, 'error': pulled.get('error')})
@@ -58,6 +72,9 @@ def run_once(home, *, extractor=None, fetcher=None, digest_fn=None):
         task_id = task.get('id')
         if not task_id:
             continue
+        if not knowledge_miner.permitted(home, knowledge_digest.PURPOSE):
+            # 本轮处理中被撤权：立即停止，未处理的任务留在服务端。
+            return _disabled(report)
         report['tasks'] += 1
         # running 只是告知；任务可能已被标为 running（重复领的旧版本），忽略冲突即可。
         _report_status(home, task_id, 'running')
@@ -65,9 +82,21 @@ def run_once(home, *, extractor=None, fetcher=None, digest_fn=None):
             url = task.get('url') or ''
             kind = task.get('url_kind') or 'web'
             fetch = fetcher or knowledge_extract.fetch_text
-            text, title = fetch(url, kind)
+            from . import access, personal
+            current=personal.config(home)
+            if not fetcher and access.identity(current):
+                from . import office_user
+                text,title=fetch(url,kind,feishu_fetcher=lambda link:office_user.document(current,link))
+            else:
+                text, title = fetch(url, kind)
             digest = digest_fn or knowledge_digest.digest
             candidates = digest(home, url, text, title=title)
+        except (OSError, http.client.HTTPException) as error:
+            # 网络异常只回类型名：不把 URL/查询串/凭据带进控制台。
+            message = '网络异常（%s）' % type(error).__name__
+            _report_status(home, task_id, 'failed', error=message)
+            report['failed'] += 1
+            continue
         except Exception as error:  # noqa: BLE001 - 原因要回传给控制台
             message = str(error)[:200] or type(error).__name__
             _report_status(home, task_id, 'failed', error=message)
@@ -77,6 +106,9 @@ def run_once(home, *, extractor=None, fetcher=None, digest_fn=None):
             _report_status(home, task_id, 'failed', error='读出来是空的')
             report['failed'] += 1
             continue
+        if not knowledge_miner.permitted(home, knowledge_digest.PURPOSE):
+            # digest 完成后、上报候选前再核一次：撤权窗口内绝不把候选送到控制台。
+            return _disabled(report)
         truncated = len(candidates) > MAX_ITEMS_PER_TASK
         reported = candidates[:MAX_ITEMS_PER_TASK]
         result = _report_items(home, task, reported)

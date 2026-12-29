@@ -156,8 +156,8 @@ class BotIdentity(UserIdentity):
         return not known_group
 
     def control_chat_ids(self, config, teach_chat=None):
-        """机器人有长连接推 DM，不需要轮询控制指令。"""
-        return set()
+        """挂起时使用已知的本人私聊恢复，正常时只用推送。"""
+        return {teach_chat} if teach_chat else set()
 
     # -- 收：长连接 sidecar --------------------------------------------------
     def sidecar_argv(self):
@@ -244,12 +244,16 @@ class BotIdentity(UserIdentity):
         """
         chats = [row.get('chat_id') for row in self.inventory() if row.get('chat_id')]
         ids, seen = [], set()
+        complete = True
         for chat_id in chats:
             if self.stop.is_set():
+                complete = False
                 break
             try:
-                messages, _complete = self.chat_messages(chat_id, start_ms, end_ms)
+                messages, read_all = self.chat_messages(chat_id, start_ms, end_ms)
+                complete = complete and read_all
             except TransportError as error:
+                complete = False
                 LOGGER.warning('bot reconcile skip %s: %s', chat_id, error)
                 continue
             for message in messages:
@@ -261,11 +265,11 @@ class BotIdentity(UserIdentity):
                 seen.add(mid)
                 ids.append(mid)
         LOGGER.info('bot reconcile %s window: %d candidate(s)', scan_name, len(ids))
-        return {'ids': ids, 'next_token': None, 'notice': None}
+        return {'ids': ids, 'next_token': None, 'notice': None if complete else 'bot_incomplete'}
 
     def inventory(self):
         """机器人所在的会话清单（`im +chat-list --as bot`）。"""
-        rows, token, seen = [], None, set()
+        rows, token, seen, tokens = [], None, set(), set()
         while True:
             args = ['im', '+chat-list', '--as', 'bot', '--page-size', '100',
                     '--sort', 'create_time', '--format', 'json']
@@ -279,9 +283,12 @@ class BotIdentity(UserIdentity):
                 if isinstance(chat_id, str) and chat_id and chat_id not in seen:
                     seen.add(chat_id)
                     rows.append(chat)
-            token = data.get('page_token') if data.get('has_more') else None
-            if not token:
+            if not data.get('has_more'):
                 return rows
+            token = data.get('page_token')
+            if not token or token in tokens:
+                raise TransportError('机器人会话清单分页未推进', 'protocol', retryable=True)
+            tokens.add(token)
 
     def search(self, start_ms, end_ms, page_token=None, chat_id=None):
         raise TransportError('as_bot 不做搜索采集：群消息由长连接投递，缺口走 collect() 对账',

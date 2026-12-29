@@ -44,9 +44,9 @@
 
 \* 推荐 = 不影响本机收消息，但决定「以后能不能远程修」。**P1 能跑起来就立刻做 P7**，后面几步你就能远程看。
 
-> **第 16 项的边界**：`prereq.cmd` / `-Mode Prereq` 的 D 步**默认就装** Windows OpenSSH Server
+> **第 16 项的边界**：`prereq.cmd` / `-Mode Prereq` 的 D 步**默认不安装** Windows OpenSSH Server
 > （防火墙默认只放行 Tailscale 网段，并停用系统自带的「全来源」规则；`-AllowLanSsh` 才额外放行局域网；
-> 公司策略不许开 sshd 时用 `-SkipOpenSsh`）。但**装了 sshd ≠ 能远程登录**：公钥授权、`administrators_authorized_keys`
+> 仅显式指定 `-WithOpenSsh` 时安装）。但**装了 sshd ≠ 能远程登录**：公钥授权、`administrators_authorized_keys`
 > 权限与加固仍是手工步骤，归 §8.3。
 
 ### 0.1 形态 A 全景（含远程通道）
@@ -77,7 +77,7 @@ WSL2 Ubuntu（systemd，ext4 家目录）
 | 门 | 阶段 | 一句话通过标准 |
 |---|---|---|
 | **M0** | P0 裸机 + 飞书应用 | build ≥19041、虚拟化开、管理员可用；飞书应用已建、5 scope 已开、已发布审批 |
-| **M1** | P1 环境就绪（`prereq.cmd`，或 P1 首次安装） | `ps -p 1`=`systemd`、`wsl -l -v`=v2、用户非 root、`lark-cli --version` 有输出、`Get-Service sshd`=Running（未加 `-SkipOpenSsh` 时） |
+| **M1** | P1 环境就绪（`prereq.cmd`，或 P1 首次安装） | `ps -p 1`=`systemd`、`wsl -l -v`=v2、用户非 root、`lark-cli --version` 有输出、`Get-Service sshd`=Running（仅显式加 `-WithOpenSsh` 时） |
 | **M2** | P2 飞书身份 | `auth status` openId 稳定；`auth check` 5 条全 `ok:true` |
 | **M3** | P3 安装收尾 | `install.cmd` 退出码 0、桌面报告生成 |
 | **M4** | P4 健康 | `check.cmd`：authenticated、worker 全活（`WORKER_NAMES`）、systemd scope=system、sending=true |
@@ -238,9 +238,9 @@ sudo bash wsl/finalize-systemd.sh           # D 阶段：系统级 unit + scoped
 | Store 不可用导致 `wsl --install -d Ubuntu` 失败 | 企业镜像无 Store | `wsl --install --web-download`，或从 Store 手工装 Ubuntu 后 `wsl --import` |
 | `WSL 里还没有 lark-cli ... sudo 需要密码` | 安装器依赖 `sudo -n` | 在弹出的 WSL 窗口按提示输密码；远程 SSH 场景先手工 `sudo -v` 一次 |
 | `install.cmd` 闪退/被杀软拦 | 计划任务或 wsl.exe 被策略禁用 | `Get-MpPreference` / 组策略确认；被禁只能走形态 B |
-| `Prereq` 的 D（OpenSSH）/ E（体检）不过 | sshd 可选功能被策略禁用 / 某项前置断言失败 | 见 [docs/windows-prereq-install.md](windows-prereq-install.md) §五；策略禁用加 `-SkipOpenSsh` |
+| `Prereq` 的 D（OpenSSH）/ E（体检）不过 | sshd 可选功能被策略禁用 / 某项前置断言失败 | 见 [docs/windows-prereq-install.md](windows-prereq-install.md) §五；默认不安装 |
 
-> **M1**：`wsl -l -v`（VERSION=2）、`ps -p 1 -o comm=`=`systemd`、`USER_SYSTEMD_OK`、`id -u`≠0、`lark-cli --version` 有输出、`Get-Service sshd`=Running（未加 `-SkipOpenSsh` 时）。
+> **M1**：`wsl -l -v`（VERSION=2）、`ps -p 1 -o comm=`=`systemd`、`USER_SYSTEMD_OK`、`id -u`≠0、`lark-cli --version` 有输出、`Get-Service sshd`=Running（仅显式加 `-WithOpenSsh` 时）。
 
 ---
 

@@ -123,6 +123,16 @@ class WorkbenchTests(unittest.TestCase):
             command, allow_truncating_redirect=True))
 
     # -- 1 正常完成 ---------------------------------------------------------
+    def test_worker_passes_pinned_provider_and_model_to_actual_cli(self):
+        self.fake_cli('assert "provider: deepseek-official" in open(sys.argv[sys.argv.index("--patch")+1]).read()\n'
+                      'assert "model: deepseek-v4-pro" in open(sys.argv[sys.argv.index("--patch")+1]).read()\n' + self.success())
+        with mock.patch("bridge.desk_models.selected",
+                        return_value=("deepseek-official", "deepseek-v4-pro")) as selected:
+            job = self.bench(assistant_home=self.workspace)
+            answer = job.run("测试", task_id="tsk_pin", requirement="核实")
+            self.assertTrue(answer.ok, answer.kind)
+            selected.assert_called_once_with(self.workspace, "worker", job._binary())
+
     def test_success_returns_done_and_answer(self):
         self.fake_cli(self.success())
         result = self.run_work()
@@ -151,6 +161,23 @@ class WorkbenchTests(unittest.TestCase):
         self.assertTrue(result.ok, result.text)
         self.assertEqual(result.kind, 'done')
         self.assertIn('改好了：README', result.text)
+
+    def test_worker_cannot_claim_a_file_missing_from_the_manifest(self):
+        self.fake_cli(self.success('[交付文件] orders.csv\n已生成'))
+        result = self.run_work()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.kind, 'incomplete')
+        self.assertIsNotNone(result.handoff)
+        self.assertIn('文件', result.text)
+
+    def test_worker_declared_block_and_verified_files(self):
+        files = [{'path': 'a.csv'}, {'path': 'b.csv'}]
+        self.assertEqual(workbench.check_delivery('[未完成] 缺少数量', files), (False, '缺少数量'))
+        self.assertEqual(workbench.check_delivery('[交付文件] ./a.csv\n[交付文件] b.csv\n已核对', files),
+                         (True, '已核对'))
+        self.assertEqual(workbench.check_delivery('已核对\n\n[交付文件] a.csv', files), (True, '已核对'))
+        self.assertFalse(workbench.check_delivery('已生成\n[交付文件] c.csv', files)[0])
+        self.assertFalse(workbench.check_delivery('[交付文件] a.csv\n[交付文件] c.csv', files)[0])
 
     def test_process_without_final_is_no_final(self):
         self.fake_cli(self.session() + 'time.sleep(0.05)\n')
@@ -545,14 +572,8 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(module.OVERLAY_NAME, workbench.OVERLAY_NAME)
         self.assertEqual(module.AGENT_TIMEOUT_SECONDS, workbench.CONSUMER_TIMEOUT_SECONDS)
         self.assertEqual(module.MAX_OUTPUT_BYTES, workbench.DEFAULT_MAX_OUTPUT_BYTES)
-        # 8 种：done / lock_conflict / timeout / stalled / no_final / credential_missing /
-        # cli_unavailable / policy_violation（2026-11-30 加 stalled：静默卡死与总时长超限分开）
-        # 9 种：done / lock_conflict / timeout / stalled / no_final / policy_violation /
-        # credential_missing / cli_unavailable / error（2026-11-30 review 补上漏掉的
-        # policy_violation——它一直是 _classify 的返回值，只是没进这个元组）
-        # 10 种：done / lock_conflict / timeout / stalled / no_final / policy_violation /
-        # workdir / credential_missing / cli_unavailable / error
-        self.assertEqual(len(workbench.RESULT_KINDS), 10)
+        self.assertIn('incomplete', workbench.RESULT_KINDS)
+        self.assertEqual(len(set(workbench.RESULT_KINDS)), 11)
 
     # -- 15 产物清单 --------------------------------------------------------
     def test_artifacts_are_reported_relative_to_the_space_with_sizes(self):

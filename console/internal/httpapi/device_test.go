@@ -3,25 +3,36 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"feishu.local/console/internal/auth"
+	"feishu.local/console/internal/items"
 	"feishu.local/console/internal/store"
 )
 
 type fakeDeviceRepo struct {
-	rev       int64
-	items     []store.Item
-	created   bool
-	marked    []string
-	machines  []string
-	personSet bool
-	upserts   []store.DeviceItem
+	rev           int64
+	items         []store.Item
+	created       bool
+	marked        []string
+	machines      []string
+	personSet     bool
+	upserts       []store.DeviceItem
+	clientLookups []string
+	serverLookups []string
+	serverErr     error
+	serverItems   map[string]*store.Item
+	markErr       error
+	sinceLimits   []int
 }
 
 func (f *fakeDeviceRepo) EnsurePerson(_ context.Context, _, _ string, _ int64) error {
@@ -32,7 +43,8 @@ func (f *fakeDeviceRepo) EnsureOwnerRev(_ context.Context, _ string) (int64, err
 	return f.rev, nil
 }
 func (f *fakeDeviceRepo) CurrentRev(_ context.Context, _ string) (int64, error) { return f.rev, nil }
-func (f *fakeDeviceRepo) ItemsSinceForDevice(_ context.Context, _ string, _ int64, _ int) ([]store.Item, error) {
+func (f *fakeDeviceRepo) ItemsSinceForDevice(_ context.Context, _ string, _ int64, limit int) ([]store.Item, error) {
+	f.sinceLimits = append(f.sinceLimits, limit)
 	return f.items, nil
 }
 func (f *fakeDeviceRepo) UpsertDeviceItem(_ context.Context, _ string, in store.DeviceItem, _ int64) (*store.Item, bool, error) {
@@ -40,10 +52,27 @@ func (f *fakeDeviceRepo) UpsertDeviceItem(_ context.Context, _ string, in store.
 	return &store.Item{ID: "id-" + in.ClientRef, Rev: 3, State: in.State, Kind: in.Kind, Text: in.Text}, f.created, nil
 }
 func (f *fakeDeviceRepo) GetItemByClientRef(_ context.Context, _, clientRef string) (*store.Item, error) {
+	f.clientLookups = append(f.clientLookups, clientRef)
 	return &store.Item{ID: "id-" + clientRef, Rev: 2}, nil
+}
+func (f *fakeDeviceRepo) GetItemForOwner(_ context.Context, owner, itemID string) (*store.Item, error) {
+	f.serverLookups = append(f.serverLookups, itemID)
+	if f.serverErr != nil {
+		return nil, f.serverErr
+	}
+	if f.serverItems != nil {
+		if item, ok := f.serverItems[itemID]; ok {
+			return item, nil
+		}
+		return nil, store.ErrNotFound
+	}
+	return &store.Item{ID: itemID, OwnerOpenID: owner, Rev: 2}, nil
 }
 func (f *fakeDeviceRepo) Mark(_ context.Context, itemID, _, action, _ string, _ int64) (*store.Item, error) {
 	f.marked = append(f.marked, itemID+"|"+action)
+	if f.markErr != nil {
+		return nil, f.markErr
+	}
 	return &store.Item{ID: itemID}, nil
 }
 func (f *fakeDeviceRepo) UpsertMachine(_ context.Context, _, label string, caps []string, _ int64) error {
@@ -199,6 +228,50 @@ func TestDeviceReportAppliesDecision(t *testing.T) {
 	}
 }
 
+func TestDeviceReportDecisionByServerID(t *testing.T) {
+	repo := &fakeDeviceRepo{}
+	handler := deviceHandler(t, repo)
+	body := `{"decisions":[
+      {"server_id":"srv-1","action":"forget"},
+      {"client_ref":"t-0002","action":"forget"}
+    ]}`
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, deviceRequest(http.MethodPost, "/v1/report", body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应 200，得到 %d：%s", rec.Code, rec.Body.String())
+	}
+	if len(repo.marked) != 2 || repo.marked[0] != "srv-1|forget" || repo.marked[1] != "id-t-0002|forget" {
+		t.Fatalf("server_id / client_ref 都应能定位：%v", repo.marked)
+	}
+	if len(repo.serverLookups) != 1 || repo.serverLookups[0] != "srv-1" {
+		t.Fatalf("server_id 应按 id 查：%v", repo.serverLookups)
+	}
+}
+
+func TestDeviceReportServerIDNoFallbackWhenNotOwned(t *testing.T) {
+	// server_id 查不到（或不属于当前用户）时，即使同时带了能命中的 client_ref 也不能回退。
+	repo := &fakeDeviceRepo{serverErr: store.ErrNotFound}
+	handler := deviceHandler(t, repo)
+	body := `{"decisions":[
+      {"server_id":"someone-else-item","client_ref":"t-0001","action":"forget"}
+    ]}`
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, deviceRequest(http.MethodPost, "/v1/report", body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应 200（拒绝进 rejected），得到 %d", rec.Code)
+	}
+	if len(repo.marked) != 0 {
+		t.Fatalf("不能用 client_ref 回退：%v", repo.marked)
+	}
+	if len(repo.clientLookups) != 0 {
+		t.Fatalf("server_id 失败后不该再按 client_ref 查：%v", repo.clientLookups)
+	}
+	if !strings.Contains(rec.Body.String(), "找不到这条") ||
+		!strings.Contains(rec.Body.String(), "someone-else-item") {
+		t.Fatalf("拒绝原因与目标要回给调用方：%s", rec.Body.String())
+	}
+}
+
 func TestDeviceReportRejectsIdentityInBody(t *testing.T) {
 	handler := deviceHandler(t, &fakeDeviceRepo{})
 	body := `{"items":[{"client_ref":"t-1","kind":"fact","expose":"say","name":"n","text":"t","open_id":"ou_x"}]}`
@@ -235,5 +308,93 @@ func TestDeviceReportAllowRejectedAndLinkTaskFallback(t *testing.T) {
 	}
 	if !repo.upserts[2].AllowRejected {
 		t.Fatalf("带 source.task_id 的老桥链接任务也必须允许重新导入")
+	}
+}
+
+// 设备决策的失败必须分类：未知条目 / 非法 UUID / 状态非法是终态；数据库错误要可重试。
+func TestDeviceReportDecisionFailureClassification(t *testing.T) {
+	cases := []struct {
+		name       string
+		serverErr  error
+		markErr    error
+		serverID   string
+		wantReason string
+		retryable  bool
+	}{
+		{name: "未知条目", serverErr: store.ErrNotFound, serverID: "srv-missing", wantReason: "找不到这条"},
+		{name: "非法 UUID", serverErr: &pgconn.PgError{Code: "22P02"}, serverID: "not-a-uuid", wantReason: "UUID"},
+		{name: "查询系统失败", serverErr: errors.New("db down"), serverID: "srv-1", wantReason: "重试", retryable: true},
+		{name: "状态非法", markErr: items.ErrInvalidTransition, serverID: "srv-1", wantReason: "状态不允许"},
+		{name: "写入系统失败", markErr: errors.New("db down"), serverID: "srv-1", wantReason: "重试", retryable: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &fakeDeviceRepo{
+				serverErr:   tc.serverErr,
+				markErr:     tc.markErr,
+				serverItems: map[string]*store.Item{"srv-1": {ID: "srv-1", Rev: 2}},
+			}
+			handler := deviceHandler(t, repo)
+			body := `{"decisions":[{"server_id":"` + tc.serverID + `","action":"forget"}]}`
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, deviceRequest(http.MethodPost, "/v1/report", body))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("单条失败应进 rejected 而不是整包 500，得到 %d：%s", rec.Code, rec.Body.String())
+			}
+			var payload struct {
+				Rejected []struct {
+					Reason    string `json:"reason"`
+					Retryable bool   `json:"retryable"`
+				} `json:"rejected"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if len(payload.Rejected) != 1 {
+				t.Fatalf("应拒绝 1 条：%s", rec.Body.String())
+			}
+			got := payload.Rejected[0]
+			if !strings.Contains(got.Reason, tc.wantReason) {
+				t.Fatalf("原因 %q 应包含 %q", got.Reason, tc.wantReason)
+			}
+			if got.Retryable != tc.retryable {
+				t.Fatalf("retryable=%v，要 %v（原因 %q）", got.Retryable, tc.retryable, got.Reason)
+			}
+		})
+	}
+}
+
+func TestDeviceSyncLimitClampedTo500(t *testing.T) {
+	repo := &fakeDeviceRepo{rev: 1}
+	handler := deviceHandler(t, repo)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, deviceRequest(http.MethodGet, "/v1/sync?limit=10000&tasks=0", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应 200，得到 %d", rec.Code)
+	}
+	if len(repo.sinceLimits) != 1 || repo.sinceLimits[0] != maxDeviceItems {
+		t.Fatalf("服务端必须把 limit 夹到 %d，得到 %v", maxDeviceItems, repo.sinceLimits)
+	}
+}
+
+func TestDeviceReportRejectsOver500Items(t *testing.T) {
+	repo := &fakeDeviceRepo{created: true}
+	handler := deviceHandler(t, repo)
+	var builder strings.Builder
+	builder.WriteString(`{"items":[`)
+	for i := 0; i < maxDeviceItems+1; i++ {
+		if i > 0 {
+			builder.WriteString(",")
+		}
+		builder.WriteString(`{"client_ref":"t-` + strconv.Itoa(i) + `","kind":"fact","expose":"say","name":"n","text":"t"}`)
+	}
+	builder.WriteString(`]}`)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, deviceRequest(http.MethodPost, "/v1/report", builder.String()))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("超过 %d 条应 413，得到 %d：%s", maxDeviceItems, rec.Code, rec.Body.String())
+	}
+	if len(repo.upserts) != 0 {
+		t.Fatalf("超限请求不能落任何条目，得到 %d 条", len(repo.upserts))
 	}
 }

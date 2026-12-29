@@ -28,14 +28,21 @@ def run(tmp_path, *, consumers, worker_check):
     (home / 'config.json').write_text(json.dumps({'target_open_id': 'ou_test'}), encoding='utf-8')
     status = tmp_path / 'status.json'
     status.write_text(json.dumps({'process_running': True, 'authenticated': True,
-                                  'workers': {'collector': True, 'details': True, 'sender': True}}),
+                                  'installed_release': 'r2', 'running_release': 'r2',
+                                  'workers': {'collector': True, 'details': True, 'sender': True, 'knowledge': True}}),
                       encoding='utf-8')
+    for row in consumers:
+        row.setdefault('role', 'worker' if row['consumer'] == 'dsh-worker' else 'replier')
+        row.setdefault('running_release', 'r2')
     cons = tmp_path / 'consumers.json'
     cons.write_text(json.dumps({'consumers': consumers}), encoding='utf-8')
     check = tmp_path / 'worker_check.txt'
     check.write_text(worker_check, encoding='utf-8')
     script = tmp_path / 'accept.py'
-    script.write_text(acceptance_source(), encoding='utf-8')
+    # 子进程也不能查询宿主 systemd。明确模拟未安装 sidecar 的个人模式。
+    stub = ("import subprocess\nfrom unittest.mock import patch\n"
+            "patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 3)).start()\n")
+    script.write_text(stub + acceptance_source(), encoding='utf-8')
     return subprocess.run(
         [sys.executable, str(script), str(status), str(home), 'ou_test', str(ROOT), str(cons), str(check)],
         capture_output=True, text=True)
@@ -74,3 +81,11 @@ def test_all_green_passes(tmp_path):
                worker_check='干活端可用：consumer=dsh-worker\n  launch  cmd-interop  PASS\n')
     assert done.returncode == 0, done.stdout + done.stderr
     assert '两个消费者都 live' in done.stdout
+
+
+def test_live_worker_from_an_old_release_is_not_ready(tmp_path):
+    done = run(tmp_path, consumers=[{'consumer': 'dsh-main', 'live': True},
+                                    {'consumer': 'dsh-worker', 'live': True, 'running_release': 'r1'}],
+               worker_check='干活端可用')
+    assert done.returncode == 1
+    assert '启动版本不符' in done.stdout

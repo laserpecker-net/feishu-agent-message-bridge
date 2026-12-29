@@ -32,10 +32,17 @@ except Exception: print("")' "$CONFIG" 2>/dev/null)"
 fi
 case "$target" in ou_*) emit target_open_id ok ;; *) bad target_open_id missing ;; esac
 
-login_open_id="$(lark-cli auth status --json 2>/dev/null | python3 -c 'import json,sys
-try:
-  d=json.load(sys.stdin); print(((d.get("identities") or {}).get("user") or {}).get("openId") or "")
-except Exception: print("")' 2>/dev/null)"
+login_open_id="$(cd "$HOME_DIR/.feishu-personal-agent/current" && python3 -B - "$CONFIG" 2>/dev/null <<'PYCHECK'
+import json,sys
+from bridge import access,assistant_login,host
+cfg=json.load(open(sys.argv[1]))
+binary=cfg.get('lark_binary') or host.default_lark_binary()
+if access.private(cfg):
+    print(assistant_login.verify_profile(cfg['assistant_channel'],binary))
+else:
+    print(assistant_login.local_status(binary)[1])
+PYCHECK
+)"
 if [ -n "$login_open_id" ]; then
   if [ -n "$target" ] && [ "$login_open_id" != "$target" ]; then
     bad lark_login "mismatch($login_open_id)"
@@ -57,7 +64,7 @@ XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user is-act
 # worker 增减时"旧包验新代码"就会假红（2026-11-05 真机：旧 verify.sh 断言 4 个、代码 3 个）。
 # 优先读目标树（发行包镜像到 ~/feishu-personal-agent），退而读本脚本所在的同一棵树。
 WORKER_TREE=""
-for candidate in "$HOME_DIR/feishu-personal-agent" "$(cd "$(dirname "$0")/../../.." && pwd)"; do
+for candidate in "$HOME_DIR/.feishu-personal-agent/current" "$HOME_DIR/feishu-personal-agent" "$(cd "$(dirname "$0")/../../.." && pwd)"; do
   if [ -f "$candidate/bridge/service.py" ]; then WORKER_TREE="$candidate"; break; fi
 done
 EXPECTED_WORKERS=""
@@ -106,7 +113,7 @@ except Exception:
     installed = '?'
 print("OK", bool(d.get('pid')), bool(d.get('authenticated')), detail, age, search_age,
       d.get('running_release') or '?', d.get('mode') or 'running',
-      d.get('dropped_during_hold') or 0, bool(d.get('sending_enabled')),
+      d.get('dropped_during_hold') or 0, d.get('sending_enabled') if type(d.get('sending_enabled')) is bool else '?',
       installed)
 PY
 )"
@@ -124,7 +131,7 @@ EOF2
     # 采集活性：CLI 的 receiving_healthy 要求 last_search_at < 120s；挂起时有意不采集，跳过。
     # 刚装完/刚重启时 status.json 里可能还是上一个进程的 last_search_at：先等最多 20s 让它刷新，
     # 否则首次安装会在 F 阶段误报 search_stale（真机上出现过一次 exit 7）。
-    if [ "$mode" != "held" ]; then
+    if [ "$mode" = "running" ]; then
       i=0
       while [ "$i" -lt 20 ]; do
         fresh="$(python3 - "$STATUS" <<'PY' 2>/dev/null
@@ -140,8 +147,8 @@ PY
         sleep 1; i=$((i + 1))
       done
     fi
-    if [ "$mode" = "held" ]; then
-      emit search_fresh "held(不采集)"
+    if [ "$mode" = "held" ] || [ "$mode" = "local" ]; then
+      emit search_fresh "$mode(不采集)"
     else
       python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) < 120 else 1)" "$search_age" 2>/dev/null \
         && emit search_fresh "$search_age" || bad search_stale "$search_age"
@@ -152,8 +159,12 @@ PY
     else
       emit release_match ok
     fi
-    # 新装默认 sending_enabled=false：装完但永远不回复。必须在体检里看得见。
-    [ "$sending" = "True" ] && emit sending_enabled true || bad sending_enabled false
+    # 本机使用和外发就绪分开判定。缺状态仍需报错。
+    case "$sending" in
+      True) emit sending_enabled true ;;
+      False) emit sending_enabled local-only ;;
+      *) bad sending_enabled missing ;;
+    esac
     # 挂起（下班）不是故障：进程健康、心跳正常，只是有意不采集。
     emit mode "$mode"
     hold_file="$HOME_DIR/.feishu-personal-agent/hold.json"
@@ -169,6 +180,8 @@ PY
 )"
     if [ "$hold_state" = "absent" ]; then
       emit hold "none(mode=$mode)"
+    elif [ "$hold_state" = running ] && [ "$mode" = local ]; then
+      emit hold none
     elif [ "$hold_state" != "$mode" ]; then
       bad hold "inconsistent(file=$hold_state mode=$mode)"
     elif [ "$mode" = "held" ]; then
@@ -181,11 +194,7 @@ else
   bad status_json missing
 fi
 
-# 消费者跑的是不是当前 release：这一步是**不可见但决定性**的。
-# 消费者和 bridge 一样在 import 时把 release 定死，而 doctor 的 release_match 只看 bridge——
-# 于是"bridge 升级成功、回复链路还在跑旧代码"没有任何断言能发现（2026-11-03 真机事故：
-# bridge 已是新 release，消费者还是 3 小时前的 pid）。判据只用两个时间戳：
-#   unit 的 ActiveEnterTimestamp 必须晚于 installation.json 的 installed_at。
+# 按进程登记的加载版本检查两个角色。重启时间无法证明执行的代码版本。
 CONSUMER_UNIT="io.feishu-agent.dsh-consumer.service"
 
 # 判据：系统里不许残留旧命名的 unit（旧名字里有作者姓名拼音，且会和新 unit 抢同一个 home）。
@@ -198,33 +207,26 @@ esac
 # unit 目录可覆盖（只为在无 systemd 的机器上测这条断言；生产永远走默认值）
 SYSTEMD_UNIT_DIR="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 if [ -f "$SYSTEMD_UNIT_DIR/$CONSUMER_UNIT" ]; then
-  consumer_ts="$(systemctl show -p ActiveEnterTimestamp --value "$CONSUMER_UNIT" 2>/dev/null || echo '')"
-  installed_at="$(python3 -c 'import json,sys
-try: print(int(json.load(open(sys.argv[1])).get("installed_at") or 0))
-except Exception: print(0)' "$HOME_DIR/.feishu-personal-agent/installation.json" 2>/dev/null)"
-  # 时间戳解析走 python（本地时区）：systemd 打印的是本地时间，末尾带时区缩写（CST/UTC）。
-  # 不拼 `date -d`：GNU/BSD 两套参数不同，那条判据会在 mac 上静默退化成 unknown。
-  consumer_epoch="$(python3 - "$consumer_ts" <<'PY' 2>/dev/null
-import sys, time
-raw = ' '.join(sys.argv[1].split())
-parts = raw.split(' ')
-if parts and parts[-1].isalpha():
-    raw = ' '.join(parts[:-1])           # 丢掉时区缩写，按本地时间解析
-try:
-    print(int(time.mktime(time.strptime(raw, '%a %Y-%m-%d %H:%M:%S'))))
-except Exception:
-    print(0)
+  check="$(cd "$WORKER_TREE" && python3 - "$HOME_DIR/.feishu-personal-agent" <<'PY' 2>/dev/null
+import sys
+from bridge.consumerctl import status
+data = status(sys.argv[1])
+release = data.get('installed_release')
+if not release or data.get('read_error'):
+    print('unknown')
+elif data.get('hold', {}).get('active') and not data['version_mismatch']:
+    print('held')
+else:
+    live = {(row['consumer'], row['role']): row.get('running_release') for row in data['live_consumers']}
+    stale = [name for name, role in [('dsh-main', 'replier'), ('dsh-worker', 'worker')]
+             if live.get((name, role)) != release]
+    print('stale(' + ','.join(stale) + ')' if stale else 'ok')
 PY
 )"
-  if [ "${installed_at:-0}" -gt 0 ] && [ "${consumer_epoch:-0}" -gt 0 ]; then
-    if [ "$consumer_epoch" -lt $((installed_at - 5)) ]; then
-      bad consumer_release "stale(unit_started=$consumer_ts release_installed_at=$installed_at)：它仍在跑旧 release，sudo systemctl restart $CONSUMER_UNIT"
-    else
-      emit consumer_release ok
-    fi
-  else
-    emit consumer_release "unknown(unit_started=$consumer_ts installed_at=${installed_at:-0})"
-  fi
+  case "$check" in
+    ok|held) emit consumer_release "$check" ;;
+    *) bad consumer_release "${check:-unknown}" ;;
+  esac
 else
   # 没有 canonical 单元 ≠ 没事：如果数据库里还有消费者在最近 5 分钟领过事件，说明它跑在
   # **别的单元名**下（2026-11-04 真机：`com.<人名>.feishu-dsh-consumer.service` 一直在跑，
@@ -232,7 +234,7 @@ else
   live_consumer="$(python3 - "$HOME_DIR/.feishu-personal-agent/state.sqlite3" <<'PY' 2>/dev/null
 import sqlite3, sys, time
 try:
-    db = sqlite3.connect(sys.argv[1])
+    db = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
     rows = [row[0] for row in db.execute(
         'SELECT name FROM consumers WHERE last_seen_at > ?', (time.time() - 300,))]
 except Exception:

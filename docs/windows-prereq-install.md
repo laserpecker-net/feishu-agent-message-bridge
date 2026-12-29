@@ -23,7 +23,7 @@
 5. 装 apt 基础依赖：python3 / sqlite3 / curl / ca-certificates / git / npm
 6. 装 Node ≥ 18（lark-cli 要求；缺就装 Node 22）
 7. 装 lark-cli（飞书命令行，npm 全局包 @larksuite/cli）
-8. 装 Windows OpenSSH Server（以后同事能远程帮你排查）
+8. 默认跳过 OpenSSH，只有管理员明确选用才安装
 9. 逐项体检：上面每一件都真的能用，才算通过
 ```
 
@@ -101,7 +101,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\dist\wsl2\install-windows.
 
 | 开关 | 作用 | 什么时候用 |
 |---|---|---|
-| `-SkipOpenSsh` | 不装 Windows OpenSSH Server | 公司策略不许开 sshd，或你另有远程通道 |
+| `-WithOpenSsh` | 显式选用 Windows OpenSSH Server | 仅用于已批准的远程运维 |
 | `-AllowLanSsh` | 防火墙额外放行本机所在局域网 | 没有 Tailscale、又想让同网段同事连进来调试 |
 | `-Distro <名字>` | 指定 WSL 发行版名（默认 `Ubuntu`） | 机器上已有别的发行版，`wsl -l -q` 看真名 |
 
@@ -159,7 +159,7 @@ Running  Automatic   ← sshd
 | systemd 没起来 | `/etc/wsl.conf` 没生效 | 按脚本打印的手工命令检查 `/etc/wsl.conf`；**不要**改 `%USERPROFILE%\.wslconfig`，那里没有 `[boot]` |
 | 代码树不完整 | 发行包缺文件 | 用完整的发行包，别只拷单个脚本 |
 | 依赖装失败 | apt 网络/镜像问题，或 lark-cli 没装上 | 看 setup.sh 最后几行：404/超时=网络或镜像；`lark-cli: command not found`=npm 全局 bin 不在 PATH |
-| sshd 装不上 | 可选功能被策略禁用，MSI 兜底也失败 | 看桌面 `openssh-install-log.txt`；公司策略禁止就加 `-SkipOpenSsh` 跳过 |
+| sshd 装不上 | 可选功能被策略禁用，MSI 兜底也失败 | 看桌面 `openssh-install-log.txt`；普通安装无需 sshd |
 | 体检有一项没过 | 看脚本打出的 `[fail]` 那条 | 修完重跑；它明确失败而不是"差不多能用" |
 
 ---

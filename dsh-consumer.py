@@ -123,8 +123,15 @@ def _generate(binary, overlay, run_dir, workdir, prompt, stop_event, receipt, ev
     ``timeout`` / ``idle_timeout`` 由运行时按"事件剩余窗口"算好传进来（见
     `consumer_runtime.answer_budget`）；不给就用本模块的基线，保持旧调用面可用。
     """
+    kwargs = {}
+    if receipt.get('connection'):
+        kwargs['env_overrides'] = receipt.pop('connection')
+    if receipt.get('private_mac'):
+        inner = workbench.headless_argv(binary, overlay)
+        profile = workbench.task_profile(run_dir.parents[2], None, workdir, run_dir, True)
+        kwargs['argv'] = workbench.sandbox_argv(inner, profile)
     return workbench.generate_headless(binary, overlay, run_dir, workdir, prompt, stop_event,
-                                       receipt,
+                                       receipt, **kwargs,
                                        timeout=AGENT_TIMEOUT_SECONDS if timeout is None else timeout,
                                        max_output_bytes=MAX_OUTPUT_BYTES,
                                        kill=_kill_group, events=events,
@@ -136,8 +143,14 @@ def build_agent(home: Path):
     binary = shutil.which('dsh')
     if not binary:
         raise RuntimeError('DSH executable is not available')
-    workspace = workspace_from_env()
-    credential = credential_route(workspace)
+    from bridge import personal
+    import sys
+    managed = 'company_required' in personal.config(home) or (Path(home) / 'workspace.enabled').is_file()
+    # An upgraded reply unit may still name an entire Documents tree. Never use
+    # that directory as the model's cwd or request context on corporate desktops.
+    workspace = None if managed else workspace_from_env()
+    from bridge import access
+    credential = 'stored' if managed and access.private(personal.config(home)) else credential_route(workspace)
     if credential is None:
         # Headless ignores the GUI sign-in; fail before any event is claimed.
         raise RuntimeError(
@@ -172,17 +185,26 @@ def build_agent(home: Path):
                    'extra_patch': (extra_patch_args() or [None, None])[1],
                    'extra_env': sorted(extra_env()),
                    'overlay': None, 'tool_calls': 0, 'violations': []}
+        if managed and sys.platform == 'darwin':
+            receipt['private_mac'] = True
         started = time.monotonic()
         events = workbench.RunEvents(workspace or run_dir)
+        from bridge import desk_models
+        model = None
         try:
-            overlay = write_overlay(run_dir / OVERLAY_NAME, credential, CONSUMER_ROLE)
+            model = desk_models.selected(home, CONSUMER_ROLE, binary)
+            receipt["model"] = model[1] if model else "inherited"
+            overlay = write_overlay(run_dir / OVERLAY_NAME, credential, CONSUMER_ROLE, model=model)
             receipt['overlay'] = overlay
+            if access.directory(model):
+                receipt['connection'] = access.env(model)
             answer = _generate(binary, overlay, run_dir, workspace or run_dir,
                                prompt, stop_event, receipt, events,
                                timeout=budget, idle_timeout=idle_timeout)
             receipt['status'] = 'completed'
             return answer
         finally:
+            desk_models.record_call(home,CONSUMER_ROLE,model,receipt['status']=='completed')
             receipt['duration_seconds'] = round(time.monotonic() - started, 3)
             with os.fdopen(os.open(str(run_dir / 'run.json'), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as file:
                 json.dump(receipt, file, ensure_ascii=False)

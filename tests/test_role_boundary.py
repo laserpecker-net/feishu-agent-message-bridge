@@ -92,7 +92,8 @@ class SandboxByRoleTests(unittest.TestCase):
         consumer = (root / 'dsh-consumer.py').read_text(encoding='utf-8')
         worker = (root / 'bridge/worker.py').read_text(encoding='utf-8')
         self.assertIn("CONSUMER_ROLE = 'replier'", consumer)
-        self.assertIn('write_overlay(run_dir / OVERLAY_NAME, credential, CONSUMER_ROLE)', consumer)
+        self.assertIn('write_overlay(run_dir / OVERLAY_NAME, credential, CONSUMER_ROLE, model=model)', consumer)
+        self.assertIn('assistant_home=self.home', worker)
         self.assertIn("role='worker'", worker)
 
 

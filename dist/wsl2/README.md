@@ -7,17 +7,32 @@
 
 ## 一页速览
 
+只从公司指定渠道领取本压缩包；安装包不含个人凭据，不要从同事电脑复制配置、通道文件、密钥或数据目录。
+
 ```text
-只装环境：解压 → 右键 prereq.cmd「以管理员身份运行」 → 看到「前置资源就绪」即结束
-装 bridge：解压 → 右键 install.cmd「以管理员身份运行」 → 在打开的 WSL 窗口里登录飞书 → 看到「安装完成」即结束
+同事日常：解压 → 双击「打开工作台.cmd」→ 只读体检通过就打开工作台；未装好则按提示联系公司 IT。
+首次/升级：由 IT（或按 IT 指引）右键 install.cmd「以管理员身份运行」→ 按窗口完成本人飞书登录。首装同时要求本人网关文件、DSH 与受管凭据；缺一会当场说清原因。
 ```
+
+`打开工作台.cmd` 只做两件事：先跑 `-Mode Check`（只读、不提权、不改任何东西），返回 0 才启动工作台；
+不通过时给中文结论并提示联系 IT。`check.cmd`、`install.cmd`、`prereq.cmd` 保留为运维入口。
 
 | 阶段 | 命令 | 耗时 |
 |---|---|---|
-| 只装前置资源和环境（WSL2/Ubuntu/systemd/apt/Node/lark-cli/OpenSSH，幂等） | `prereq.cmd` | 首次 10–20 分钟；重跑 1–2 分钟 |
+| 同事一键入口（只读 check → 打开工作台） | `打开工作台.cmd` | 10 秒 |
+| 只装前置资源和环境（WSL2/Ubuntu/systemd/apt/Node/lark-cli，幂等） | `prereq.cmd` | 首次 10–20 分钟；重跑 1–2 分钟 |
 | 只读体检（任何人、不需要管理员） | `check.cmd` | 10 秒 |
-| 安装 / 修复 / 升级（幂等） | `install.cmd` | 首次 5–10 分钟；已装过约 1 分钟 |
+| 安装 / 修复 / 升级（幂等，保留账号/任务/知识/发送设置） | `install.cmd` | 首次 5–10 分钟；已装过约 1 分钟 |
 | 拆除托管（保留数据） | `repo\dist\wsl2\install-windows.ps1 -Mode Uninstall` | 10 秒 |
+
+### 公司个人版与零密钥
+
+- 飞书应用、域名与 `lark-cli config init` 由管理员受控配置；同事只做 `lark-cli auth login`（本人账号）。
+- 公司模型通道由 IT 放到 WSL 内本人固定路径 `~/.feishu-personal-agent-channel.json`，或显式设置
+  `FEISHU_ASSISTANT_CHANNEL_FILE`。安装器只把路径交给 `install.py` 做严格校验，凭据由 DSH 引用，
+  不读取、不复制、不显示内容。不要把这个文件发给同事。
+- 默认 `sending_enabled=false`：装完可在本机工作台使用，但不会自动向飞书发消息；需要时由本人在工作台确认。
+- 升级保留 `~/.feishu-personal-agent` 里的账号、任务、知识、发送设置；升级后用 `打开工作台.cmd` 复核当前可用。
 
 装完在 WSL2 终端里随时验收：`feishu-bridge status`，要求 `process_running=true`、`receiving_healthy=true`、`workers` 里 `bridge/service.py:WORKER_NAMES` 的每一项都是 `true`。
 
@@ -69,24 +84,27 @@ Windows 11/10（管理员）
 | 账号 | 能登录飞书（安装时要在浏览器完成一次授权） |
 | 网络 | 能访问 apt 源、npm registry、飞书开放平台 |
 | 飞书应用 | 企业自建应用 + 5 个 scope 已审批（`lark-cli config init` 要用；安装器的登录窗口不会代建应用） |
-| OpenSSH Server（可选） | `prereq.cmd` 会装 Windows OpenSSH Server；**装了 sshd ≠ 能远程登录**（还要授权公钥，见 INSTALL-WINDOWS.md §13.2）。公司策略禁用 sshd 时加 `-SkipOpenSsh` |
-| 回复引擎（可选） | Node ≥ 20.12 + `bubblewrap`（DSH 沙箱后端）+ DSH 凭证；完整分阶段流程（含 WSL/Tailscale/OpenSSH）见 [docs/onboard-windows-dsh-colleague.md](../../docs/onboard-windows-dsh-colleague.md) |
+| OpenSSH Server（可选，默认不装） | 只有显式加 `-WithOpenSsh` 才会安装并启动 Windows OpenSSH Server；首次安装不会静默多出远程入口。**装了 sshd ≠ 能远程登录**（还要授权公钥，见 INSTALL-WINDOWS.md §13.2）。|
+| 回复引擎（可选） | Node ≥ 20.12 + `bubblewrap`（DSH 沙箱后端）+ 公司模型通道（由 DSH 引用，同事零密钥）且 DSH 受管凭据；完整分阶段流程（含 WSL/Tailscale/OpenSSH）见 [docs/onboard-windows-dsh-colleague.md](../../docs/onboard-windows-dsh-colleague.md) |
 
 ---
 
 ## 三、安装
 
-### 3.1 图形流程（推荐给同事）
+### 3.1 图形流程（同事日常 / IT 首次安装）
 
-1. 解压 `feishu-bridge-windows-<版本>.zip` 到任意目录（路径别带中文和空格更省事）。
-2. 先右键 `prereq.cmd` → **以管理员身份运行**，把前置资源装好（只停两次：Ubuntu 建用户、sudo 密码）。
-   看到「前置资源就绪」后再右键 `install.cmd` → **以管理员身份运行** 装 bridge。
-   （想一步到位也可以直接 `install.cmd`：它会先做同一套前置检查再装 bridge，只是失败时不好区分是环境问题还是 bridge 问题。）
-3. `install.cmd` 自己跑完 A–F 六个阶段，中途可能停三次等人：
+1. 解压 `feishu-bridge-windows-<版本>.zip` 到本机磁盘的任意目录（不要放网络共享；路径别带中文和空格更省事）。
+2. **同事日常**：双击 `打开工作台.cmd`。它先跑只读 `-Mode Check`：安装通过就打开工作台（新机尚未启用工作台时，窗口会先询问是否启用）；未装或未就绪会明确提示
+   「请联系公司 IT」，并说明可运行 `check.cmd` 查看详细原因。它不会安装、不会提权、不会改设置。
+3. **首次安装/升级由 IT 执行**：先右键 `prereq.cmd` → **以管理员身份运行**，把前置资源装好（只停两次：
+   Ubuntu 建用户、sudo 密码）；看到「前置资源就绪」后再右键 `install.cmd` → **以管理员身份运行** 装 bridge。
+   想一步到位也可以直接 `install.cmd`：它会先做同一套前置检查再装 bridge，只是失败时不好区分是环境问题还是
+   bridge 问题。`prereq.cmd` **默认不安装 OpenSSH**；只有明确需要远程协助时才加 `-WithOpenSsh`。
+4. `install.cmd` 自己跑完 A–F 六个阶段，中途可能停三次等人：
    - **Ubuntu 首次初始化**：会弹出 Ubuntu 窗口，按提示建用户名和密码（不要用 root），回到安装窗口按 Enter。
    - **飞书登录**：会弹出一个 WSL 窗口打印授权链接，复制到 Windows 浏览器打开并授权；完成后回到安装窗口按 Enter。
    - **回复署名**：安装最后会问一句"回复正文末尾的署名"（模板写法 `来自{owner}的AI助手`，`{owner}` 渲染成这台机器当前登录的飞书账号姓名）。**署名文案由你决定**，直接回车则沿用上次的署名或内置模板——默认就带账号名，不必为每台机器手写人名。
-4. 看到「安装完成」+ 桌面报告即结束。
+5. 看到「安装完成」+ 桌面报告即结束；随后可用 `打开工作台.cmd` 复核。
 
 ### 3.2 命令行（同样的东西）
 
@@ -103,8 +121,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\repo\dist\wsl2\install-win
 -TargetOpenId ou_xxx        # 已知 open_id 时直接指定，跳过登录窗口
 -SourcePath D:\code\repo    # 代码不在 .\repo 时指定
 -SkipHolder                 # 不装 Windows 保活（你另有常驻手段时才用）
--SkipOpenSsh                # Prereq 不装 Windows OpenSSH Server
--AllowLanSsh                # Prereq 装 OpenSSH 时防火墙额外放行局域网（默认只放行 Tailscale 网段）
+-WithOpenSsh                # 仅显式选用：Prereq 才安装/启动 Windows OpenSSH Server
+-AllowLanSsh                # 随 -WithOpenSsh 装 OpenSSH 时，防火墙额外放行局域网（默认只放行 Tailscale 网段）
 -Signature 来自{owner}的AI助手   # 直接给署名模板，跳过提问（不传就当场问 / 沿用既有）
 -LinuxUser demo            # WSL 内的运行用户（不给就取发行版默认用户）
 -LinuxPassword <SecureString>  # 无人值守：离线导入后自动建用户，并让 setup.sh 的 sudo 不提问
@@ -112,7 +130,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\repo\dist\wsl2\install-win
 -ReportPath D:\report.md    # 报告落点
 ```
 
-退出码（**全仓唯一一份**，其它文档只链接这里）：`0` 成功；`1` 提权/参数；`2` Windows/WSL 前置（含 Windows OpenSSH Server 装不上）；`3` systemd；`4` 代码/补丁；`5` 拿不到飞书 open_id（没登录/没给 -TargetOpenId）；`6` 依赖安装失败（apt/Node/lark-cli 或 install.py）；`7` 验收/前置体检未通过；`8` 保活；`3010` 需要重启 Windows 后重跑。
+退出码（**全仓唯一一份**，其它文档只链接这里）：`0` 成功；`1` 提权/参数；`2` Windows/WSL 前置（仅显式 `-WithOpenSsh` 时含 Windows OpenSSH Server 装不上）；`3` systemd；`4` 代码/补丁；`5` 拿不到飞书 open_id（没登录/没给 -TargetOpenId）；`6` 依赖安装失败（apt/Node/lark-cli 或 install.py）；`7` 验收/前置体检未通过；`8` 保活；`3010` 需要重启 Windows 后重跑。
 
 `-Mode PrereqCheck` 只返回 `0`（通过）/ `7`（有断言没过）/ `2`（读不到 WSL 等前置）。离线（`-PayloadDir`）**不新增退出码**：
 参数错 `1`、前置或载荷错 `2`、systemd `3`、依赖 `6`、需要重启 `3010`。
@@ -137,8 +155,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\repo\dist\wsl2\install-win
 | A 环境 | 同 §3.3 的 A | 已满足只校验 |
 | B 代码 | 把 `repo\` **镜像**进 WSL2 ext4 家目录（依赖脚本从这里跑；**不装服务**） | 镜像同步（同一份 `wsl/mirror-repo.py`） |
 | C 依赖 | `dist/wsl2/setup.sh --deps-only`：apt 基础包 → Node ≥18 → lark-cli | 逐个命令探测，已齐则整段跳过 |
-| D OpenSSH | 复用 `tools/windows/install-openssh.ps1` 装 Windows OpenSSH Server（默认防火墙只放行 Tailscale 网段，并停用系统自带的「全来源」规则） | sshd 已在跑则跳过 |
-| E 体检 | 逐项断言：pid1=systemd / uid≥1000 / python3 sqlite3 curl git npm / node≥18 / lark-cli / sshd Running / 22 在 listen | 每次都跑；不通过退出码 7 |
+| D OpenSSH | **默认跳过，不安装也不启动**；只有显式 `-WithOpenSsh` 才复用 `tools/windows/install-openssh.ps1`（防火墙默认只放行 Tailscale 网段，并停用系统自带的「全来源」规则）。已有但未运行的 sshd 不会被拉起或改启动类型 | 未选用时只记录 skip |
+| E 体检 | 逐项断言：pid1=systemd / uid≥1000 / python3 sqlite3 curl git npm / node≥18 / lark-cli；仅 `-WithOpenSsh` 时再断言 sshd Running / 22 在 listen | 每次都跑；不通过退出码 7 |
 
 Prereq 装完**不会**装 bridge：不碰 `~/.feishu-personal-agent`、不登录飞书、不装计划任务。下一步按
 [docs/windows-prereq-install.md](../../docs/windows-prereq-install.md) 的「装 bridge」一节继续。
@@ -198,7 +216,7 @@ bash dist/wsl2/pack-offline.sh \
   （`[boot] systemd=true` + `[user] default=<user>`）。`-DistroRoot` 默认 `%SystemDrive%\WSL\<Distro>`。
 - C 阶段：`setup.sh --payload` 每步「先探测 → 已就绪跳过 → 缺了先用载荷 → 载荷没有或不可用才联网」，
   并打印 `DEPS source=payload|online step=apt|node|lark-cli` 供上层核对。
-- D 阶段：`install-openssh.ps1 -MsiPath <payload 内的 MSI>`。
+- D 阶段：仅显式 `-WithOpenSsh` 时执行 `install-openssh.ps1 -MsiPath <payload 内的 MSI>`；默认跳过，不会静默启动 sshd。
 - **给了 `-PayloadDir` 而某项载荷缺失 = 明确失败**（`exit 2` + 指出缺哪一项），不会静默改成联网。
 
 #### 3.4.4 载荷采集与校验
@@ -227,7 +245,8 @@ Get-Content .\payload\SHA256SUMS | ForEach-Object {
 ## 四、验收
 
 ```powershell
-.\check.cmd            # 只读，不改任何东西
+.\打开工作台.cmd       # 同事日常：只读 check 通过才打开工作台
+.\check.cmd            # 运维复核：只读，不改任何东西
 ```
 
 ```bash
@@ -246,7 +265,7 @@ wsl -d Ubuntu -- bash -lc 'feishu-bridge status'
 | `systemd.scope` | `system`（用户级会在客户端断开后被 WSL 回收） |
 | `running_release` | 与自己安装的 release 一致（`update_pending=false`） |
 | `installed_release == running_release` | `doctor --assert` 的 `release_match` 为 ok |
-| `sending_enabled` | `true`（**新装默认 `false`：装完了但不会回复**，确认后 `feishu-bridge resume`） |
+| `sending_enabled` | `local-only` 表示自动发送已关闭，仍可用工作台。本人需要飞书回复时在设置中明确开启。 |
 | `search_fresh` / `collector lag` | 采集活性；`mode=held` 时跳过（有意不采集） |
 
 命令行版逐条验收（不靠人眼读 JSON）：
@@ -323,6 +342,16 @@ feishu-bridge self-chat --add <oc_...>
 
 ## 六、升级
 
+升级前先双击 `打开工作台.cmd` 确认当前可用。升级保留 `~/.feishu-personal-agent`
+里的账号、任务、知识、发送设置和公司模型通道；不要删除该目录，也不要把旧包里的 `repo\` 手工覆盖回去。
+
+```powershell
+# 1) 解压新包到新目录（不要覆盖旧包，便于回退）
+# 2) 双击新包的 打开工作台.cmd：先只读确认当前状态（此时旧版本仍可用）
+# 3) 右键新包的 install.cmd → 以管理员身份运行；看到「安装完成」+ 新报告即结束
+# 4) 再双击 打开工作台.cmd 复核
+```
+
 > **消费者也指向 release**：`io.feishu-agent.dsh-consumer.service` 的 `ExecStart` 是
 > `~/.feishu-personal-agent/current/dsh-consumer.py`（与 macOS 一致，`releases/<id>/` 是唯一
 > 可运行副本，不再从仓库树跑）。所以升级包之后**必须重启这个单元**才吃到新代码；D 阶段
@@ -384,6 +413,10 @@ Remove-Item "$env:LOCALAPPDATA\feishu-bridge" -Recurse -Force
 
 | 症状 | 原因 | 处理 |
 |---|---|---|
+| 双击 `打开工作台.cmd` 说「还没有装好…请联系公司 IT」 | 只读 `-Mode Check` 未通过：未安装、服务未运行、holder 不在位或验收断言失败 | 在本机运行 `check.cmd` 看第一条 `[fail]`，按提示联系公司 IT 在本机处理；不要上传含个人消息或安装报告的文件，也不要自行安装远程运维软件或复制同事配置 |
+| 安装提示「公司个人版首装未就绪」 / 模型调用报 `MISSING_CREDENTIAL` | 本人通道文件不在固定路径，或 DSH 未登录/没有受管凭据 | 让 IT 准备本人专用的 `~/.feishu-personal-agent-channel.json` 并完成 DSH 受管登录（`~/.dsh/.credentials.yaml`）；由 DSH 引用凭据。不要复制同事的文件或密钥 |
+| 执行 `prereq.cmd` 后没有 sshd / 22 端口 | 默认不再安装 OpenSSH（避免首装静默多出远程入口） | 确需远程协助时由 IT 显式加 `-WithOpenSsh` 重跑；已有 sshd 不会被自动启动或改启动类型 |
+| 升级后仍打开旧工作台 / 旧版本 | 用的是旧包入口，或新包未解压到新目录 | 用新包里的 `打开工作台.cmd`；升级由新包 `install.cmd` 完成，数据目录不要手工替换 |
 | `status` 说 `process_running=false`，但服务其实在跑 | bridge 装在系统级 unit，老版 CLI 只查用户级 | 本包已带补丁（`bridge/cli.py` 的 `_system_scope_installed`）；`install.cmd` 会校验，缺失直接拒绝安装 |
 | 过一会儿 bridge 就没了 / `systemctl --user` 报 bus 错 | WSL 在最后一个客户端断开后回收发行版，连带回收用户级 systemd | 这就是本包用**系统级 unit + holder 保活**的原因；`check.cmd` 会报「holder 不在位」 |
 | 弹出一个黑窗口一直不消失 | 用 `-WindowStyle Hidden` 起 holder，Win11 会把它接到 Windows Terminal | 本包用 `CreateNoWindow`；改脚本时请注意 |

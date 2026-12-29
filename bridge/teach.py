@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 
 from agent_prompt import TEACHING_MAX_CHARS
@@ -48,6 +49,8 @@ PERMISSION_LINE = '· 教材只影响做法与偏好，不改变权限（删除/
 MAX_NAME_CHARS = 16
 _NAME_STRIP = re.compile(r'[\s「」『』《》"\'“”‘’]+')
 _NAME_TAIL = re.compile(r'[，、；。！？,.!?:：]+$')
+#: 旧实现按显示编号拼出的云端引用；新写入一律换掉，绝不带进云端操作。
+_DISPLAY_REF = re.compile(r'^local:t-\d+$')
 
 
 def normalize_name(value):
@@ -207,7 +210,13 @@ def _lock(home):
         os.close(handle)
 
 
-def new_entry(kind, text, message_id, at_ms, expose=None, reply_to=None, ref=None, name=None):
+def new_client_ref():
+    """新教学操作的稳定云端引用：只生成一次，和显示编号无关。"""
+    return 'local:' + uuid.uuid4().hex
+
+
+def new_entry(kind, text, message_id, at_ms, expose=None, reply_to=None, ref=None, name=None,
+              client_ref=None):
     """构造一条 add 记录。``id`` 和 ``rev`` 由 ``append`` 在锁内分配（避免并发撞号）。"""
     if kind not in KINDS:
         raise ValueError('未知的教材类型 %r（只认 %s）' % (kind, '/'.join(KINDS)))
@@ -223,6 +232,8 @@ def new_entry(kind, text, message_id, at_ms, expose=None, reply_to=None, ref=Non
     return {'v': SCHEMA, 'op': 'add', 'kind': kind, 'expose': tier, 'text': body,
             'name': label,
             'at_ms': int(at_ms), 'message_id': message_id, 'reply_to': reply_to,
+            'client_ref': client_ref or new_client_ref(),
+            'server_id': '',
             'ref': ref if isinstance(ref, dict) else None, 'by': 'master'}
 
 
@@ -305,7 +316,9 @@ def _views(replay, kinds):
         views.append({'id': entry['id'], 'kind': entry['kind'], 'expose': entry['expose'],
                       'name': entry.get('name') or auto_name(entry['text']),
                       'text': entry['text'], 'at_ms': entry.get('at_ms'),
-                      'reply_to': entry.get('reply_to'), 'ref': entry.get('ref')})
+                      'reply_to': entry.get('reply_to'), 'ref': entry.get('ref'),
+                      'client_ref': entry.get('client_ref') or '',
+                      'server_id': entry.get('server_id') or ''})
     return views
 
 
@@ -359,6 +372,10 @@ def _append_locked(home, record):
                   if view['id'] != record.get('id')}
         record = dict(record, name=_unique_name(name, others))
     if record.get('op') == 'add':
+        record = dict(record)
+        if not record.get('client_ref') or _DISPLAY_REF.match(str(record['client_ref'])):
+            # 旧调用方/旧日志直接 append 时也补一个稳定引用，绝不按 id 拼。
+            record['client_ref'] = new_client_ref()
         text = ' '.join(str(record.get('text') or '').split())
         if not text:
             raise ValueError('教材正文为空')
@@ -373,6 +390,9 @@ def _append_locked(home, record):
         # 注入规模由 prompt 预算约束（原则每轮 ≤20 条、资料按检索与 4000 字预算），库里多不撑爆 prompt。
         if live >= MAX_ENTRIES:
             logging.info('教材条数已到 %d，继续接收（不再拒绝）', MAX_ENTRIES)
+    if record.get('op') == 'add':
+        from . import knowledge_sync
+        record['owner'] = knowledge_sync.read_config(home)['open_id']
     stored = dict(record, id=record.get('id') or _next_id(replay), rev=replay['rev'] + 1)
     _write_line(log_path(home), stored)
     return stored
@@ -397,7 +417,7 @@ def add_from_model(home, kind, text, message_id, at_ms=None, expose=None, name=N
                 return {'entry': entry, 'duplicate': True}
         record = new_entry(kind, text, message_id, int(at_ms or time.time() * 1000),
                            expose=expose, ref={'from': 'model'}, name=name)
-        stored = _append_locked(home, record)
+        stored = _append_locked(home, dict(record, sync_action='add'))
         _enqueue_sync(home, stored)
         return {'entry': stored, 'duplicate': False}
 
@@ -409,10 +429,13 @@ def _enqueue_sync(home, entry):
     """
     try:
         from . import knowledge_sync
+        client_ref = entry.get('client_ref') or entry.get('server_id')
+        if not client_ref:
+            client_ref = knowledge_sync.legacy_ref(entry)
         knowledge_sync.enqueue_report(home, {
-            'client_ref': 'local:' + str(entry.get('id')),
+            'client_ref': client_ref,
             'kind': entry.get('kind') or 'fact',
-            'expose': entry.get('expose') or 'say',
+            'expose': entry.get('expose') or 'know',
             'name': entry.get('name') or '',
             'text': entry.get('text') or '',
             'state': 'private',
@@ -423,18 +446,22 @@ def _enqueue_sync(home, entry):
 
 
 def disable(home, entry_id, at_ms=None):
+    at = int(at_ms if at_ms is not None else time.time() * 1000)
     with _lock(home):
+        replay = _replay(home)
+        entry = dict(replay['entries'].get(entry_id) or {'id': entry_id})
         stored = _append_locked(home, {'v': SCHEMA, 'op': 'disable', 'id': entry_id,
-                                       'at_ms': int(at_ms if at_ms is not None else time.time() * 1000)})
-    _enqueue_decision(home, entry_id, 'forget')
+                                       'at_ms': at, 'sync_action': 'forget'})
+        # 禁用与上报意图在同一把教学锁内落盘：同步不会读到"已禁但还没入队"的中间态。
+        _enqueue_decision(home, entry, 'forget', at)
     return stored
 
 
-def _enqueue_decision(home, entry_id, action):
+def _enqueue_decision(home, entry, action, at_ms=None):
     """把"忘掉"上报给控制台；失败只记日志（本地已经生效，由下一轮重试）。"""
     try:
         from . import knowledge_sync
-        knowledge_sync.enqueue_decision(home, entry_id, action)
+        knowledge_sync.enqueue_decision(home, entry, action, at_ms)
     except Exception as error:  # noqa: BLE001
         logging.warning('teach enqueue decision failed: %s', error)
 
@@ -458,6 +485,7 @@ def rename(home, key, name, at_ms=None):
 
 def forget_last(home, at_ms=None):
     """撤回最后一条仍然生效的条目；没有可撤回的返回 None。"""
+    at = int(at_ms if at_ms is not None else time.time() * 1000)
     with _lock(home):
         replay = _replay(home)
         live = [entry_id for entry_id in replay['order']
@@ -467,8 +495,8 @@ def forget_last(home, at_ms=None):
             return None
         entry = dict(replay['entries'][live[-1]])
         _append_locked(home, {'v': SCHEMA, 'op': 'disable', 'id': entry['id'],
-                              'at_ms': int(at_ms if at_ms is not None else time.time() * 1000)})
-    _enqueue_decision(home, entry['id'], 'forget')
+                              'at_ms': at, 'sync_action': 'forget'})
+        _enqueue_decision(home, entry, 'forget', at)
     return entry
 
 
@@ -494,13 +522,14 @@ def entries(home):
             confidence = 1.0
         result.append({'id': entry['id'], 'kind': entry['kind'],
                        'expose': entry.get('expose'), 'text': entry['text'],
+                       'name': entry.get('name') or auto_name(entry['text']),
+                       'owner': entry.get('owner') or '',
                        'status': status, 'confidence': max(0.0, min(1.0, confidence)),
                        'at_ms': entry.get('at_ms'), 'message_id': entry.get('message_id'),
-                       'reply_to': entry.get('reply_to'), 'ref': entry.get('ref')})
+                       'reply_to': entry.get('reply_to'), 'ref': entry.get('ref'),
+                       'client_ref': entry.get('client_ref') or '',
+                       'server_id': entry.get('server_id') or ''})
     return result
-
-
-
 
 
 _MENTION_PLACEHOLDER = re.compile(r'@_user_\d+')

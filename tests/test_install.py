@@ -55,7 +55,8 @@ class InstallFixture:
         self.target = 'ou_fixture'
 
     def install(self, source=None, **options):
-        with patch.dict(os.environ, {'TARGET_OPEN_ID': self.target}):
+        with patch.dict(os.environ, {'TARGET_OPEN_ID': self.target}), \
+                patch.object(install.host, 'service_state', return_value={'loaded': False}):
             return install.install(source=source or self.source, home=self.home, plist=self.plist,
                                    link=self.link, lark_binary=self.lark, **options)
 
@@ -96,6 +97,32 @@ class AtomicWriteTests(unittest.TestCase):
 
 
 class ReleaseVerifyTests(unittest.TestCase):
+    def test_nested_runtime_files_change_the_release_and_previous_bytes_stay_intact(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = InstallFixture(root)
+            nested = fixture.source / 'bridge/identity/bot.py'
+            nested.parent.mkdir()
+            nested.write_text('one')
+            first = fixture.install()
+            old = fixture.release_path()
+            nested.write_text('two')
+            second = fixture.install()
+            script = fixture.source / 'sidecar/index.js'
+            script.write_text('three')
+            third = fixture.install()
+            self.assertEqual(len({x['release_id'] for x in (first, second, third)}), 3)
+            self.assertEqual((old / 'bridge/identity/bot.py').read_text(), 'one')
+            self.assertNotEqual((old / 'sidecar/index.js').read_text(), 'three')
+            self.assertEqual(install.brelease.manifest(old), first['files'])
+            dep = fixture.source / 'sidecar/node_modules/pkg/index.js'
+            dep.parent.mkdir(parents=True)
+            dep.write_text('ignored')
+            self.assertEqual(install._release_id(fixture.source), third['release_id'])
+            nested.unlink()
+            self.assertNotEqual(install._release_id(fixture.source), third['release_id'])
+            with self.assertRaises(RuntimeError):
+                install._verify_release(fixture.source, old)
+
     def test_half_copied_release_is_rebuilt_from_source(self):
         with tempfile.TemporaryDirectory() as root:
             fixture = InstallFixture(root)
@@ -103,7 +130,7 @@ class ReleaseVerifyTests(unittest.TestCase):
             (release / 'bridge').mkdir(parents=True)
             (release / 'bridge' / '__init__.py').write_text('stale')
             hashes = install._verify_release(fixture.source, release)
-            expected = install._file_hashes(install._bridge_files(fixture.source))
+            expected = install.brelease.manifest(fixture.source)
             self.assertEqual(hashes, expected)
             self.assertEqual((release / 'bridge' / 'cli.py').read_text(), SOURCE_FILES['cli.py'])
             self.assertEqual((release / 'bridge' / '__init__.py').read_text(), '')
@@ -123,12 +150,7 @@ class ReleaseVerifyTests(unittest.TestCase):
             fixture = InstallFixture(root)
             release = fixture.root / 'releases' / 'any-id'
 
-            def broken_copytree(source, destination, **kwargs):
-                Path(destination).mkdir(parents=True)
-                (Path(destination) / 'cli.py').write_text('# partial\n')
-                raise OSError('disk full')
-
-            with patch.object(install.shutil, 'copytree', side_effect=broken_copytree):
+            with patch.object(install, '_atomic_write', side_effect=OSError('disk full')):
                 with self.assertRaises(OSError):
                     install._verify_release(fixture.source, release)
             self.assertFalse((release / 'bridge').exists())
@@ -315,7 +337,8 @@ class SidecarDepsTests(unittest.TestCase):
             npm = self._fake_npm(root)
             entry = install.ensure_sidecar_deps(home, 'node', npm_binary=npm)
             self.assertTrue(Path(entry).is_file())
-            self.assertTrue((home / install.IDENTITY_SIDECAR_APP / 'node_modules' /
+            self.assertEqual(entry, home / 'current/sidecar/index.js')
+            self.assertTrue((entry.parent / 'node_modules' /
                              '@larksuiteoapi' / 'node-sdk').is_dir())
             stamp = Path(entry).stat().st_mtime_ns
             install.ensure_sidecar_deps(home, 'node', npm_binary=npm)  # 再跑一次：不该重装
@@ -355,6 +378,9 @@ class IdentityModeInstallTests(unittest.TestCase):
                                           bot_app_secret_file=str(secret),
                                           owner_open_ids=['ou_owner'], activate=True)
             reload_service.assert_not_called()
+            self.assertFalse(receipt['activation']['bridge']['attempted'])
+            for key in ('sidecar', 'ingest_gateway'):
+                self.assertEqual(Path(receipt['identity'][key]['unit']).parent, fixture.plist.parent)
             config = fixture.config()
             self.assertEqual(config['identity']['mode'], 'bot')
             self.assertEqual(config['identity']['bot']['sidecar'], 'service')
@@ -368,6 +394,18 @@ class IdentityModeInstallTests(unittest.TestCase):
             self.assertTrue((release / 'sidecar' / 'index.js').is_file(), 'sidecar 必须随 release 走')
             self.assertEqual(receipt['identity']['mode'], 'bot')
             self.assertIn('skipped', receipt['identity']['sidecar'])
+
+    def test_sidecar_wrapper_handles_spaces_in_macos_home(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / 'Application Support' / 'Feishu'
+            (home / 'bin').mkdir(parents=True)
+            script = home / 'show-path.sh'
+            script.write_text('printf "%s" "$FEISHU_INGEST_TOKEN_FILE"')
+            with patch.object(install, 'ensure_sidecar_deps', return_value=script), \
+                    patch.object(install, '_sidecar_secret', return_value='demo secret'):
+                _, wrapper = install._sidecar_runtime_assets(home, {}, node_binary='/bin/sh')
+            output = install.subprocess.check_output([str(wrapper)], text=True)
+            self.assertEqual(output, str(home / install.TOKEN_FILENAME))
 
     def test_bot_mode_refuses_to_install_without_app_id(self):
         with tempfile.TemporaryDirectory() as root:
@@ -455,10 +493,7 @@ class InstallTests(unittest.TestCase):
             receipt = fixture.install()
             release = fixture.release_path()
             self.assertEqual(receipt['release_id'], install._release_id(fixture.source))
-            # receipt 的 files 覆盖真正会跑的全部文件：bridge/*.py + 根级消费者模块
-            expected_files = install._file_hashes(install._bridge_files(fixture.source))
-            for name in install.CONSUMER_FILES:
-                expected_files[name] = install._file_hashes([fixture.source / name])[name]
+            expected_files = install.brelease.manifest(fixture.source)
             self.assertEqual(receipt['files'], expected_files)
             self.assertIsInstance(receipt['installed_at'], int)
             self.assertGreater(receipt['installed_at'], 0)
@@ -598,7 +633,7 @@ class InstallTests(unittest.TestCase):
             fixture = InstallFixture(root)
             first = fixture.install()
             (fixture.source / 'bridge' / 'cli.py').write_text('from . import service\n# v2\n')
-            with patch.object(install.shutil, 'copytree', side_effect=OSError('disk full')):
+            with patch.object(install, '_atomic_write', side_effect=OSError('disk full')):
                 with self.assertRaises(OSError):
                     fixture.install()
             self.assertEqual((fixture.home / 'current').resolve(),
@@ -800,6 +835,29 @@ class TargetOpenIdTests(unittest.TestCase):
         resolved = install.resolve_target_open_id({'target_open_id': 'ou_example000000000000000000000000'}, {})
         self.assertEqual(resolved, 'ou_example000000000000000000000000')
 
+    def test_install_accepts_explicit_cli_argument_and_personal_login_before_writes(self):
+        for explicit, expected in [('ou_explicit', 'ou_explicit'), (None, 'ou_signed_in')]:
+            with tempfile.TemporaryDirectory() as root:
+                fixture = InstallFixture(root)
+                with patch.dict(os.environ, {}, clear=True), \
+                        patch.object(install, 'target_open_id_from_lark_cli',
+                                     return_value='ou_signed_in') as lookup:
+                    install.install(source=fixture.source, home=fixture.home, plist=fixture.plist,
+                                    link=fixture.link, lark_binary=fixture.lark, target_open_id=explicit)
+                self.assertEqual(fixture.config()['target_open_id'], expected)
+                self.assertEqual(lookup.call_count, int(explicit is None))
+
+    def test_bot_first_install_never_infers_personal_id(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = InstallFixture(root)
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(install, 'target_open_id_from_lark_cli') as lookup:
+                with self.assertRaisesRegex(RuntimeError, 'TARGET_OPEN_ID'):
+                    install.install(source=fixture.source, home=fixture.home, plist=fixture.plist,
+                                    link=fixture.link, lark_binary=fixture.lark, identity_mode='bot')
+            lookup.assert_not_called()
+            self.assertFalse(fixture.home.exists())
+
     def test_macos_install_with_existing_config_needs_no_env(self):
         # 作者本人的升级路径：config 里已有自己的 open_id，不再传环境变量也能装。
         with tempfile.TemporaryDirectory() as root:
@@ -841,7 +899,9 @@ class ActivationTests(unittest.TestCase):
             fixture = InstallFixture(root)
             fake = {'attempted': True, 'ok': True, 'backend': 'launchd', 'pid': 7,
                     'release': install._release_id(fixture.source)}
-            with patch.object(install, '_activate', return_value=fake):
+            with patch.object(install, '_activate', return_value=fake), \
+                    patch.object(install, '_ensure_dsh_worker', return_value=None), \
+                    patch.object(install, '_service_dir_is_real', return_value=True):
                 receipt = fixture.install(activate=True)
             self.assertEqual(receipt['activation']['bridge'], fake)
             on_disk = json.loads((fixture.home / 'installation.json').read_text())

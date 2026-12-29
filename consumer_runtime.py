@@ -59,7 +59,10 @@ except ImportError:  # pragma: no cover - exercised only on native Windows
 from consumer_safety import capabilities_report, finalize_reply, require_posix_runtime
 
 
-POLL_SECONDS = 5
+# 仅在模块加载时解析一次。运行中 current 改向不能改变本进程上报的版本。
+_LOADED_ROOT = Path(__file__).resolve().parent
+_LOADED_RELEASE = _LOADED_ROOT.name if _LOADED_ROOT.parent.name == 'releases' else None
+POLL_SECONDS = 2
 LEASE_SECONDS = 600
 # The Agent adapter must enforce its own timeout and cancel child processes.
 #: **基线**预算（不是硬上限）：真正用多少秒由 :func:`answer_budget` 按事件剩余窗口算。
@@ -301,7 +304,8 @@ def runtime_gate(home, identity):
     config = read_config(home)
     if config is None:
         return 'config_unreadable'
-    if not config.get('sending_enabled'):
+    from bridge import personal
+    if not config.get('sending_enabled') or not personal.allowed(config, 'receive'):
         return 'sending_disabled'
     if config.get('target_open_id') != identity:
         return 'identity_changed'
@@ -538,6 +542,17 @@ def _clip(text, limit=40):
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
+def reply_body(reply):
+    """本人派活时只复述目标，接单、执行和发送状态必须来自实际回执。"""
+    if 'direct_work' in (reply.get('dropped') or []):
+        return '这次没有直接执行任务。'
+    work = reply.get('direct_work')
+    if isinstance(work, dict) and work.get('summary'):
+        # 目标在卡片解析时已有长度上限。再次硬截断会把金额或文件名截成另一个值。
+        return '收到，任务是' + ' '.join(work['summary'].split()).rstrip('。') + '。'
+    return reply['answer']
+
+
 def action_receipts(record):
     """把这条消息真正做了什么，翻译成本人看得懂的几行（追加在回复正文末尾）。
 
@@ -548,7 +563,7 @@ def action_receipts(record):
     dropped = record.get('dropped') or []
     if record.get('actions_skipped'):
         # 时间不够时跳过的可选动作也要说出来：宁可少做，不可假装做了。
-        lines.append('· 这次时间不够，教材／提醒／卡片这几步收尾没做（正文照发）。')
+        lines.append('· 本轮时间不够，记忆、提醒和任务等附加操作未执行。')
     if 'teach' in dropped:
         lines.append('· 没记上：判断出的记忆类型或正文不合规 —— 这句没生效。')
     elif record.get('teach'):
@@ -584,11 +599,22 @@ def action_receipts(record):
         else:
             lines.append('· 没撤掉：%s' % (cancel_result.get('reason') or '原因不明'))
     if 'direct_work' in dropped:
-        lines.append('· 没派出去：五段没写全（缺要动什么或怎么算做完）—— 这件事没发车。')
+        if record.get('task_card'):
+            lines.append('· 同一请求同时要求审批和直接执行，已按审批流程处理。')
+        else:
+            lines.append('· 派活信息未通过校验。请确认操作对象、交付物和完成条件。')
     elif record.get('direct_work'):
         direct_result = record.get('direct_work_result') or {}
         if direct_result.get('ok'):
-            lines.append('· 已派给干活端：它在独立工作树里干，出结果会回群里。')
+            number = direct_result.get('card_no')
+            if direct_result.get('duplicate'):
+                lines.append('· 这条请求已有任务记录，未重复创建。')
+            elif not direct_result.get('work_queued') or not number:
+                lines.append('· 已记录请求，尚未确认派发。')
+            elif direct_result.get('work_scope') == 'worker':
+                lines.append('· 任务 #%s 已排队，完成后会在这里回复。发「进度 %s」可查询。' % (number, number))
+            else:
+                lines.append('· 任务 #%s 需要人工接手，尚未自动执行。发「进度 %s」可查询。' % (number, number))
         else:
             lines.append('· 没派出去：%s —— 这件事还悬着，别当成已开始。'
                          % _clip(direct_result.get('error') or '原因不明', 60))
@@ -623,7 +649,7 @@ def escalate(call, event, ask, answer):
 
 
 def dispatch_direct(call, event, work):
-    """把答复里的 ``direct_work`` 交给桥：建账 + 按 owner_direct 批准 + 群里回执（不发卡）。"""
+    """把答复里的 ``direct_work`` 交给桥：建账并按 owner_direct 批准，回执附在答复里。"""
     payload = event.get('payload') if isinstance(event.get('payload'), dict) else {}
     chat_id = payload.get('chat_id')
     mid = payload.get('message_id')
@@ -790,7 +816,7 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
             # 只有群消息可以"不回"：私聊对本人沉默等于失联（见 finalize_reply 的 allow_skip）。
             allow_skip = payload.get('chat_type') == 'group'
             reply = finalize_reply(_ask(generate, payload, event, stop_event, budget),
-                                   allow_skip=allow_skip)
+                                   allow_skip=allow_skip, source=payload.get("text"))
             # 教材只从"主人的私聊判读"这一条入口学：其他来源（群里、别人、转发）一律丢弃。
             # 写教材是**长期行为污染**，比多发一句话危险得多（圆桌 P0-1）。
             if payload.get('self_intent') != 'infer':
@@ -846,7 +872,7 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
             return
         # 正文、私聊求助和台账更新一起落盘：崩溃恢复后既不会重新生成，也不会把同一个问题
         # 问两遍，更不会漏报这一步的任务状态（reply 是幂等的，重复提交只得到 duplicate）。
-        record['answer'] = reply['answer']
+        record['answer'] = reply_body(reply)
         if reply.get('skip'):
             record['skip'] = reply['skip']
         record['ask_owner'] = reply.get('ask_owner')
@@ -1047,7 +1073,8 @@ def main(build_agent, default_consumer=None, default_kind='other'):
         def call(argv, body=None):
             return command(binary, args.home, argv, body)
 
-        call(['register', '--consumer', args.consumer, '--kind', args.kind])
+        call(['register', '--consumer', args.consumer, '--kind', args.kind]
+             + (['--release', _LOADED_RELEASE] if _LOADED_RELEASE else []))
         gated = None
         while not stop_event.is_set():
             reason = runtime_gate(args.home, identity)

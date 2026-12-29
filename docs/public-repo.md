@@ -11,7 +11,6 @@
 | Tailscale 预授权 key | `~/<label>.authkey` | `tools/tailnet-new-host.py` |
 | KS 登记令牌 | 一次性文件（单次、15 分钟） | `ks-enroll-admin.py issue`（KS 主机） |
 | 应用 secret | `~/.feishu-app-secret` | 飞书开放平台 |
-| miner LLM key | `<bridge home>/miner.env` | 管理员 |
 
 `.gitignore` 已挡：`*.authkey`、`*.enroll.token`、`*apikey*.env`、`miner.env`、
 `feishu-onboard-*.zip`、`onboard.json`、`config.json`、`docs/windows-hosts.csv` 等；

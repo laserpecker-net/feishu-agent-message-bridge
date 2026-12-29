@@ -1,11 +1,20 @@
 # Windows 安装与使用指南（形态 A：WSL2 全内）
 
+公司个人助理首次安装和升级请先看[公司通道、本人授权与工作目录](docs/personal-pilot.md)。
+
+
+## 个人工作台
+
+请使用管理员提供的 Windows 发行包。先由管理员准备 WSL2、DSH、应用权限和安装环境。新机见[扫码开通、直连配置和连接故障处理](docs/managed-access.md)。本人用自己的 Windows 和 Ubuntu 账号登录，双击「打开工作台.cmd」，通过检查后启动工作台。首次启用或服务停止时确认重启，默认发行版为 Ubuntu。非默认发行版由管理员通过 `workspace.cmd -Distro <发行版名>` 指定。升级使用新版 install.cmd，保留原账号和授权。服务重启后重新打开入口。
+
+[个人连接和权限说明](docs/assistant-onboarding.md)适用于个人账号。仅在明确选择真人收发验收时，才执行后文开启回复的步骤。
+
 > **单一事实源分工**：本文件给**手工/逐步**安装与 mac↔win 差异；验收断言、症状表和退出码的权威版在
 > [dist/wsl2/README.md](dist/wsl2/README.md)（发行包手册）；裸机从零到能回复的分阶段流程在
 > [docs/onboard-windows-dsh-colleague.md](docs/onboard-windows-dsh-colleague.md)。三份重复的部分以 `dist/wsl2/README.md` 为准，
 > 改一处请顺手核对其余两处，别再各自演化。
 >
-> **只想先装前置资源**（WSL2/Ubuntu/systemd/apt 基础包/Node ≥18/lark-cli/Windows OpenSSH Server，**不装 bridge**）：
+> **只想先装前置资源**（WSL2/Ubuntu/systemd/apt 基础包/Node ≥18/lark-cli，**不装 bridge**）：
 > 跑 `prereq.cmd` 或 `install-windows.ps1 -Mode Prereq`。阶段顺序只在 [dist/wsl2/README.md](dist/wsl2/README.md) §3.3.1 定义，
 > 面向同事的通俗说明在 [docs/windows-prereq-install.md](docs/windows-prereq-install.md)。
 >
@@ -106,7 +115,7 @@ wsl -d Ubuntu -- bash -lc 'ps -p 1 -o comm=; systemctl --user show-environment >
 ```
 
 跑过 `prereq.cmd` / `-Mode Prereq` 的机器上，M1 的范围更大（该模式的 E 步已逐项断言）：除上面两行，
-还要 `lark-cli --version` 有输出、`Get-Service sshd`=Running（未加 `-SkipOpenSsh` 时）。
+还要 `lark-cli --version` 有输出、`Get-Service sshd`=Running（仅显式加 `-WithOpenSsh` 时）。
 
 盘子留 ≥5GB（Node + lark-cli + Cursor CLI + release 快照）；WSL2 磁盘文件在 `%LOCALAPPDATA%\Packages\CanonicalGroupLimited*\LocalState\ext4.vhdx`（扩盘见 `wsl --manage`，⚠需真机）。
 
@@ -154,6 +163,8 @@ TARGET_OPEN_ID=ou_上面打印的值 bash setup.sh
 1. `lark-cli auth status --json` 的输出里，`identities.user.openId` 就是（`ou_` 开头）。
 2. 它必须**等于你登录的飞书用户**——bridge 每 60 秒把 `identities.user.openId` 与 `config.json` 的 `target_open_id` 比一次，不相等就 `authenticated=false`、不回复。
 3. `TARGET_OPEN_ID` 必须是 `ou_` 开头，否则 `install.py` 直接拒绝（报错文案会重复这段说明）。
+
+回滚和角色验收见 [跨平台发布契约](CONTRACTS.md#发布回滚与体检)。系统级单元需由有权限的操作者重载。核对两个消费者在启动时上报的版本。
 
 **schema v11 → v12（2026-11-30，产物回传）：升级前必须先迁库，且不可回滚。** 新 release 打不开
 v11 库（`Store.__init__` 直接报「状态库还是 v11，代码要 v12：先跑 python3 tools/migrate-outbox-v12.py」，
@@ -563,7 +574,7 @@ DSH 扫 `.dsh\skills`（rank 400）与 `.agents\skills`（rank 500）；**`.code
 > **WSL2 终端。**
 
 ```bash
-# M4-⓪ 必须先打开自动回复：新装 config.json 里 sending_enabled=false，
+# M4-⓪ 仅本人明确授权的外发验收才打开自动回复。本机工作台验收请跳过本小节。
 #     不 resume 的话收件照收、但永远不会回——M5 就会"@ 了没反应"。
 /home/$USER/.local/bin/feishu-bridge resume
 python3 -c 'import json,os
@@ -835,7 +846,7 @@ feishu-bridge doctor --assert   # 期望 rc=0：authenticated(按 bot 判) / ing
 - 机器人应用需要在飞书开放平台开通：`im:message`、`im:message:send_as_bot`、`im:chat:readonly`；
   缺哪个 `doctor` 的 `bot_scopes` 会点名
 - sidecar 的运行依赖（`@larksuiteoapi/node-sdk`）由安装器装进
-  `<bridge home>/identity-sidecar-app/`（**幂等、跨 release 复用**）；缺 `npm` 或装失败会在
+  `current/sidecar/node_modules/`（按版本隔离）；缺 `npm` 或装失败会在
   写单元之前报错——不会出现"单元 active、进程立刻崩"的假成功
 
 ---

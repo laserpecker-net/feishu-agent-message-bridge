@@ -25,6 +25,7 @@ from bridge.store import Store  # noqa: E402
 from bridge import knowledge_miner as core  # noqa: E402
 from bridge.knowledge_miner import assign_buckets  # noqa: E402
 from bridge.knowledge_quality import apply_scores as apply_knowledge_scores  # noqa: E402
+from tests.company_double import FakeCompany, installed  # noqa: E402
 from tools import mine_teachings as miner  # noqa: E402
 from tools import review_candidates as review  # noqa: E402
 
@@ -54,6 +55,11 @@ class MiningFixture(unittest.TestCase):
         self.store = Store(self.db_path)
         self.addCleanup(self.store.close)
         self.event_ids = self.seed_events()
+        # 授权 fixture：所有矿工用例默认 authorized；拒绝路径单独把 allowed 置 False。
+        self.company = FakeCompany(permitted=True, content='[]')
+        company_context = installed(self.company)
+        company_context.__enter__()
+        self.addCleanup(company_context.__exit__, None, None, None)
 
     # -- 造数 ---------------------------------------------------------------
 
@@ -95,8 +101,7 @@ class MiningFixture(unittest.TestCase):
         return ids
 
     def mine(self, **kwargs):
-        options = dict(days=30, dry_run=False, base_url='http://llm.invalid/v1',
-                       model='fake-model', api_key='fake-key', repo=self.repo)
+        options = dict(days=30, dry_run=False, repo=self.repo)
         options.update(kwargs)
         return miner.mine(self.db_path, self.home, **options)
 
@@ -105,7 +110,7 @@ class FilterAndPipelineTests(MiningFixture):
     def fake_llm(self, evidence_id):
         calls = []
 
-        def call(base_url, api_key, model, pairs, timeout=None):
+        def call(home, pairs, timeout=None):
             calls.append(pairs)
             return [{'name': '报销审批路径',
                      'text': CANDIDATE_TEXT,
@@ -174,7 +179,7 @@ class FilterAndPipelineTests(MiningFixture):
         """模型把"报价"写进候选：候选层再扫一遍必须丢掉（不能只靠 Q&A 层）。"""
         bad = self.fake_llm(self.event_ids['normal'])
 
-        def dirty(base_url, api_key, model, pairs, timeout=None):
+        def dirty(home, pairs, timeout=None):
             return [{'name': '报价口径', 'text': '给客户的报价按底价的九折执行，不要外传。',
                      'kind': 'fact', 'expose': 'know', 'confidence': 0.9,
                      'evidence_event_ids': [self.event_ids['normal']], 'reason': 'x'}]
@@ -187,11 +192,9 @@ class FilterAndPipelineTests(MiningFixture):
         self.assertEqual(stats['dropped_candidates']['filtered'], 1)
         bad  # 保持引用，说明两种输出都覆盖了
 
-    def test_dry_run_makes_no_network_call_and_writes_nothing(self):
-        with patch.object(miner.urllib.request, 'urlopen',
-                          side_effect=AssertionError('dry-run 不许联网')) as urlopen:
-            stats, candidates = self.mine(dry_run=True, api_key=None, base_url=None)
-        self.assertEqual(urlopen.call_count, 0)
+    def test_dry_run_makes_no_model_call_and_writes_nothing(self):
+        stats, candidates = self.mine(dry_run=True)
+        self.assertEqual(self.company.complete_calls, [])
         self.assertEqual(candidates, [])
         self.assertEqual(stats['dry_run'], True)
         self.assertEqual(stats['candidates'], 0)
@@ -200,13 +203,39 @@ class FilterAndPipelineTests(MiningFixture):
         self.assertEqual(stats['skipped']['hard_secret'], 1)
         self.assertFalse((self.repo / 'var').exists(), 'dry-run 不该创建任何目录/文件')
 
-    def test_missing_key_returns_error_instead_of_calling(self):
-        with patch.object(miner.urllib.request, 'urlopen',
-                          side_effect=AssertionError('没 key 不许联网')) as urlopen:
-            stats, candidates = self.mine(api_key=None)
-        self.assertEqual(urlopen.call_count, 0)
+    def test_company_failure_is_reported_without_leaking_raw_error(self):
+        self.company.error = ValueError('模型未配置：请让管理员在 company 侧启用 mining')
+        stats, candidates = self.mine()
         self.assertEqual(candidates, [])
-        self.assertIn('MINER_LLM_KEY', stats['error'])
+        self.assertEqual(stats['state'], 'error')
+        self.assertIn('模型未配置', stats['error'])
+        self.assertEqual(len(self.company.complete_calls), 1)
+        self.assertEqual(self.company.complete_calls[0]['purpose'], 'mining')
+
+    def test_unauthorized_does_not_scan_or_call_model(self):
+        self.company.allowed = False
+        stats, candidates = self.mine()
+        self.assertEqual(stats['state'], 'unauthorized')
+        self.assertEqual(stats['scanned'], 0)
+        self.assertEqual(candidates, [])
+        self.assertEqual(self.company.complete_calls, [])
+        self.assertIn('未授权', stats['error'])
+        self.assertIn((str(self.home), 'mining'), self.company.permitted_calls)
+
+    def test_mine_routes_through_company_complete_with_mining_purpose(self):
+        self.company.content = json.dumps([{
+            'name': '报销审批路径', 'text': CANDIDATE_TEXT, 'kind': 'pointer',
+            'expose': 'know', 'confidence': 0.8,
+            'evidence_event_ids': [self.event_ids['normal']], 'reason': '流程可复用'}], ensure_ascii=False)
+        stats, candidates = self.mine()
+        self.assertEqual(stats['state'], 'ok')
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(len(self.company.complete_calls), 1)
+        call = self.company.complete_calls[0]
+        self.assertEqual(call['purpose'], 'mining')
+        self.assertEqual(call['home'], str(self.home))
+        self.assertEqual(call['messages'][0]['role'], 'system')
+        self.assertIn('event_id', call['messages'][1]['content'])
 
     def test_owner_group_question_is_skipped_unless_include_group(self):
         self.add_event('om_owner_group', '群里问一下这个流程该找谁审批', sender=OWNER,
@@ -218,7 +247,7 @@ class FilterAndPipelineTests(MiningFixture):
         self.assertEqual(stats2['eligible_pairs'], 2)
 
     def test_llm_output_without_evidence_is_dropped(self):
-        def no_evidence(base_url, api_key, model, pairs, timeout=None):
+        def no_evidence(home, pairs, timeout=None):
             return [{'name': '报销流程', 'text': CANDIDATE_TEXT, 'kind': 'pointer',
                      'expose': 'know', 'confidence': 0.8,
                      'evidence_event_ids': [999999], 'reason': '编的'}]
@@ -529,51 +558,47 @@ class ReviewFileSelectionTests(unittest.TestCase):
         self.assertIsNone(calls[0]['source']['quality']['roi'])
 
 
-class MinerEnvFileTests(unittest.TestCase):
-    """miner.env：凭证放 0600 文件、工具自己读；已有环境变量优先、权限太宽拒载。"""
+class CompanyChannelTests(unittest.TestCase):
+    """模型通道只剩 company.complete：不接受任意 base/key，未知 purpose 直接拒绝。"""
 
-    def _write(self, text, mode=0o600):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        path = Path(folder.name) / 'miner.env'
-        path.write_text(text, encoding='utf-8')
-        path.chmod(mode)
-        return path
-
-    def test_reads_key_value_pairs_and_skips_comments_and_export(self):
+    def test_complete_rejects_unknown_purpose_before_calling_company(self):
         from bridge import knowledge_miner as km
-        path = self._write('# 注释\n'
-                           'export MINER_LLM_BASE=https://api.deepseek.com\n'
-                           'MINER_LLM_MODEL="deepseek-chat"\n'
-                           '\n'
-                           'MINER_LLM_KEY=\'sk-test\'\n')
-        env = {}
-        injected = km.load_env_file(path, env)
-        self.assertEqual(injected, ['MINER_LLM_BASE', 'MINER_LLM_MODEL', 'MINER_LLM_KEY'])
-        self.assertEqual(env['MINER_LLM_MODEL'], 'deepseek-chat', '引号只剥一层')
-        self.assertEqual(env['MINER_LLM_KEY'], 'sk-test')
+        with tempfile.TemporaryDirectory() as folder:
+            fake = FakeCompany()
+            with installed(fake):
+                with self.assertRaises(ValueError):
+                    km.complete(folder, 'import', [{'role': 'user', 'content': 'x'}])
+        self.assertEqual(fake.complete_calls, [])
 
-    def test_existing_environment_wins(self):
-        from bridge import knowledge_miner as km
-        path = self._write('MINER_LLM_MODEL=from-file\n')
-        env = {'MINER_LLM_MODEL': 'from-shell'}
-        km.load_env_file(path, env)
-        self.assertEqual(env['MINER_LLM_MODEL'], 'from-shell')
+    def test_cli_has_no_base_url_or_key_flags(self):
+        from tools import mine_teachings as cli
+        for flag in ('--base-url', '--api-key-env', '--model'):
+            with self.assertRaises(SystemExit):
+                cli.parse_args([flag, 'x'])
 
-    def test_loose_permissions_are_refused(self):
+    def test_mine_signature_has_no_credential_or_endpoint_parameters(self):
+        import inspect
         from bridge import knowledge_miner as km
-        path = self._write('MINER_LLM_KEY=sk-test\n', mode=0o644)
-        with self.assertRaises(RuntimeError) as caught:
-            km.load_env_file(path, {})
-        self.assertIn('chmod 600', str(caught.exception))
+        parameters = set(inspect.signature(km.mine).parameters)
+        self.assertFalse(parameters & {'base_url', 'api_key', 'model'})
 
-    def test_missing_file_is_a_no_op(self):
+    def test_permitted_fails_closed_without_company_module(self):
+        import bridge
+        import sys
         from bridge import knowledge_miner as km
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        env = {}
-        self.assertEqual(km.load_env_file(Path(folder.name) / 'nope.env', env), [])
-        self.assertEqual(env, {})
+        with tempfile.TemporaryDirectory() as folder:
+            old_module = sys.modules.pop('bridge.company', None)
+            old_attr = getattr(bridge, 'company', None)
+            had_attr = hasattr(bridge, 'company')
+            if had_attr:
+                delattr(bridge, 'company')
+            try:
+                self.assertFalse(km.permitted(folder, 'mining'))
+            finally:
+                if old_module is not None:
+                    sys.modules['bridge.company'] = old_module
+                if had_attr:
+                    bridge.company = old_attr
 
 
 class CandidateMergeTests(unittest.TestCase):

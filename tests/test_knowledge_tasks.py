@@ -7,6 +7,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from bridge import knowledge_extract, knowledge_tasks
+from tests.company_double import FakeCompany, installed
+
+
+@pytest.fixture(autouse=True)
+def company():
+    fake = FakeCompany(permitted=True)
+    with installed(fake):
+        yield fake
 
 
 class FakeConsole:
@@ -62,10 +70,11 @@ def console():
     fake.close()
 
 
-def make_home(tmp_path, console, tasks):
+def make_home(tmp_path, console, tasks, *, enabled=True):
     console.tasks = tasks
     config = {'target_open_id': 'ou_test', 'knowledge': {
-        'label': 'test-mac', 'console': {'enabled': True, 'host': '127.0.0.1', 'port': console.port}}}
+        'label': 'test-mac', 'console': {'enabled': enabled, 'host': '127.0.0.1',
+                                         'port': console.port}}}
     (tmp_path / 'config.json').write_text(json.dumps(config), encoding='utf-8')
     return tmp_path
 
@@ -221,3 +230,103 @@ def test_digest_reports_empty_model_output():
 def tmp_path_unused():
     import tempfile
     return tempfile.mkdtemp(prefix='kbdigest-')
+
+
+def test_run_once_refuses_without_digest_permission(tmp_path, console, company):
+    home = make_home(tmp_path, console, [
+        {'id': 't-denied', 'url': 'https://example.com/d', 'url_kind': 'web',
+         'state': 'waiting_machine'}])
+    company.allowed = False
+    report = knowledge_tasks.run_once(
+        home, fetcher=lambda url, kind: (_ for _ in ()).throw(AssertionError('不许抓链接')))
+    assert report['ok'] is True, '授权关闭是正常停用，不是 service 健康错误'
+    assert report['skipped'] == 'disabled' and report['authorized'] is False
+    assert console.requests == [], '未授权不许拉任务/上报'
+    assert (str(home), 'digest') in company.permitted_calls
+
+
+def test_digest_routes_through_company_complete_with_digest_purpose(tmp_path, console, company):
+    from bridge import knowledge_digest
+    home = make_home(tmp_path, console, [])
+    company.content = json.dumps([
+        {'name': '核心结论', 'kind': 'lesson', 'expose': 'say', 'text': '一条可独立成立的结论。'}])
+    candidates = knowledge_digest.digest(home, 'https://example.com/x', '文章全文', title='标题')
+    assert len(candidates) == 1 and candidates[0]['source']['origin'] == 'link-task'
+    assert len(company.complete_calls) == 1
+    call = company.complete_calls[0]
+    assert call['purpose'] == 'digest'
+    assert call['home'] == str(home)
+    assert call['messages'][0]['role'] == 'system'
+
+
+def test_digest_unauthorized_is_refused_before_reading_text(tmp_path, console, company):
+    from bridge import knowledge_digest
+    home = make_home(tmp_path, console, [])
+    company.allowed = False
+    with pytest.raises(knowledge_digest.DigestError) as caught:
+        knowledge_digest.digest(home, 'https://example.com/x', '文章全文')
+    assert '未授权' in str(caught.value)
+    assert company.complete_calls == []
+
+
+def test_digest_works_when_mining_is_disabled(tmp_path, console, company):
+    """mining 开关关闭只影响自动挖掘，已授权的 digest 链接任务照常执行。"""
+    home = make_home(tmp_path, console, [
+        {'id': 't-digest', 'url': 'https://example.com/e', 'url_kind': 'web',
+         'state': 'waiting_machine'}])
+
+    def fake_digest(home_dir, url, text, title=''):
+        return [{'text': '一条链接提炼结论。', 'name': '链接结论', 'kind': 'fact',
+                 'expose': 'say', 'source': {'origin': 'link-task', 'url': url}}]
+
+    report = knowledge_tasks.run_once(home, fetcher=lambda url, kind: ('正文', ''),
+                                      digest_fn=fake_digest)
+    assert report['ok'] is True and report['items'] == 1
+    assert ('digest' in [purpose for _home, purpose in company.permitted_calls])
+
+
+def test_disabled_switch_is_normal_disabled_even_without_permission(tmp_path, console, company):
+    """开关关掉时就是 disabled：不走授权判定，也不让 service 记成持续错误。"""
+    home = make_home(tmp_path, console, [
+        {'id': 't-off', 'url': 'https://example.com/x', 'url_kind': 'web'}], enabled=False)
+    company.allowed = False
+    report = knowledge_tasks.run_once(home, fetcher=lambda url, kind: ('正文', ''))
+    assert report == {'ok': True, 'tasks': 0, 'items': 0, 'failed': 0, 'skipped': 'disabled'}
+    assert console.requests == []
+    assert company.permitted_calls == []
+
+
+def test_rechecks_digest_permission_before_reporting_candidates(tmp_path, console, company):
+    """digest 期间被撤权：候选不上报，任务保持未完成，整体仍是正常 disabled。"""
+    home = make_home(tmp_path, console, [
+        {'id': 't-revoke', 'url': 'https://example.com/r', 'url_kind': 'web'}])
+
+    def revoking_digest(home_dir, url, text, title=''):
+        company.allowed = False
+        return [{'text': '撤权窗口内提炼出的结论。', 'name': '撤权结论', 'kind': 'fact',
+                 'expose': 'say', 'source': {'origin': 'link-task', 'url': url}}]
+
+    report = knowledge_tasks.run_once(home, fetcher=lambda url, kind: ('正文', ''),
+                                      digest_fn=revoking_digest)
+    assert report['ok'] is True and report['skipped'] == 'disabled'
+    assert report['authorized'] is False
+    assert [row for row in console.requests if row[1] == '/v1/report'] == []
+    assert console.requests[-1][1] == '/v1/tasks/t-revoke/status'
+    assert console.requests[-1][2]['state'] == 'running'
+
+
+def test_network_failure_is_reported_without_url_or_secret(tmp_path, console):
+    """抓取时的网络异常只回类型名，不把 URL/查询串/凭据回显到控制台。"""
+    home = make_home(tmp_path, console, [
+        {'id': 't-net', 'url': 'https://example.com/x?token=sk-live-secret',
+         'url_kind': 'web'}])
+
+    def failing(url, kind):
+        raise OSError('cannot connect to %s' % url)
+
+    report = knowledge_tasks.run_once(home, fetcher=failing)
+    assert report['failed'] == 1
+    posts = [row for row in console.requests if row[0] == 'POST']
+    assert posts[-1][2]['state'] == 'failed'
+    assert posts[-1][2]['error'] == '网络异常（OSError）'
+    assert 'sk-live-secret' not in json.dumps(posts[-1][2], ensure_ascii=False)

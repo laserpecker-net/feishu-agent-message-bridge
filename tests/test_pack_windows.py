@@ -103,21 +103,16 @@ def test_pack_refuses_a_verifier_that_hardcodes_the_worker_list():
     否则这个缺陷会跟着每个 release 重新长出来。
     """
     assert 'WORKER_NAMES' in PACK_WINDOWS
-    assert "('collector', 'details', 'sender')" in PACK_WINDOWS   # 只允许作为"写死名单"的禁止模式出现
+    assert "('collector', 'details', 'sender', 'knowledge')" in PACK_WINDOWS   # 只允许作为"写死名单"的禁止模式出现
     verifier = (ROOT / 'dist' / 'wsl2' / 'wsl' / 'verify.sh').read_text()
-    assert "('collector', 'details', 'sender')" not in verifier
+    assert "('collector', 'details', 'sender', 'knowledge')" not in verifier
 
 
-def test_check_mode_answers_sending_enabled_the_same_way_verify_does():
-    """同一事实两条通道只能一个结论：verify.sh 判 bad，`-Mode Check` 就不能只 Write-Warn。
-
-    2026-11-05 清单 §10-②：新装默认 `sending_enabled=false`，F 阶段会红（rc=3），
-    而 `-Mode Check` 只警告 —— 同一台机器两条通道两个结论。
-    """
-    installer = (ROOT / 'dist' / 'wsl2' / 'install-windows.ps1').read_text(encoding='utf-8-sig')
-    assert '已安装但没 resume' in installer
-    assert '已安装但处于暂停' not in installer
-    # 该分支必须计为 problem（Write-Err 后面紧跟 $problems++）
-    start = installer.index('已安装但没 resume')
-    tail = installer[start:start + 400]
-    assert '$problems++' in tail
+def test_check_mode_distinguishes_local_use_and_missing_permission_state():
+    installer = (ROOT / 'dist/wsl2/install-windows.ps1').read_text(encoding='utf-8-sig')
+    verify = (ROOT / 'dist/wsl2/wsl/verify.sh').read_text()
+    assert "False) emit sending_enabled local-only" in verify
+    assert "*) bad sending_enabled missing" in verify
+    assert "$verdict -eq 'local-only'" in installer
+    assert '已安装但没 resume' not in installer
+    assert 'workspace.cmd' in (ROOT / 'dist/wsl2/pack-windows.sh').read_text()

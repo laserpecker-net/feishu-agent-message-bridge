@@ -140,6 +140,13 @@ class DshConsumerTests(unittest.TestCase):
         self.assertNotIn('test-key-value', result.stdout + result.stderr)
         self.assertFalse(self.home.exists())
 
+    def test_replier_passes_pinned_model_to_actual_cli(self):
+        code = 'assert "model: deepseek-v4-pro" in open(sys.argv[sys.argv.index("--patch")+1]).read()\n'
+        with self.fake_cli(code + self.success()), mock.patch(
+                "bridge.desk_models.selected", return_value=("deepseek-official", "deepseek-v4-pro")) as selected:
+            self.assertEqual(self.run_agent(), "989")
+            self.assertEqual(selected.call_args.args[:2], (self.home, "replier"))
+
     def test_stdin_private_fresh_cwd_and_terminal_json(self):
         code = ('prompt=sys.stdin.read()\n'
                 'assert "private question" in prompt\n'

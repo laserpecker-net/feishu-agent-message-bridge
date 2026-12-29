@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  离线安装包 STEP 01：装前置环境（WSL2 + Ubuntu + systemd + Node + lark-cli + Windows OpenSSH Server）。
+  离线安装包 STEP 01：装前置环境（WSL2 + Ubuntu + systemd + Node + lark-cli + 可选 Windows OpenSSH Server）。
 
 .DESCRIPTION
   这是「装」的那一步，对应仓库安装器的 -Mode Prereq。本脚本**不重写安装逻辑**：
@@ -23,8 +23,8 @@
 .PARAMETER DistroRoot
   离线导入发行版的落盘目录，默认 <系统盘>:\WSL\<Distro>。必须是本地盘（不能是 \\ 开头的共享路径）。
 
-.PARAMETER SkipOpenSsh
-  不装 Windows OpenSSH Server（你另有远程通道时用）。
+.PARAMETER WithOpenSsh
+  显式选用 Windows OpenSSH Server，默认不安装。
 
 .PARAMETER AllowLanSsh
   装 OpenSSH 时防火墙额外放行本机所在局域网（默认只放行 Tailscale 网段）。
@@ -39,7 +39,7 @@
 param(
     [string]$Distro = 'Ubuntu',
     [string]$DistroRoot = '',
-    [switch]$SkipOpenSsh,
+    [switch]$WithOpenSsh,
     [switch]$AllowLanSsh,
     [switch]$SkipHash,
     [string]$PayloadDir = ''
@@ -97,7 +97,7 @@ if ($isUnc) {
     exit 2
 }
 if (-not (Test-Administrator)) {
-    Write-Fail '不是管理员：请右键 -> 以管理员身份运行（要装 WSL 与 sshd，必须要管理员）。'
+    Write-Fail '不是管理员：请右键 -> 以管理员身份运行（要装 WSL，必须要管理员）。'
     exit 1
 }
 foreach ($required in @($Installer, $Preflight, (Join-Path $PackageRoot 'payload\ubuntu\noble-wsl-amd64.wsl'))) {
@@ -151,14 +151,14 @@ Write-Host '  将要发生（按依赖顺序，已完成的步骤会跳过）：
 Write-Host '    A 环境   ：Windows 版本/WSL2/发行版/普通用户/systemd'
 Write-Host '    B 代码   ：把 repo\ 复制进 WSL2 的 ext4 家目录'
 Write-Host '    C 依赖   ：apt 基础包 -> Node >=18 -> lark-cli（有载荷就不联网）'
-Write-Host '    D OpenSSH：Windows OpenSSH Server（不想开就加 -SkipOpenSsh）'
+Write-Host '    D OpenSSH：Windows OpenSSH Server（默认关闭，需要时由管理员明确选用）'
 Write-Host '    E 体检   ：逐项断言，任一不过就退出码 7'
 Write-Host ''
 # 参数用**哈希表**（具名 splat），不是数组：PS 5.1 里数组 splat `@('-Mode','Prereq')` 是按位置传参，
 # '-Mode' 会被当成 $Mode 的值 → "The argument "-Mode" does not belong to the set …"，安装器一行都没跑（真机踩过）。
 $installerArgs = @{ Mode = 'Prereq'; Distro = $Distro; PayloadDir = $PayloadDir; NoElevate = $true }
 if ($DistroRoot) { $installerArgs['DistroRoot'] = $DistroRoot }
-if ($SkipOpenSsh) { $installerArgs['SkipOpenSsh'] = $true }
+if ($WithOpenSsh) { $installerArgs['WithOpenSsh'] = $true }
 if ($AllowLanSsh) { $installerArgs['AllowLanSsh'] = $true }
 Write-Host ("  安装器参数：{0}" -f (($installerArgs.GetEnumerator() | Sort-Object Key | ForEach-Object { '-{0} {1}' -f $_.Key, $_.Value }) -join ' ')) -ForegroundColor DarkGray
 Write-Host ''

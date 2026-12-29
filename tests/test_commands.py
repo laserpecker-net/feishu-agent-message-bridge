@@ -246,7 +246,7 @@ class DeliveryTests(unittest.TestCase):
         self.addCleanup(service.store.close)
         deliver(service, [message('下班', mid='om_down')])
         self.assertTrue(hold.read_state(service.home).get('active'))
-        self.assertIn('已下班', hold.read_state(service.home) and bodies(service, 'om_down')[0])
+        self.assertIn('已下班', service.transport.sent[0][1])
         self.assertIn('我已下班', service.status_line(time.time()))
         service.run_command('release', None, SELF_CHAT, 'om_up', time.time() + 1)
         self.assertFalse(hold.read_state(service.home).get('active'))
@@ -525,7 +525,7 @@ class KnowledgeListCommandTests(unittest.TestCase):
         return mock.patch('bridge.shared_teach.list_teachings', return_value=result)
 
     def test_it_lists_entries_with_source_titles(self):
-        items = [{'id': 'k-1', 'kind': 'fact', 'text': '搜索联想规则：空输入不联想',
+        items = [{'id': 'k-1', 'kind': 'fact', 'expose': 'say', 'text': '搜索联想规则：空输入不联想',
                   'source': {'title': '搜索联想规则'}},
                  {'id': 'k-2', 'kind': 'lesson', 'text': '别改数字', 'source': {}}]
         with self.fake_list(items, has_more=True):
@@ -588,6 +588,29 @@ class CancelAndProgressTests(unittest.TestCase):
         self.service.store.set_task_state(self.task['id'], 'done', self.now)
         self.service.run_command('cancel', str(self.number), SELF_CHAT, 'om_c3', self.now)
         self.assertIn('已经结束了', self.bodies()[-1])
+
+    def test_progress_shows_queue_before_worker_claim(self):
+        self.service.store.approve_task(self.task['id'], approval_mid='om_go', approval_kind='panel',
+                                        hints_text='', needs=['local-files'], now=self.now)
+        body = self.service._card_progress(str(self.number), self.now)
+        self.assertIn('排队中', body)
+        self.assertNotIn('执行中', body)
+
+    def test_progress_reports_sent_and_missing_files_without_cutting_an_amount(self):
+        from unittest.mock import patch
+        title = '核对 A 店和 B 店当天退单及物流明细，生成对账凭证文件及销售明细表，合计 169 元'
+        task = dict(self.task, title=title, state='done', artifacts=[{'path':'a.csv'}],
+                    steps=[{'note':'结论：done。反复列出很长的表格'}])
+        info = {'delivery':{'sent'}, 'files_queued':1}
+        with patch.object(self.service.store, 'work_progress', return_value=info):
+            sent = self.service._render_progress([task], self.now)
+            self.assertIn(title, sent)
+            self.assertIn('结果已发送，含 1 个附件', sent)
+            self.assertNotIn('很长的表格', sent)
+            info['files_queued'] = 0
+            self.assertIn('1 个文件未排队回传', self.service._render_progress([task], self.now))
+            info['delivery'] = {'sent', 'needs_attention'}
+            self.assertIn('需核实', self.service._render_progress([task], self.now))
 
     def test_progress_lists_active_cards_with_numbers(self):
         self.service.run_command('progress', None, SELF_CHAT, 'om_p1', self.now)

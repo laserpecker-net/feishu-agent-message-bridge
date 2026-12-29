@@ -58,7 +58,8 @@ function badge(value, label, extraClass) {
 function ksBadge(link) {
   if (!link) return '';
   if (link.state === 'ok') return '已共享';
-  if (link.state === 'failed') return '投递失败';
+  if (link.state === 'revoking') return '撤回中，等待团队库确认';
+  if (link.state === 'failed') return '同步失败，需核实团队副本';
   return '同步中';
 }
 
@@ -128,13 +129,8 @@ function renderItems() {
     row.appendChild(state);
 
     const ks = document.createElement('td');
-    ks.textContent = '';
+    ks.textContent = item.ks_state ? ksBadge({ state: item.ks_state }) : '';
     row.appendChild(ks);
-    if (item.state === 'shared') {
-      api('/api/items/' + encodeURIComponent(item.id)).then((detail) => {
-        if (detail.ks_link) ks.textContent = ksBadge(detail.ks_link);
-      }).catch(() => {});
-    }
 
     row.addEventListener('click', () => openDetail(item.id));
     body.appendChild(row);

@@ -185,14 +185,9 @@ echo '<open_id> <label> <姓名>' >> /etc/feishu-knowledge/allowed-open-ids
 systemctl restart ks-tailnet-guard && systemctl reload io.feishu-agent.knowledge
 ```
 
-## 6.6 miner 凭证（本地挖掘用的 LLM key）
+## 6.6 公司模型通道
 
-- 载体：`<bridge home>/miner.env`（**0600**，`KEY=VALUE`）：`MINER_LLM_BASE` / `MINER_LLM_MODEL` / `MINER_LLM_KEY`；
-- **现行策略**：研发机**复用 owner（mac）上的同一把 DeepSeek key**——owner 统一管理，换 key 时两台一起换；
-- 不进 shell profile、不进 git、不进 systemd 单元；`tools/mine_teachings.py` 启动时自动加载
-  （进程里已有的同名环境变量优先；文件权限 >0600 拒绝加载）；
-- 以后若要"一机一键"：只替换那台机 `miner.env` 里的 `MINER_LLM_KEY`，代码不动。
-- 真值清单见 [local-only.md](local-only.md)。
+提炼与回复共用[本人受管配置](personal-pilot.md)。禁止跨设备复制凭据。
 
 ## 7. 回滚
 

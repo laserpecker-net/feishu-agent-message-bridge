@@ -5,7 +5,9 @@
 //
 // 为什么是长连接而不是 webhook：webhook 要求一个公网可达的 HTTPS 入口（域名+证书+签名校验），
 // 而长连接不需要任何入站端口，家用/办公内网的机器也能用（见设计稿 §2）。
-import { readFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import https from 'node:https';
 import { createRequire } from 'node:module';
@@ -118,6 +120,14 @@ async function main() {
 
   const wsClient = new sdk.WSClient({ appId: APP_ID, appSecret: APP_SECRET });
   await wsClient.start({ eventDispatcher: dispatcher });
+  if (TOKEN_FILE) {
+    const release = dirname(dirname(fileURLToPath(import.meta.url)));
+    const target = join(dirname(TOKEN_FILE), 'identity-sidecar-runtime.json');
+    const temp = target + '.' + process.pid;
+    writeFileSync(temp, JSON.stringify({ pid: process.pid, running_release: basename(release),
+      started_at: Date.now() / 1000 }), { mode: 0o600 });
+    renameSync(temp, target);
+  }
   log('info', 'websocket long connection started');
 
   const shutdown = () => {

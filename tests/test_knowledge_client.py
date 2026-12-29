@@ -214,6 +214,17 @@ def test_body_over_limit_is_not_sent(ks, home):
     assert ks.requests == []
 
 
+def test_response_over_limit_degrades_without_reading_it_all(ks, home):
+    """响应体上限 4 MiB：超了按坏响应降级，不能把整段读进内存。"""
+    oversized = b'x' * (shared_teach.MAX_RESPONSE_BYTES + 1)
+    ks.respond_with(Response(status=200, raw_body=oversized))
+    result = shared_teach.fetch_remote(home, items('evt-0001'))
+    assert result['state'] == 'degraded'
+    assert result['error_code'] == 'too_large'
+    assert result['counts_failure'] is True
+    assert result['results'] == {}
+
+
 # ---------------------------------------------------------------------------
 # 故障矩阵（PROTOCOL §3）
 # ---------------------------------------------------------------------------

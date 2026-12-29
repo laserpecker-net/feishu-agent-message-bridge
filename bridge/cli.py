@@ -365,10 +365,10 @@ def _installed_releases(home):
 
 
 def _rollback(home, argv):
-    """把 current 切回一个已安装的旧 release；切完需要 restart 才真正生效。"""
+    """把 current 切回一个已安装的旧 release；在已托管的安装中重载并核验实际版本。"""
     parser = argparse.ArgumentParser(
         prog='feishu-bridge rollback',
-        description='切回旧 release（只改 current 与 installation.json）。旧 release 必须能读当前 schema：'
+        description='切回旧 release（切换并核对已托管进程）。旧 release 必须能读当前 schema：'
                     '升级会就地迁移 state.sqlite3 且没有 down 脚本，跨 schema 回滚要先退库'
                     '（docs/ops-remote-manage.md §4）')
     parser.add_argument('--to', metavar='RELEASE_ID', help='目标 release id；默认取最近安装的另一个 release')
@@ -390,9 +390,20 @@ def _rollback(home, argv):
     release = home / 'releases' / target
     if not release.is_dir():
         raise SystemExit('release 不存在：%s；用 feishu-bridge rollback --list 看可用版本' % release)
-    digest = brelease.release_id(release)
+    if release.is_symlink():
+        raise SystemExit('拒绝切换到符号链接版本目录')
+    try:
+        digest = brelease.release_id(release)
+    except (OSError, ValueError) as error:
+        raise SystemExit('无法校验目标版本：%s' % error)
     if digest != target:
         raise SystemExit('release %s 内容损坏（digest=%s），拒绝切换' % (target, digest))
+    before = _read_json(home / 'installation.json')
+    if before.get('agentkit') and not (release / 'agentkit-consumer.py').is_file():
+        raise SystemExit('目标版本缺少已安装的 AgentKit，不能回滚')
+    if (before.get('identity') or {}).get('mode') == 'bot':
+        if not (release / 'sidecar/node_modules/@larksuiteoapi/node-sdk').is_dir():
+            raise SystemExit('目标版本未准备机器人侧车依赖，请先用相应源码重新安装')
     _require_schema_compatible(home, release, target)
     with _cli_lock(home):
         temp = home / 'current.new'
@@ -405,14 +416,91 @@ def _rollback(home, argv):
         receipt.update(release_id=target, rolled_back_at=int(time.time()), rolled_back_from=current,
                        source_sha256=brelease.release_digest(release),
                        files=brelease.file_hashes(brelease.runtime_files(release), root=release))
+        if receipt.get('agentkit'):
+            receipt['agentkit'].update(release=str(release), release_files={
+                k: v for k, v in receipt['files'].items() if k.startswith('agentkit/') or k in brelease.AGENTKIT_FILES})
+        receipt['consumer_files'] = {k: v for k, v in receipt['files'].items() if k in brelease.CONSUMER_FILES}
         _atomic_json(receipt_path, receipt)
-    reloaded = _reload_consumers()
-    print(json.dumps({'ok': True, 'from': current, 'to': target,
-                      'consumers_reloaded': reloaded,
-                      'note': '切回旧 release 后必须 feishu-bridge restart 才生效；'
-                              '消费者已按需重载（它们 import 时定死 release）。'
-                              '旧 release 必须与当前 schema 兼容'},
+        config = _read_json(home / 'config.json')
+        if config:
+            _atomic_json(home / 'config.json', dict(config, release_id=target))
+        activation = _activate_rollback(home, receipt)
+    ok = activation['ok']
+    note = ('托管进程已确认目标版本，请运行 doctor --assert。' if ok else
+            'current 已切换，激活尚未确认。核对原作用域、托管权限和单元后重新运行 rollback --to '
+            + target + '，再运行 doctor --assert。')
+    print(json.dumps(dict(activation, **{'from': current, 'to': target, 'note': note}),
                      ensure_ascii=False, indent=2))
+    if not ok:
+        raise SystemExit(3)
+
+
+_BOT_RUNTIME = {'io.feishu-agent.ingest-gateway': 'ingest-gateway-runtime.json',
+                host.IDENTITY_SIDECAR_LABEL: 'identity-sidecar-runtime.json'}
+
+
+def _bot_loaded(home, label, pid, target, since=0):
+    data = _read_json(Path(home) / _BOT_RUNTIME[label])
+    return bool(pid and data.get('pid') == pid and data.get('running_release') == target
+                and (data.get('started_at') or 0) >= since)
+
+
+def _activate_rollback(home, receipt, timeout=45):
+    """只操作属于该安装目录的托管单元。核验本次启动后的心跳和登记。"""
+    from . import consumerctl
+    result = {'ok': False, 'consumers_reloaded': []}
+    target = receipt['release_id']
+    unit = receipt.get('plist') or receipt.get('service_unit') or ''
+    system = receipt.get('service_scope') == 'system'
+    expected = (Path('/etc/systemd/system') / (LABEL + '.service')
+                if system else host.service_path(LABEL))
+    if (not unit or Path(unit) != expected or receipt.get('label') != LABEL
+            or Path(receipt.get('home') or '').resolve() != home.resolve()):
+        return dict(result, error='未能确认该目录的托管单元，未操作宿主服务')
+    try:
+        previous = host.service_state(LABEL)
+        if not previous.get('loaded') or (system and previous.get('scope') != 'system'):
+            return dict(result, error='原作用域的桥未加载，未启动其他单元')
+        started = time.time()
+        bridge = host.reload_service(LABEL, expected, scope=previous.get('scope'))
+        result['bridge'] = bridge
+        if not bridge['ok']:
+            return result
+        units = result['consumers_reloaded'] = _reload_consumers(receipt)
+        if any(not row['ok'] for row in units):
+            return result
+        managed = consumerctl.managed_roles(receipt)
+        names = {CONSUMER_LABELS[0]: ('replier', managed.get('replier') or 'dsh-main'),
+                 CONSUMER_LABELS[1]: ('worker', managed.get('worker') or 'dsh-worker'),
+                 CONSUMER_LABELS[2]: ('replier', (receipt.get('agentkit') or {}).get('consumer'))}
+        deadline = time.monotonic() + timeout
+        while True:
+            state = _read_json(home / 'status.json')
+            fresh = (state.get('running_release') == target
+                     and state.get('pid') == bridge['pid']
+                     and (state.get('heartbeat_at') or 0) >= started)
+            rows = consumerctl.live_consumers(home)
+            missing = []
+            for unit in units:
+                if unit['label'] in _BOT_RUNTIME:
+                    if not _bot_loaded(home, unit['label'], unit['pid'], target, started):
+                        missing.append(unit['label'])
+                    continue
+                role, name = names[unit['label']]
+                if not any(r['consumer'] == name and r['role'] == role and r['running_release'] == target
+                           and r['last_seen_at'] >= started for r in rows):
+                    missing.append(name or unit['label'])
+            if fresh and not missing:
+                for row in [dict(bridge, label=LABEL)] + units:
+                    if host.service_state(row['label']).get('pid') != row['pid']:
+                        return dict(result, error='激活期间进程退出或已更换 ' + row['label'])
+                return dict(result, ok=True, running_release=target)
+            if time.monotonic() >= deadline:
+                return dict(result, error='未收到目标版本的新心跳或登记', bridge_ready=fresh,
+                            missing_consumers=missing)
+            time.sleep(0.5)
+    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as error:
+        return dict(result, error=str(error)[:200])
 
 
 def _release_schema_version(release):
@@ -462,37 +550,32 @@ CONSUMER_LABELS = ('io.feishu-agent.dsh-consumer', 'io.feishu-agent.dsh-worker',
                    'io.feishu-agent.agentkit-consumer')
 
 
-def _reload_consumers():
-    """回滚后重载消费者：它们在 import 时把 release 定死，只切 current 不会换代码。
-
-    不重载的后果是"桥在旧 release、回复端在新 release"（两端答案不同），
-    若同时按文档退库到旧 schema，新代码的消费者会撞上界门禁反复重启（2026-11-30 圆桌 P1）。
-    只重载**当前已加载**的单元；没装的自然跳过。
-    """
-    from . import host as host_module
+def _reload_consumers(receipt=None):
+    """跟随实际托管作用域重读单元。未安装的可选角色跳过，探测和重载失败显式上报。"""
+    from . import host
+    receipt = receipt or {}
+    from .consumerctl import managed_roles
+    required = {label for label, role in zip(CONSUMER_LABELS, ('replier', 'worker'))
+                if role in managed_roles(receipt)}
+    labels = CONSUMER_LABELS
+    if (receipt.get('identity') or {}).get('mode') == 'bot':
+        bot_units = tuple(_BOT_RUNTIME)
+        labels += bot_units
+        required.update(bot_units)
     reloaded = []
-    for label in CONSUMER_LABELS:
+    for label in labels:
         try:
-            state = host_module.service_state(label)
-        except Exception:  # noqa: BLE001 - 查询失败按"没装"处理
-            continue
-        if not state.get('loaded'):
-            continue
-        try:
-            unit = host_module.service_path(label)
-            if host_module.is_macos():
-                done = subprocess.run(['/bin/launchctl', 'kickstart', '-k',
-                                       'gui/%s/%s' % (os.getuid(), label)],
-                                      capture_output=True, text=True, timeout=60)
-                ok = done.returncode == 0
-            else:
-                done = subprocess.run(['systemctl', '--user', 'restart', label],
-                                      capture_output=True, text=True, timeout=60)
-                ok = done.returncode == 0
-            reloaded.append({'label': label, 'ok': ok,
-                             'error': None if ok else ((done.stderr or '').strip()[:200])})
-        except Exception as error:  # noqa: BLE001 - 重载失败要报出来，但不阻塞回滚结果
-            reloaded.append({'label': label, 'ok': False, 'error': type(error).__name__})
+            state = host.service_state(label)
+            if state.get('error'):
+                raise RuntimeError(state['error'])
+            if not state.get('loaded'):
+                if label in required:
+                    raise RuntimeError('安装回执要求的单元未加载')
+                continue
+            result = host.reload_service(label, host.service_path(label), scope=state.get('scope'))
+            reloaded.append(dict(result, label=label))
+        except Exception as error:
+            reloaded.append({'label': label, 'ok': False, 'error': str(error)[:200]})
     return reloaded
 
 
@@ -526,7 +609,7 @@ def _print_status(home):
     healthy = bool(data['process_running'] and data.get('authenticated')
                    and now - (data.get('last_search_at') or 0) < 120)
     # 挂起是有意为之：收件"不健康"是预期，mode=held 才是正确读法。
-    data['receiving_healthy'] = bool(healthy and data['mode'] != 'held'
+    data['receiving_healthy'] = bool(healthy and data['mode'] == 'running'
                                      and (lag is None or lag < COLLECTOR_LAG_LIMIT_SECONDS))
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -673,6 +756,9 @@ def _pause_resume(home, command):
             raise SystemExit('配置文件 %s 无法解析：%s；请检查 JSON 或重新运行 install.py' % (config_path, error))
         if not isinstance(config, dict):
             raise SystemExit('配置文件 %s 必须是 JSON 对象' % config_path)
+        from . import personal
+        if command == 'resume' and not personal.allowed(config, 'receive'):
+            raise SystemExit('接收已关闭，请在工作台确认接收与发送权限。')
         config['sending_enabled'] = command == 'resume'
         _atomic_json(config_path, config)
     print('已%s自动分析和回复；收件继续（要连采集一起停，请用 feishu-bridge hold）。'
@@ -728,8 +814,12 @@ def _hold(home, command, argv):
             if state.get('active'):
                 print('已在挂起中（自 %s），无需重复关闭。' % hold_switch.clock(state.get('since_ms')))
             else:
+                from . import teach
+                channel = state.get('control_chat_id') or teach.enabled_chat(home)
+                if not channel and not config.get('self_chat_ids'):
+                    print('· 尚未记录控制会话，也可使用 feishu-bridge release 恢复。')
                 payload = dict(hold_switch.default_state())
-                payload.update({'active': True, 'since_ms': int(now * 1000), 'by': args.by,
+                payload.update({'active': True, 'control_chat_id': channel, 'since_ms': int(now * 1000), 'by': args.by,
                                 'reason': (args.reason or '')[:80] or None})
                 hold_switch.write_state(home, payload)
                 notice = hold_switch.hold_notice(payload)
@@ -741,7 +831,7 @@ def _hold(home, command, argv):
                 print('未处于挂起状态，无需恢复。')
             else:
                 state.update({'active': False, 'last_release_at_ms': int(now * 1000),
-                              'released_by': args.by})
+                              'released_by': args.by, 'control_at_ms': None})
                 hold_switch.write_state(home, state)
                 # 丢弃条数是**服务**在应用恢复时算的（sync_hold → drop_pending）。
                 # 这里等它一拍再报数，保证终端回执与飞书里「上班」的回执逐字一致；
@@ -997,7 +1087,7 @@ def _task_draft(home, store, args, now):
 
 
 def _task_direct(home, store, args, now):
-    """主人自己下的写活：建账 → **按 owner_direct 立即批准**（跳过发卡）→ 群里回一句。
+    """主人自己下的写活：建账 → **按 owner_direct 立即批准**（跳过发卡）→ 返回派发状态。
 
     为什么有这条：2026-11-19 主人在群里下了一道写活（改 README 并提交），回话端直接替他
     改了仓库、还提交了 —— 没有批准、没有工作树、账本里没有痕迹。本人下令确实不必再问他一遍，
@@ -1032,11 +1122,14 @@ def _task_direct(home, store, args, now):
         print(json.dumps({'ok': False, 'stage': 'guard', 'error': '找不到那条来源消息'},
                          ensure_ascii=False, indent=2))
         return 2
-    if source.get('sender_type') == 'app' or source.get('sender_id') != owner:
+    if not owner or source.get('sender_type') == 'app' or source.get('sender_id') != owner:
         # app / 别人下的令只能走卡片：他们不能替主人做主（这条是权限边界，不是音量问题）。
         print(json.dumps({'ok': False, 'stage': 'guard',
                           'error': '只有本人自己下的活才能直接派；别人的活要等本人批准'},
                          ensure_ascii=False, indent=2))
+        return 2
+    if source.get('chat_id') != args.chat:
+        print(json.dumps({'ok': False, 'stage': 'guard', 'error': '派活会话与来源不一致'}, ensure_ascii=False))
         return 2
     existing = store.task_for_origin(args.origin_mid)
     if existing is not None:
@@ -1069,17 +1162,10 @@ def _task_direct(home, store, args, now):
         print(json.dumps({'ok': False, 'stage': 'approve', 'error': '批准没落账，任务已作废'},
                          ensure_ascii=False, indent=2))
         return 2
-    # 群里回一句（走唯一出口；挂在原消息下，不改 inbox 状态——这是补充说明，不是答复）。
-    try:
-        store.announce(now, '收到，这件我派给干活端了，干完回你。',
-                       inbox_id=args.origin_mid, uuid='owner-direct:' + task['id'])
-    except Exception as error:  # noqa: BLE001 - 回执发不出去不能把已派出去的活撤回来
-        receipt = {'ok': False, 'error': '%s: %s' % (type(error).__name__, str(error)[:120])}
-    else:
-        receipt = {'ok': True}
+    # 直接返回实际派活结果，由回话端把它附在可回读的 reply 里，避免重复 say。
     print(json.dumps({'ok': True, 'duplicate': False, 'task': _task_view(store.get_task(task['id'])),
-                      'work_event_id': result.get('work_event_id'),
-                      'work_queued': result.get('work_queued'), 'receipt': receipt},
+                      'work_event_id': result.get('work_event_id'), 'card_no': store.card_no_for(task['id']),
+                      'work_queued': result.get('work_queued'), 'work_scope': result['work_scope']},
                      ensure_ascii=False, indent=2))
     return 0
 
@@ -1102,31 +1188,17 @@ def _task_finish(home, store, args, now):
     task = store.get_task(args.task_id)
     if task is None:
         raise SystemExit('没有这个任务：%s' % args.task_id)
-    changed = False
-    if task.get('state') in ('running', 'blocked'):
-        updated = store.set_task_state(args.task_id, args.state, now)
-        if updated is None:
-            print(json.dumps({'ok': False, 'error': 'state-refused', 'task': args.task_id},
-                             ensure_ascii=False, indent=2))
-            return 1
-        changed = True
-    note = (text or '').strip()
-    if note:
-        store.note_task(args.task_id, note, now)
-    artifacts_summary = None
+    artifacts = artifacts_summary = None
     if args.artifacts_dir:
         directory = Path(args.artifacts_dir).expanduser()
         if not directory.is_dir():
             raise SystemExit('--artifacts-dir 不是目录：%s' % directory)
-        artifacts, truncated, skipped = workbench_module.collect_artifacts(directory)
-        store.set_task_artifacts(args.task_id, artifacts, now)
+        artifacts, truncated, skipped = workbench_module.collect_artifacts(directory, strict=True)
         artifacts_summary = {'count': len(artifacts), 'truncated': bool(truncated),
                              'skipped_links': int(skipped)}
-    updated = store.get_task(args.task_id)
-    events_closed = 0
-    if not getattr(args, 'keep_event', False) and updated.get('state') in ('done', 'failed'):
-        events_closed = store.close_task_work_events(args.task_id, now,
-                                                      'task finish: %s' % args.state)
+    updated, changed, events_closed = store.finish_task(
+        task, args.state, now, note=(text or '').strip(), artifacts=artifacts,
+        keep_event=getattr(args, 'keep_event', False))
     payload = {'ok': True, 'changed': changed, 'state': updated.get('state'),
                'events_closed': events_closed, 'task': _task_view(updated)}
     if not changed:
@@ -1438,7 +1510,7 @@ def _manual(argv):
 
 
 def _knowledge_mine(home, argv):
-    """`feishu-bridge knowledge mine`：跑一轮增量挖掘（凭证从 miner.env / 环境变量来）。
+    """`feishu-bridge knowledge mine`：跑一轮增量挖掘（由本人授权并使用公司通道）。
 
     以前 `mine_incremental` / `tick` 全仓无调用点（只有测试引用）：文档和通知里让主人跑
     `knowledge mine`，命令却不存在（2026-12-01 圆桌 A2）。这里把它接上；默认 dry-run，
@@ -2048,7 +2120,7 @@ def _consumer_busy_since(home, now):
     try:
         row = connection.execute(
             """SELECT MIN(created_at) FROM events WHERE kind='message'
-               AND state IN ('pending','leased')""").fetchone()
+               AND (state='pending' OR (state='leased' AND COALESCE(lease_until,0)<=?))""", (now,)).fetchone()
     except sqlite3.Error:
         return None
     finally:
@@ -2105,11 +2177,17 @@ def _work_backlog(home):
         if 'tasks' in tables:
             task_columns = {row[1] for row in connection.execute('PRAGMA table_info(tasks)')}
             if {'id', 'state', 'updated_at'} <= task_columns:
+                from .store import Store
+                manual = connection.execute(Store.HUMAN_WORK).fetchall()
+                result['human_work'] = {
+                    'count': len(manual),
+                    'oldest_age_seconds': now - min(r[2] for r in manual) if manual else None}
                 row = connection.execute(
                     "SELECT COUNT(*) AS n, MIN(t.updated_at) AS oldest FROM tasks t "
-                    "WHERE t.state='running' AND NOT EXISTS ("
-                    "  SELECT 1 FROM events e WHERE e.kind='work' AND e.state IN ('pending','leased')"
-                    "  AND (e.dedupe_key='work:' || t.id OR e.dedupe_key LIKE 'work:' || t.id || ':%'))"
+                    "WHERE t.state='running' AND t.id NOT IN (SELECT task_id FROM (" + Store.HUMAN_WORK +
+                    ")) AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind='work' "
+                    "AND e.state IN ('pending','leased') AND (e.dedupe_key='work:' || t.id "
+                    "OR e.dedupe_key GLOB 'work:' || t.id || ':*'))"
                 ).fetchone()
                 count = int(row[0] or 0)
                 oldest = row[1]
@@ -2159,7 +2237,7 @@ def _doctor_checks(report, status_data, config, service_running, consumer_lag_s=
                              '「你是这个飞书账号本人的 AI 助手」，署名里的 {owner} 会回落成'
                              '「账号本人」，先确认 lark-cli 已登录'})
     add('release_match', not report.get('update_pending'),
-        'installed=%s running=%s' % (report.get('release_id'), report.get('running_release')), level='warn')
+        'installed=%s running=%s' % (report.get('release_id'), report.get('running_release')))
     # 唯一的大脑是外部消费者：有积压事件却没人来领，就是硬故障（不是 warn）。
     lag = consumer_lag_s
     offline = lag is not None and lag > CONSUMER_LAG_LIMIT_SECONDS
@@ -2176,17 +2254,33 @@ def _doctor_checks(report, status_data, config, service_running, consumer_lag_s=
         add('owner_work_backlog', True,
             '留给人做的活 %d 条（最老 %s）'
             % (owner['count'], _age_text(owner['oldest_age_seconds'])), level='warn')
+        manual = backlog.get('human_work')
+        if manual:
+            add('human_work', (manual['oldest_age_seconds'] or 0) < 86400,
+                '人工已接手 %d 条（最早 %s）。超过一天请核对交付，用 task finish 收尾'
+                % (manual['count'], _age_text(manual['oldest_age_seconds'])), level='warn')
         orphan = backlog.get('orphan_running')
         if orphan is not None:
             add('orphan_running_tasks', orphan['count'] == 0,
-                '在办但没有待领/在租事件的活 %d 条（最老 %s）——多是人已接手但未收尾，'
-                '或消费者绕过派活把任务写成 running；`feishu-bridge task list --state running` 查看，'
+                '在办但没有待领/在租事件的活 %d 条（最老 %s），请核实事件丢失'
+                '或消费者绕过派活把任务写成 running。`feishu-bridge task list --state running` 查看，'
                 '收尾用 `task finish <id>`'
                 % (orphan['count'], _age_text(orphan['oldest_age_seconds'])), level='warn')
-    add('consumer_offline', not offline,
-        ('message 事件已积压 %ss 无人领取（消费者没在跑？看 `feishu-bridge consumer status`）'
-         % round(lag, 1)) if offline else
-        ('外部消费者在线（无积压）' if lag is None else '外部消费者在线（积压 %ss）' % round(lag, 1)))
+    from . import consumerctl
+    roles = consumerctl.status(home) if home else None
+    held = report.get('mode') == 'held' or bool(roles and roles['hold']['active'])
+    sending = config.get('sending_enabled') is True
+    missing = roles['missing_roles'] if roles else []
+    if roles:
+        report['consumer_status'] = roles
+        add('consumer_versions', not roles['version_mismatch'] and not roles['read_error'],
+            roles['read_error'] or '运行版本不符或未上报 %s' % roles['version_mismatch'])
+    add('sending_enabled', sending, '允许发送' if sending else '已暂停业务发送', level='warn')
+    required = sending or offline or bool(roles and roles['managed_roles'])
+    add('consumer_offline', held or (not offline and not missing),
+        '挂起中，允许停止轮询' if held else
+        '未就绪角色 %s，待领取消息最久等待 %s' % (missing, _age_text(lag)),
+        level='fail' if required else 'warn')
     # worker 是「服务真的在干活」的最小证据（Linux 侧 verify.sh 同样断言）。名单只能有一个
     # 答案：`bridge/service.py:WORKER_NAMES`（run() 用它起线程、verify.sh 从它读）。
     workers = status_data.get('workers')
@@ -2224,10 +2318,16 @@ def _doctor_checks(report, status_data, config, service_running, consumer_lag_s=
             from . import host as _host
             _state = _host.service_state(_host.IDENTITY_SIDECAR_LABEL)
             checks.append({'name': 'identity_sidecar',
-                           'status': 'ok' if _state.get('loaded') else 'fail',
+                           'status': 'ok' if _state.get('loaded') and _state.get('pid') else 'fail',
                            'detail': 'unit=%s loaded=%s pid=%s'
                                      % (_host.IDENTITY_SIDECAR_LABEL, _state.get('loaded'),
                                         _state.get('pid'))})
+            target = roles and roles.get('installed_release')
+            if target:
+                for unit in _BOT_RUNTIME:
+                    process = _state if unit == _host.IDENTITY_SIDECAR_LABEL else _host.service_state(unit)
+                    add(unit + '_release', _bot_loaded(home, unit, process.get('pid'), target),
+                        '应运行 %s，托管进程 %s' % (target, process.get('pid')))
     except Exception as _error:  # noqa: BLE001
         checks.append({'name': 'identity_sidecar', 'status': 'fail', 'detail': str(_error)[:200]})
     if inbox_bad or outbox_bad or dead:
@@ -2611,6 +2711,7 @@ def _events_parser():
     commands = parser.add_subparsers(dest='events_command', required=True)
     register = commands.add_parser('register', help='注册消费者（幂等，重复注册只更新 kind/last_seen）')
     register.add_argument('--consumer', required=True)
+    register.add_argument('--release', help='进程加载时确定的 release id')
     register.add_argument('--kind', default='other', choices=('dsh', 'codex', 'other'))
     register.add_argument('--role', default='replier', choices=Store.CONSUMER_ROLES,
                           help='replier=回话端（领 message/attention，默认）；'
@@ -2747,7 +2848,7 @@ def _event_by_id(store, event_id):
 def _events_register(store, args):
     now = time.time()
     existing = {consumer['name'] for consumer in store.consumers()}
-    consumer = store.register_consumer(args.consumer, args.kind, now, role=args.role)
+    consumer = store.register_consumer(args.consumer, args.kind, now, role=args.role, release=args.release)
     print(json.dumps({'ok': True, 'created': consumer['name'] not in existing, 'consumer': consumer},
                      ensure_ascii=False, indent=2))
 
@@ -3059,7 +3160,13 @@ def _events_serve(home, args):
                       'note': 'Ctrl-C 停止；token 用 Authorization: Bearer <token>'},
                      ensure_ascii=False, indent=2), flush=True)
     try:
-        gateway.serve(gateway.Gateway(store, home, token), args.host, args.port)
+        from .service import running_release
+
+        def ready(_address):
+            _atomic_json(Path(home) / _BOT_RUNTIME['io.feishu-agent.ingest-gateway'],
+                         dict(pid=os.getpid(), running_release=running_release(), started_at=time.time()))
+
+        gateway.serve(gateway.Gateway(store, home, token), args.host, args.port, ready=ready)
     except OSError as error:
         raise SystemExit('网关启动失败（%s:%s）：%s' % (args.host, args.port, error))
     except KeyboardInterrupt:

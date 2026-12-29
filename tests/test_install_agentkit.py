@@ -57,7 +57,7 @@ class Fixture(object):
                                    link=self.link, lark_binary=self.lark, **kwargs)
 
     def release(self):
-        return self.home / "releases" / install._release_id(self.source)
+        return (self.home / "current").resolve()
 
     def agentkit_plist(self):
         return self.plist.with_name(install.AGENTKIT_LABEL + ".plist")

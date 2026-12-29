@@ -2,6 +2,7 @@ import fcntl
 import hashlib
 import json
 import logging
+from . import personal as controls
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import os
@@ -29,7 +30,7 @@ def _path_key(path):
     return key
 from . import commands as command_table
 from . import help as help_manual
-from . import hold
+from . import desk, experience, hold
 from . import teach as teach_log
 from . import inbound as inbound_files
 from .identity import build_identity
@@ -39,7 +40,7 @@ from .transport import (Transport, TransportError, mentioned, message_text, mess
 #: Worker 线程名 = 「进程起来之后应该活着的东西」的**唯一**答案。
 #: 验收脚本（`dist/wsl2/wsl/verify.sh`）从这一行读，而不是自己抄一份名单：抄一份就会在
 #: worker 增减时让「旧包验新代码」假红（2026-11-05 真机：旧 verify.sh 断言 4 个、代码只有 3 个）。
-WORKER_NAMES = ('collector', 'details', 'sender')
+WORKER_NAMES = ('collector', 'details', 'sender', 'knowledge')
 
 # P1-02/P1-03: the collector must be able to recover its search window and must never
 # pin itself to a poisoned cursor forever.
@@ -197,7 +198,8 @@ class Service:
     def enabled(self):
         try:
             current = json.loads((self.home / 'config.json').read_text())
-            return bool(current.get('sending_enabled')) and current.get('target_open_id') == self.config['target_open_id']
+            return (current.get('sending_enabled') is True and controls.allowed(current, 'receive')
+                    and current.get('target_open_id') == self.config['target_open_id'])
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             # P2-10: a broken/torn config must never silently kill a worker thread.
             return False
@@ -241,7 +243,7 @@ class Service:
                 self.store.set_meta('hold_entry_applied_ms', since)
                 self.store.set_meta('hold_since_ms', since)
                 # 指令游标从挂起时刻开始，重启后不会把历史里的"上班"捞出来误恢复。
-                self.store.set_meta('control_cursor_ms', max(int(now * 1000), since))
+                self.store.set_meta('control_cursor_ms', state.get('control_at_ms') or since)
                 logging.info('hold engaged since=%s dropped=%s', hold.clock(since), dropped)
                 self._hold = dict(state)
             return
@@ -256,22 +258,24 @@ class Service:
             self.store.set_meta('hold_release_applied_ms', release)
             logging.info('hold released at=%s dropped_extra=%s', hold.clock(release), dropped)
 
-    def enter_hold(self, by, now, reason=None):
+    def enter_hold(self, by, now, reason=None, *, chat_id=None, mid=None, created=None):
         state = hold.read_state(self.home)
         if state.get('active'):
             return '已在挂起中（自 %s）。' % hold.clock(state.get('since_ms'))
         payload = dict(hold.default_state())
-        payload.update({'active': True, 'since_ms': int(now * 1000), 'by': by, 'reason': reason})
+        payload.update({'active': True, 'since_ms': int(now * 1000), 'by': by, 'reason': reason,
+                        'control_chat_id': chat_id, 'control_mid': mid, 'control_at_ms': created})
         hold.write_state(self.home, payload)
         self._hold_key = None
         self.sync_hold(now)
         return hold.hold_notice(payload)
 
-    def release_hold(self, by, now):
+    def release_hold(self, by, now, *, mid=None, created=None):
         state = hold.read_state(self.home)
         if not state.get('active'):
             return '未处于挂起状态。'
-        state.update({'active': False, 'last_release_at_ms': int(now * 1000), 'released_by': by})
+        state.update({'active': False, 'last_release_at_ms': int(now * 1000), 'released_by': by, 'control_mid': mid,
+                      'control_at_ms': created})
         hold.write_state(self.home, state)
         self._hold_key = None
         self.sync_hold(now)
@@ -279,12 +283,8 @@ class Service:
         return hold.release_notice(dropped, since=state.get('since_ms'))
 
     def control_tick(self, now):
-        """轮询自聊群里的 下班/上班（个人账号收不到推送事件，只能轮询）。
-
-        教材私聊不在这里：它走正常采集管道（`transport.search(chat_id=…)` → inbox → details），
-        教材/指令/派活都在 details 的分流点里判（见 `route_self_chat`）。只留一个入口。
-        """
-        chats = sorted(self_chat_ids(self.config))
+        """正常时轮询白名单。挂起时也检查教材私聊和进入挂起的本人会话。"""
+        chats = sorted(self.control_chat_ids() if self.held() else self_chat_ids(self.config))
         if not chats:
             return
         interval = self.config_seconds('hold_control_poll_seconds', 30)
@@ -293,12 +293,20 @@ class Service:
         self._control_last = now
         end_ms = int(now * 1000)
         cursor = self.store.meta('control_cursor_ms') or 0
-        start_ms = max(int(cursor), end_ms - 300000)
+        start_ms = int(cursor) if cursor and self.held() else max(int(cursor), end_ms - 300000)
         failed = False
         advanced = end_ms
         for chat in chats:
             try:
-                messages, complete = self.transport.chat_messages(chat, start_ms, end_ms)
+                # 新登记私聊的推送可能比上一轮轮询晚到，先从这次挂起的起点核对。
+                channel = self.store.meta('hold_owner_channel') or {}
+                first = (self.held() and chat == channel.get('chat')
+                         and channel.get('since') == self.hold_state().get('since_ms')
+                         and self.store.meta('hold_owner_checked') != channel)
+                lower = min(start_ms, channel['since']) if first and channel.get('since') else start_ms
+                messages, complete = self.transport.chat_messages(chat, lower, end_ms)
+                if first and complete:
+                    self.store.set_meta('hold_owner_checked', channel)
             except Exception as error:
                 failed = True
                 self.error('control', error)
@@ -535,7 +543,31 @@ class Service:
             body = '#%d 已经不在卡住的状态了：%s' % (card_no, title)
         self.store.announce(now, body, **target_scope, uuid='cmd:%s:retry:%d' % (mid, card_no))
 
-    def run_command(self, verb, payload, chat_id, mid, now, text=None):
+    def _desk_command(self, mid, attempt, fields, command):
+        """Fence the receipt and every desk change by the same live details lease."""
+        with self.store._transaction() as db:
+            now = time.time()
+            if self.held() or not self.store.complete_details(
+                    mid, attempt, now, fields, state='ignored', error='command:desk'):
+                return False
+            db.execute('SAVEPOINT desk_action')
+            try:
+                if command[0] == '本人核查':
+                    from . import discovery
+                    reply = discovery.from_private(self, db, command[1], mid, fields, now)
+                else:
+                    reply = desk.respond(self.store, db, self.home, fields['sender_id'], fields['chat_id'],
+                                         command, mid, now, fields['create_ms'])
+            except ValueError as error:
+                db.execute('ROLLBACK TO desk_action')
+                reply = str(error)
+            db.execute('RELEASE desk_action')
+            receipt = self.store.announce(now, reply, inbox_id=mid, uuid='cmd:%s:desk' % mid)
+            if not receipt.get('ok') or receipt.get('duplicate'):
+                raise RuntimeError('工作记录回执未成功入队')
+            return True
+
+    def run_command(self, verb, payload, chat_id, mid, now, text=None, *, original=None):
         """执行一条精确命令；回执走 ``store.announce``（出口仍然唯一）。
 
         ``text`` 是主人原话（``执行 2`` 这类要整段进 hints，账本上不能只有编号）。
@@ -543,6 +575,8 @@ class Service:
         命令是**确定性**的：动词已经由 :func:`bridge.commands.match` 判定，这里只做动作，
         不做任何"猜主人想要什么"的事。失败只记日志并回一句人话，绝不影响 details 线程。
         """
+        if self.held() and verb not in ('hold', 'release'):
+            return
         # 回执挂在触发它的那条消息下（有 inbox 行时）；没有（例如测试直接调命令）就按会话发，
         # 免得 announce 因为找不到挂载点而整条丢掉。
         scope = {'inbox_id': mid} if self.store.message_row(mid) else {'chat_id': chat_id}
@@ -554,18 +588,8 @@ class Service:
             if verb == 'help':
                 self.send_manual(chat_id, mid, now)
             elif verb in ('hold', 'release'):
-                with self._control_lock:
-                    seen = mid in self._control_seen
-                    self._control_seen[mid] = True
-                    self._control_order.append(mid)
-                    while len(self._control_order) > 500:
-                        self._control_seen.pop(self._control_order.pop(0), None)
-                if seen:
-                    return  # 控制通道已经回过这条了，别回两遍
-                notice = (self.enter_hold('feishu', now) if verb == 'hold'
-                          else self.release_hold('feishu', now))
-                if notice:
-                    say(notice)
+                # 控制回执不能进被挂起的业务发送队列。
+                self._switch(verb, original or {'message_id': mid, 'chat_id': chat_id}, now)
             elif verb == 'execute':
                 self._run_execute(payload, mid, now, text, chat_id=chat_id)
             elif verb in ('approve', 'retry'):
@@ -581,12 +605,23 @@ class Service:
             elif verb == 'knowledge_list':
                 say(self._knowledge_listing(payload))
             elif verb == 'list':
-                active = [entry for entry in teach_log.entries(self.home) if entry.get('status') == 'active']
-                if not active:
-                    say('现在没有生效的记忆条目。')
-                else:
-                    say('现在生效的记忆条目：\n' + '\n'.join(
-                        '%d. %s' % (index, entry['text']) for index, entry in enumerate(active, 1)))
+                page = experience.page_number(payload)
+                from . import km
+                rows, issue = km.catalog(self.home)
+                active = [entry for entry in rows if km.speakable(entry)]
+                start = (page-1)*10
+                lines = ['可展示的生效记忆 · 共 %d 条 · 第 %d 页' % (len(active),page)]
+                if len(rows) > len(active):
+                    lines.append('另有 %d 条仅供参考，可在本人工作台查看。' % (len(rows)-len(active)))
+                if issue:
+                    lines.append(issue)
+                for index, entry in enumerate(active[start:start+10], start+1):
+                    lines.append('%d. %s' % (index, desk.short_text(entry['text'],120)))
+                if len(lines) == 1:
+                    lines.append('本页没有生效的记忆条目可展示。')
+                if len(active) > start + 10:
+                    lines.append('下一页请发「记忆 %d」，按主题找可发「查证 关键词」。' % (page+1))
+                say('\n'.join(lines))
             elif verb == 'revert':
                 entry = None
                 if payload:
@@ -603,7 +638,8 @@ class Service:
                 else:
                     entry = teach_log.forget_last(self.home)
                 if entry and entry.get('text'):
-                    say('已忘掉：%s\n历史留着，以后想找还能找到。' % entry['text'])
+                    say('本机已忘掉「%s」。如已同步，控制台和团队库的撤回结果请在控制台核对。'
+                        % (entry['text'][:30] if entry.get('expose') == 'say' else '已指定的受限条目'))
                 elif payload:
                     say('没找到名称是「%s」的记忆条目；发「记忆」看看现在有哪些。' % str(payload).strip())
                 else:
@@ -676,22 +712,59 @@ class Service:
             number = (self.store.card_no_for(task['id'])
                       if hasattr(self.store, 'card_no_for') else '?')
             state = task.get('state')
-            title = (task.get('title') or '')[:36]
+            title = ' '.join((task.get('title') or '').split())
+            if len(title) > 120:
+                title = title[:119] + '…'
             steps = task.get('steps') or []
             last = steps[-1] if steps else None
             tail = ''
-            if isinstance(last, dict):
+            if isinstance(last, dict) and not (state == 'done' and task.get('artifacts')):
                 note = (last.get('note') or last.get('outcome') or '').strip()
+                note = ' '.join(note.removeprefix('结论：%s。' % state).split())
                 if note:
-                    tail = ' · 最近：' + note[:60]
+                    tail = ' · 最近：' + (note if len(note) <= 60 else note[:59] + '…')
             question = (task.get('open_question') or '').strip()
             if question:
                 tail += ' · 等你：' + question[:60]
+            label = {'open': '等你批准', 'blocked': '需要补充信息', 'done': '已完成',
+                     'cancelled': '已取消', 'failed': '执行失败'}.get(state, '待核实')
+            progress = self.store.work_progress(task['id'], now)
             if state == 'running':
-                age = int(max(0, now - (task.get('started_at') or task.get('updated_at') or now)))
-                tail += ' · 已跑 %d 分钟' % max(1, age // 60)
-            lines.append('#%s [%s] %s%s' % (number, state, title, tail))
-        return '在办的事：\n' + '\n'.join(lines)
+                if task.get('human_work'):
+                    label = '已由人工接手'
+                elif progress['scope'] == 'owner':
+                    label = '等待人工接手'
+                elif progress['live']:
+                    label = '执行中'
+                    age = max(0, int(now - (progress['claimed_at'] or now)))
+                    tail += ' · 已执行 ' + ('%d 秒' % age if age < 60 else '%d 分钟' % (age // 60))
+                elif progress['state'] == 'pending':
+                    label = '排队中'
+                else:
+                    label = '等待确认执行状态'
+            delivery = progress['delivery']
+            if delivery and state != 'cancelled':
+                if delivery & {'dropped', 'needs_attention', 'outcome_unknown', 'dead'}:
+                    tail += ' · 结果投递需核实，请先确认是否收到'
+                elif delivery <= {'sent', 'reply_verified'}:
+                    files = len(task.get('artifacts') or [])
+                    if files > progress['files_queued']:
+                        tail += ' · 摘要已发送，%d 个文件未排队回传' % (files - progress['files_queued'])
+                    elif state == 'done' and 'summary_queued' in progress and desk.delivery_issue(task, progress):
+                        tail += ' · ' + desk.delivery_issue(task, progress)
+                    elif progress['files_queued']:
+                        tail += ' · 结果已发送，含 %d 个附件' % progress['files_queued']
+                    else:
+                        tail += ' · 结果已发送'
+                else:
+                    tail += ' · 结果待发送'
+            elif state == 'done' and progress.get('local'):
+                tail += ' · ' + (desk.delivery_issue(task, progress) or '结果已在本机工作台')
+            elif state == 'done':
+                tail += ' · 缺少本轮投递记录'
+            lines.append('#%s [%s] %s%s' % (number, label, title, tail))
+        return ('任务进度' if len(tasks) == 1 and tasks[0].get('state') in ('done', 'failed', 'cancelled')
+                else '在办的事') + '：\n' + '\n'.join(lines)
 
     #: 聊天里一次最多列这么多条（多了会刷屏，而且单页请求更快）。
     KNOWLEDGE_LIST_MAX = 50
@@ -716,14 +789,21 @@ class Service:
         items = result.get('teachings') or []
         if not items:
             return '共享库现在还是空的。'
-        lines = ['共享库里最近的 %d 条（共取到 %d 条）：' % (len(items), len(items))]
+        from .km import speakable
+        lines = ['共享库本页 %d 条。' % len(items)]
+        restricted = 0
         for index, item in enumerate(items, 1):
+            if not speakable(item):
+                restricted += 1
+                continue
             source = item.get('source') if isinstance(item.get('source'), dict) else {}
             origin = str(source.get('title') or source.get('ref') or '').strip()
             text = ' '.join(str(item.get('text') or '').split())[:60]
             lines.append('%d. [%s] %s%s' % (
                 index, item.get('kind') or '?', text,
                 ('　来源：《%s》' % origin) if origin else ''))
+        if restricted:
+            lines.append('%d 条仅供内部参考，未展示原文。' % restricted)
         more = result.get('has_more')
         lines.append('—— 还有更多：%s' % ('发「知识 %d」看更多' % min(self.KNOWLEDGE_LIST_MAX, len(items) * 3)
                                           if more else '已经到底了'))
@@ -1010,6 +1090,8 @@ class Service:
         from . import approval
 
         def announce(task):
+            if task.get('desk_local'):
+                return
             self._say_to_task(task, '这张卡过了 %d 分钟没人点头，我作废了。要办的话重新 @ 我说一遍。'
                               % int(approval.CARD_TTL_SECONDS / 60), 'expired')
 
@@ -1041,61 +1123,57 @@ class Service:
         return chats
 
     def control_chat_ids(self):
-        """控制指令（下班/上班）允许出现的会话。
-
-        语义交给身份层：``as_user`` 轮询自聊群 + 教材私聊；``as_bot`` 有长连接推 DM，
-        不需要轮询（返回空集 = "不需要"，不是"不支持"）。业务代码不判断模式。
-        """
-        return set(self.transport.control_chat_ids(
+        state = self.hold_state()
+        chats = set(self.transport.control_chat_ids(
             self.config, teach_chat=teach_log.enabled_chat(self.home)))
+        if state.get('active'):
+            if state.get('control_chat_id'):
+                chats.add(state['control_chat_id'])
+            hint = self.store.meta('hold_owner_channel') or {}
+            if hint.get('chat') and hint.get('since') == state.get('since_ms'):
+                chats.add(hint['chat'])
+        return chats
+
+    def _control_verb(self, message):
+        sender = message.get('sender') or {}
+        if (message.get('deleted') or sender.get('sender_type') != 'user'
+                or not self.transport.is_owner(sender.get('id'))
+                or message.get('chat_id') not in self.control_chat_ids()):
+            return None
+        matched = command_table.match(message_text(message))
+        return matched[0] if matched and matched[0] in ('hold', 'release') else None
 
     def is_control_message(self, message):
-        sender = (message.get('sender') or {}).get('id')
-        chat_id = message.get('chat_id')
-        if not self.transport.is_owner(sender):
-            return False
-        if chat_id not in self.control_chat_ids():
-            return False
-        return command_table.match(message_text(message)) is not None
+        return self._control_verb(message) is not None
 
     def handle_control_message(self, message, now):
-        mid = message.get('message_id')
-        if not isinstance(mid, str) or not mid.startswith('om_'):
-            return False
-        with self._control_lock:
-            if mid in self._control_seen:
-                return True
-        self._remember_control(mid)
-        if not self.is_control_message(message):
-            return False
-        try:
-            create_ms = int(message.get('create_time'))
-        except (TypeError, ValueError):
-            return False
-        floor = max(self.store.meta('hold_entry_applied_ms') or 0,
-                    self.store.meta('hold_release_applied_ms') or 0)
-        if create_ms < floor:
-            return False
-        matched = command_table.match(message_text(message))
-        if matched is None:
-            return False
-        verb = matched[0]
-        try:
-            notice = self.enter_hold('feishu', now) if verb == 'hold' else self.release_hold('feishu', now)
-            if notice:
-                self.transport.reply(message, notice, reply_uuid(mid, 'control'))
-        except Exception as error:
-            self.error('control', error)
-            return False
-        logging.info('control command=%s mid=%s', verb, mid)
-        return True
+        verb = self._control_verb(message)
+        return self._switch(verb, message, now) if verb else False
 
-    def _remember_control(self, mid):
+    def _switch(self, verb, message, now):
+        mid = message.get('message_id')
+        if verb not in ('hold', 'release') or not isinstance(mid, str) or not mid.startswith('om_'):
+            return False
         with self._control_lock:
+            if mid in self._control_seen or mid == self.hold_state().get('control_mid'):
+                return True
+            created = hold._as_int(message.get('create_time', int(now * 1000)))
+            # 比指令的创建时间。两条指令可能在同一轮轮询前已经发出。
+            state = self.hold_state()
+            floor = hold._as_int(state.get('control_at_ms')) or max(
+                state.get('since_ms') or 0, state.get('last_release_at_ms') or 0)
+            if created is None or created < floor:
+                return False
+            if verb == 'hold':
+                notice = self.enter_hold('feishu', now, chat_id=message.get('chat_id'), mid=mid, created=created)
+            else:
+                notice = self.release_hold('feishu', now, mid=mid, created=created)
             self._control_seen[mid] = True
             self._control_order.append(mid)
-            while len(self._control_order) > 500:
+            if len(self._control_order) > 500:
                 self._control_seen.pop(self._control_order.pop(0), None)
+        self.transport.reply(message, notice, reply_uuid(mid, 'control'))
+        return True
 
     def external_config(self):
         """home/external.json 只提供外部消费者的回复超时（atomic, mtime-cached）。
@@ -1332,11 +1410,32 @@ class Service:
         with self.health_lock:
             self.health['collector'] = snapshot
 
+    def knowledge(self):
+        """独立单线程串行处理同步、链接和挖掘。慢请求期间不累积下一轮，也不占用采集线程。"""
+        from . import knowledge_sync, knowledge_tasks, knowledge_mining, desk_flow
+        stages = (('knowledge_sync', knowledge_sync.sync_once), ('knowledge_tasks', knowledge_tasks.run_once),
+                  ('knowledge_mining', knowledge_mining.tick),
+                  ('desk_km', lambda home: desk_flow.sync_one(self, time.time())))
+        while not self.stop.is_set():
+            if not self.authenticated.is_set() or self.held():
+                self.stop.wait(1)
+                continue
+            for name, run in stages:
+                if self.stop.is_set() or self.held() or not self.authenticated.is_set():
+                    break
+                try:
+                    result = run(self.home)
+                    if isinstance(result, dict) and result.get('ok') is False:
+                        raise RuntimeError(result.get('error') or '处理失败')
+                    self.success(name)
+                except Exception as error:
+                    self.error(name, error)
+            self.stop.wait(max(5, self.config_seconds('knowledge_sync_seconds', 15)))
+
     def collector(self):
         next_identity = next_inventory = next_live = 0
         next_backfill = 0  # P2-14: run the 24h safety-net sweep as soon as the service starts.
         next_self = 0  # 教材私聊：启用教学之后才真正参与调度。
-        next_knowledge_sync = 0  # 控制台同步（2026-12-08 起：本地教材是缓存，正本在控制台）。
         failures = {'live': 0, 'backfill': 0, 'self': 0}
         last_success_at = None
         while not self.stop.is_set():
@@ -1356,6 +1455,10 @@ class Service:
                 self.sync_hold(now)
                 # 控制通道常驻：挂起时它是唯一活动；正常态也要跑，否则自聊里的纯文本
                 # "下班"永远进不了 search（search 固定要求 @我 + 群聊）。
+                if not controls.permits(self.home, 'receive', self.config.get('target_open_id')):
+                    self.ensure_self_channel()
+                    self.stop.wait(2)
+                    continue
                 self.control_tick(now)
                 if self.held():
                     if not self._was_held:
@@ -1373,17 +1476,6 @@ class Service:
                     next_inventory = now + 60
                     self.store.register_groups(self.transport.inventory(), time.time())
                     self.success('inventory', 'last_inventory_at')
-                if now >= next_knowledge_sync:
-                    next_knowledge_sync = now + max(5, self.config_seconds('knowledge_sync_seconds', 15))
-                    try:
-                        from . import knowledge_sync
-                        knowledge_sync.sync_once(self.home)
-                        from . import knowledge_tasks, knowledge_mining
-                        knowledge_tasks.run_once(self.home)
-                        # 自动挖掘：24h 节流在 miner 内；flush/挖矿都不阻塞心跳（挖矿在后台线程）
-                        knowledge_mining.tick(self.home)
-                    except Exception as error:  # noqa: BLE001 - 同步/任务失败不许影响采集/回复
-                        self.error('knowledge_sync', error)
                 # Pick the most overdue scan so a struggling scan cannot starve the others.
                 self.ensure_self_channel()
                 self.sync_self_scan()
@@ -1585,6 +1677,10 @@ class Service:
 
     def collect_scan(self, scan_name):
         """Run exactly one search page. Returns ids/cursor/notice; raises on transport failure."""
+        chat_id = teach_log.enabled_chat(self.home) if scan_name == 'self' else None
+        if scan_name == 'self' and not chat_id:
+            self.sync_self_scan()
+            return {'notice': None, 'width': 0, 'token': None, 'end_ms': 0, 'skipped': True}
         epoch = self.store.meta('service_epoch_ms') or 0
         width = max(WINDOW_FLOOR_MS, int(self.store.meta(scan_name + '_window_ms', WINDOW_DEFAULT_MS)))
         scan = self.store.get_scan(scan_name)
@@ -1616,7 +1712,6 @@ class Service:
                         'skipped': True}
             self.store.begin_scan(scan_name, start, end)
             scan = self.store.get_scan(scan_name)
-        chat_id = teach_log.enabled_chat(self.home) if scan_name == 'self' else None
         # 推送型身份（as_bot 的长连接）没有"@我"的搜索接口，但它能按窗口对账：
         # 这里只问"这个身份有没有对账能力"，**不判断模式**（能力在实现类里）。
         collector_capability = getattr(self.transport, 'collect', None)
@@ -1673,7 +1768,8 @@ class Service:
 
     def details(self):
         while not self.stop.is_set():
-            if not self.authenticated.is_set() or self.held():
+            if (not self.authenticated.is_set() or self.held()
+                    or not controls.permits(self.home, 'receive', self.config.get('target_open_id'))):
                 self.stop.wait(2)
                 continue
             job = None
@@ -1707,11 +1803,10 @@ class Service:
                     reason = 'recalled'
                 elif not self.transport.is_mentioned(message):
                     reason = 'not_personal_mention'
-                elif (self.transport.needs_self_guard
+                elif (self.transport.needs_self_guard and not self_chat
                       and sender.get('id') == self.config['target_open_id']):
-                    # 个人账号要防"回自己的话"（自聊 opt-in）；机器人天然不需要这条守卫。
-                    if not self_chat:
-                        reason = 'own_message'
+                    # 自聊只豁免回环过滤。仍须通过启用时间、消息类型和投递检查。
+                    reason = 'own_message'
                 elif sender.get('sender_type') == 'app' and self.config.get('reply_to_bots') is False:
                     # 别的机器人 @ 本人：不是人发的，回了就是 AI 互刷（真机上一条机器人长回复就能
                     # 把每日回复配额刷光，还会堆出一串 needs_attention / 死事件）。
@@ -1719,7 +1814,7 @@ class Service:
                     reason = 'bot_message'
                 elif sender.get('sender_type') not in ('user', 'app'):
                     reason = 'unsupported_sender'
-                elif int(message['create_time']) < self.store.meta('service_epoch_ms'):
+                elif int(message['create_time']) < (self.store.meta('service_epoch_ms') or 0):
                     reason = 'before_service_activation'
                 elif chat_id in send_denied_chats(self.store):
                     # 这个会话平台不让发（外部群）。照旧入库（`ignored` 里查得到原话），
@@ -1741,13 +1836,43 @@ class Service:
                 is_owner = (self.transport.is_owner(sender.get('id'))
                             and sender.get('sender_type') != 'app'
                             and not message.get('deleted'))
+                # 本人通道可能也从推送或对账进来。只有已核实的本人才能进入私聊意图判读。
+                if reason is None and teach_chat and chat_id == teach_chat and not is_owner:
+                    reason = 'not_channel_owner'
+                # 迟到的推送/回溯不能让挂起窗口里的命令在恢复后生效。
+                if (reason == 'before_service_activation' or
+                        int(message['create_time']) < (self.store.meta('hold_release_applied_ms') or 0)):
+                    self.store.complete_details(mid, job['attempt_id'], time.time(), fields,
+                                                state='ignored', error='before_service_activation')
+                    continue
                 command = command_table.match(message_text(message)) if (private_chat and is_owner) else None
+                personal = (private_chat and is_owner and reason is None and self_chat
+                            and chat_id not in groups and message.get('chat_type') != 'group'
+                            and sender.get('sender_type') == 'user')
+                if personal and command is None:
+                    from . import desk_language
+                    from . import discovery
+                    words = teach_log.clean_text(fields['text'])
+                    natural = desk_language.classify(words)
+                    if natural:
+                        command = ('desk', ('对话', (natural, fields.get('parent_id'))))
+                    elif discovery.requested(words):
+                        command = ('desk', ('本人核查', words))
+                if command is not None and command[0] == 'desk':
+                    if personal:
+                        if not self._desk_command(mid, job['attempt_id'], fields, command[1]):
+                            continue
+                    else:
+                        self.store.complete_details(mid, job['attempt_id'], time.time(), fields,
+                                                    state='ignored', error=reason or 'not_personal_desk')
+                    self.success('details')
+                    continue
                 if command is not None:
                     verb, payload = command
                     self.store.complete_details(mid, job['attempt_id'], time.time(), fields,
                                                 state='ignored', error='command:%s' % verb)
                     self.run_command(verb, payload, chat_id, mid, time.time(),
-                                     text=message_text(message))
+                                     text=message_text(message), original=message)
                     self.store.group_access(chat_id, True, None, time.time())
                     self.success('details')
                     self.stop.wait(0.2)
@@ -1807,9 +1932,6 @@ class Service:
                         continue
                     fields['text'] = (override.get('text') or fields.get('text', ''))[:16000]
                     self_intent = override.get('self_intent')
-                elif reason is None and teach_chat and chat_id == teach_chat:
-                    # 引用任务里的消息：不判意图、不进教材候选，原样交给事件管道继续这个活。
-                    self_intent = None
                 else:
                     self_intent = None
                 # 唯一的大脑是外部消费者：只要这条消息该回，就写成事件交给它。
@@ -1840,6 +1962,8 @@ class Service:
                                                              chat_type='group' if chat_id in groups else 'p2p',
                                                              attachments=attachments,
                                                              attachments_error=attachments_error)}
+                    if personal:
+                        event['payload']['personal'] = True
                 if self.store.complete_details(mid, job['attempt_id'], time.time(), fields,
                                                state=state, error=reason, event=event):
                     self.store.group_access(message['chat_id'], True, None, time.time())
@@ -2115,7 +2239,7 @@ class Service:
             # 明确失败、**不重试**：文件变了/没了就不许发；群里已经有路径，人可以自己去取。
             self.store.fail_outbox(row_id, attempt, time.time(), problem, 0, True)
             logging.warning('file row refused row=%s %s', row_id, problem)
-            # 摘要那句已经承诺过"另外 N 个文件我单独发在群里"：少发了就必须说一声，
+            # 摘要那句已经说明回传队列中的文件数：少发了就必须说一声，
             # 否则群里那份承诺永远不兑现，而且没人知道（2026-11-30 review P2-7）。
             self._apologize_missing_file(outgoing, attach, problem)
             return
@@ -2190,7 +2314,7 @@ class Service:
     def send_guard(self, outgoing):
         def validate():
             now = time.time()
-            if self.stop.is_set() or not self.authenticated.is_set() or not self.enabled():
+            if self.stop.is_set() or self.held() or not self.authenticated.is_set() or not self.enabled():
                 raise TransportError('Sending paused/stopping or authentication unavailable', 'send_guard')
             row_id = outgoing['row_id']
             current = self.store.get_outbox(row_id)
@@ -2199,11 +2323,17 @@ class Service:
             if (not current or current['state'] != 'send_started'
                     or current['attempt_id'] != outgoing['attempt_id']
                     or not current['lease_until'] or current['lease_until'] - now <= 36
-                    # P1-01 / S1：3300s 幂等窗口只对 reply 有意义——say/retract 没有回读校验，
-                    # 也没有被飞书当成重复投递的风险（uuid 已经是幂等键）。
-                    or (current['kind'] == 'reply' and current['first_send_at'] is not None
+                    or (current['kind'] in ('reply', 'say') and current['first_send_at'] is not None
                         and now - current['first_send_at'] >= 3300)):
                 raise TransportError('Stale send attempt or idempotency safety window expired', 'send_guard')
+            from . import km_delivery
+            if any(current.get(field) != outgoing.get(field) for field in
+                   ('kind', 'body', 'attach', 'chat_id', 'inbox_id')):
+                raise TransportError('发送内容或接收目标已变化', 'send_guard', retryable=False)
+            if (current['kind'] == 'file' or current.get('attach')) and not controls.permits(
+                    self.home, 'attachments', self.config.get('target_open_id')):
+                raise TransportError('当前未允许飞书附件外发', 'send_guard', retryable=False)
+            km_delivery.validate(self, current)
             # Stamp dispatch right before the real subprocess request starts.
             if not self.store.mark_send_dispatched(row_id, outgoing['attempt_id'], now):
                 raise TransportError('Stale send attempt; dispatch marker was rejected', 'send_guard')
@@ -2424,7 +2554,8 @@ class Service:
                       stats=self.store.stats(), service_epoch_ms=self.store.meta('service_epoch_ms'),
                       running_release=running_release(),
                       # 挂起不是故障：mode 让 status/doctor 能区分"下班"与"坏了"。
-                      mode='held' if active else 'running',
+                      mode='held' if active else ('running' if controls.permits(
+                          self.home, 'receive', self.config.get('target_open_id')) else 'local'),
                       held=active,
                       held_since=state.get('since_ms'),
                       held_by=state.get('by'),
@@ -2490,45 +2621,24 @@ class Service:
             return False
 
     def fire_reminders(self):
-        """把到点的提醒发出去：一次一条，抢到才发。
-
-        ``claim_reminder`` 把 pending 改成 sending，所以两个进程同时看到同一条也只会发一次；
-        发失败就退回 pending 让下一拍再试，连续失败到 3 次才放弃（并留下 last_error）。
-        """
+        """暂停时保留 pending，重新启用后按实际时间标注延迟。"""
         from . import remind as reminder
-
-        now_ms = int(time.time() * 1000)
+        if self.held() or not self.enabled():
+            return
+        now = time.time()
+        now_ms = int(now * 1000)
         for row in self.store.due_reminders(now_ms):
-            claimed = self.store.claim_reminder(row['id'])
-            if claimed is None:
-                continue
-            try:
-                # 提醒也是"agent 说的话"，必须带署名：否则本人会以为这条是他自己发的。
-                # 走 render_reply 而不是自己拼署名，署名与脱敏只有那一份实现。
-                # 提醒不 @ 任何人（含本人）：正文里的 @ 会被这里删掉，占位符也不会漏出去。
-                body = render_reply(reminder.body_for(claimed, now_ms),
-                                    self.config.get('signature'),
-                                    owner=owner_name_at(self.home),
-                                    self_open_id=self.config.get('target_open_id'))
-                mid = self.transport.send_text(claimed['chat_id'], body)
-            except Exception as error:  # noqa: BLE001 - 发不出去不能拖垮心跳
-                attempts = int(claimed.get('attempts') or 1)
-                retry = attempts < 3
-                self.store.finish_reminder(claimed['id'], 'pending' if retry else 'failed',
-                                           error='%s: %s' % (type(error).__name__, str(error)[:300]))
-                logging.warning('reminder %s send failed (attempt %d): %s', claimed['id'],
-                                attempts, error)
-                if not retry:
-                    # 到点提醒连发三次都失败 → 本人**什么也收不到**，这正是被禁止的静默丢失。
-                    # 用私聊兜底说一声（走 notify 的去重与小时上限）。
-                    text = (claimed.get('text') or '').strip()
-                    self.notify_owner(
-                        '有一条提醒没能发出去（%s）：%s。要我再提醒你就说一声。'
-                        % (claimed.get('fire_at') or '原定时间', text[:120]),
-                        'remind-failed:%s' % claimed['id'])
-                continue
-            self.store.finish_reminder(claimed['id'], 'sent', fired_at_ms=now_ms)
-            logging.info('reminder %s sent as %s', claimed['id'], mid)
+            body = render_reply(reminder.body_for(row, now_ms), self.config.get('signature'),
+                                owner=owner_name_at(self.home),
+                                self_open_id=self.config.get('target_open_id'))
+            self.store.queue_reminder(row['id'], body, now)
+        # 投递不确定时只提示核对，不重新发送提醒正文。
+        for row in self.store.failed_reminders():
+            if self.held() or not self.enabled():
+                return
+            if self.notify_owner('提醒 #%s 未能确认送达，请用 remind status 核对。' % row['id'],
+                                 'remind-failed:%s' % row['id']):
+                self.store.reminder_notified(row['id'])
 
     def close(self, timeout=5.0):
         """停 → join → **断言线程真的退出** → 关库。幂等。
@@ -2544,18 +2654,19 @@ class Service:
         for thread in self.threads:
             thread.join(max(0.0, deadline - time.monotonic()))
         alive = [thread.name for thread in self.threads if thread.is_alive()]
-        self.store.close()
         if alive:
             raise RuntimeError('worker threads still alive at shutdown: %s' % ', '.join(alive))
+        self.store.close()
 
     def run(self):
-        # 上一次进程如果死在"抢到提醒、还没标记发出"中间，这条会卡在 sending：放回 pending 再跑。
-        try:
-            recovered = self.store.recover_reminders()
-            if recovered:
-                logging.warning('recovered %d reminder(s) stuck in sending', recovered)
-        except Exception:  # noqa: BLE001 - 恢复失败不能阻止服务起来
-            logging.exception('reminder recovery failed')
+        owner = self.config.get('target_open_id')
+        if self.store.meta('workspace_owner', owner) != owner:
+            raise RuntimeError('账号与本机账本不一致，请恢复原账号配置。')
+        if self.store.recover_reminders():
+            logging.warning('旧版提醒的投递结果未知，请用 remind status 核实')
+        if (self.home / 'workspace.enabled').is_file():
+            from . import desk_server
+            desk_server.start(self)
         for name in WORKER_NAMES:
             thread = threading.Thread(target=getattr(self, name), name=name, daemon=True)
             self.threads.append(thread)
@@ -2586,6 +2697,9 @@ class Service:
                         # 挂起期间不响：恢复后这一批会带着"晚了多少分钟"补发（见 remind.body_for）。
                         self.fire_reminders()
                         self.cleanup_inbound()
+                        if self.authenticated.is_set():
+                            from . import desk_flow
+                            desk_flow.wake(self, time.time())
                 except Exception:
                     logging.exception('external event sweep failed; service continues')
                 try:

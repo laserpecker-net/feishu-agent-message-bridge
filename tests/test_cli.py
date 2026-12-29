@@ -339,20 +339,94 @@ class RollbackTests(unittest.TestCase):
     def test_switch_points_current_and_receipt_at_the_old_release(self):
         with tempfile.TemporaryDirectory() as root:
             home, first, second = self.fixture(root)
-            with contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(cli, '_activate_rollback', return_value={'ok': True}) as reloads, \
+                    contextlib.redirect_stdout(io.StringIO()):
                 cli._rollback(home, ['--to', second])
+            reloads.assert_called_once()
             receipt = json.loads((home / 'installation.json').read_text())
             resolved = (home / 'current').resolve().name
         self.assertEqual(resolved, second)
         self.assertEqual(receipt['release_id'], second)
         self.assertEqual(receipt['rolled_back_from'], first)
 
+    def test_rollback_reports_partial_failure_after_switch(self):
+        with tempfile.TemporaryDirectory() as root:
+            home, first, second = self.fixture(root)
+            stream = io.StringIO()
+            with patch.object(cli, '_activate_rollback', return_value={'ok': False}), \
+                    contextlib.redirect_stdout(stream), self.assertRaises(SystemExit) as exc:
+                cli._rollback(home, ['--to', second])
+            self.assertEqual(exc.exception.code, 3)
+            self.assertFalse(json.loads(stream.getvalue())['ok'])
+            self.assertEqual((home / 'current').resolve().name, second)
+
+    def test_reload_uses_system_scope_and_verifies_active_pid(self):
+        from bridge import host
+        state = {'loaded': True, 'active': True, 'scope': 'system', 'pid': 88}
+        with patch.object(host, 'is_macos', return_value=False), \
+                patch.object(host, 'service_state', return_value=state), \
+                patch.object(host.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            self.assertTrue(all(item['ok'] for item in cli._reload_consumers()))
+            commands = [c.args[0] for c in run.call_args_list]
+            self.assertTrue(commands)
+            self.assertTrue(all('--user' not in cmd for cmd in commands))
+            self.assertEqual(commands[1][-2:], ['restart', cli.CONSUMER_LABELS[0] + '.service'])
+            state['pid'] = None
+            self.assertFalse(any(item['ok'] for item in cli._reload_consumers()))
+
+    def test_rollback_activation_requires_new_heartbeat_and_role_registration(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            receipt = {'label': cli.LABEL, 'home': root, 'release_id': 'target',
+                       'plist': str(cli.host.service_path(cli.LABEL))}
+            state = {'loaded': True, 'pid': 42}
+            bridge = dict(state, ok=True)
+            unit = dict(bridge, label=cli.CONSUMER_LABELS[0])
+            consumer = {'consumer': 'dsh-main', 'role': 'replier', 'last_seen_at': 101,
+                        'running_release': 'old'}
+            with patch.object(cli.host, 'service_state', return_value=state), \
+                    patch.object(cli.host, 'reload_service', return_value=bridge), \
+                    patch.object(cli, '_reload_consumers', return_value=[unit]), \
+                    patch('bridge.consumerctl.live_consumers', return_value=[consumer]), \
+                    patch.object(cli.time, 'time', return_value=100):
+                def activate():
+                    return cli._activate_rollback(home, receipt, timeout=0)
+                self.assertFalse(activate()['bridge_ready'])
+                (home / 'status.json').write_text(json.dumps(
+                    dict(heartbeat_at=101, pid=42, running_release='target')))
+                self.assertEqual(activate()['missing_consumers'], ['dsh-main'])
+                consumer.update(running_release='target', last_seen_at=99)
+                self.assertFalse(activate()['ok'])
+                consumer['last_seen_at'] = 101
+                self.assertTrue(activate()['ok'])
+                unit.update(ok=False)
+                self.assertFalse(activate()['ok'])
+
+    def test_bot_runtime_requires_pid_release_and_start_time(self):
+        with tempfile.TemporaryDirectory() as root:
+            for label, filename in cli._BOT_RUNTIME.items():
+                (Path(root) / filename).write_text(json.dumps(
+                    dict(pid=13, running_release='r', started_at=100)))
+                self.assertFalse(cli._bot_loaded(root, label, 13, 'r', 101))
+                self.assertFalse(cli._bot_loaded(root, label, 11, 'r'))
+                self.assertFalse(cli._bot_loaded(root, label, 13, 's'))
+                self.assertTrue(cli._bot_loaded(root, label, 13, 'r', 99))
+
+    def test_custom_receipt_never_touches_service_manager(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(cli.host, 'service_state') as service:
+            outcome = cli._activate_rollback(Path(root), {'release_id': 'r', 'plist': root})
+            self.assertFalse(outcome['ok'])
+            service.assert_not_called()
+
     def test_default_target_is_the_newest_other_release(self):
         with tempfile.TemporaryDirectory() as root:
             home, first, second = self.fixture(root)
             os.utime(home / 'releases' / second, (time.time() + 10, time.time() + 10))
-            with contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(cli, '_activate_rollback', return_value={'ok': True}) as reloads, \
+                    contextlib.redirect_stdout(io.StringIO()):
                 cli._rollback(home, [])
+            reloads.assert_called_once()
             resolved = (home / 'current').resolve().name
         self.assertEqual(resolved, second)
 
@@ -604,7 +678,7 @@ class DoctorAssertTests(unittest.TestCase):
         (home / 'status.json').write_text(json.dumps({
             'pid': pid, 'heartbeat_at': time.time() - heartbeat_age,
             'running_release': 'rel-1', 'mode': 'running',
-            'workers': {'collector': True, 'details': True, 'sender': True}}))
+            'workers': {'collector': True, 'details': True, 'sender': True, 'knowledge': True}}))
         return home
 
     def test_healthy_host_passes_assert(self):
@@ -657,7 +731,7 @@ class DoctorAssertTests(unittest.TestCase):
             home = self.home_with(directory)
             (home / 'status.json').write_text(json.dumps({
                 'pid': 5, 'heartbeat_at': time.time(), 'running_release': 'rel-1', 'mode': 'running',
-                'workers': {'collector': True, 'details': False, 'sender': True}}))
+                'workers': {'collector': True, 'details': False, 'sender': True, 'knowledge': True}}))
             with patch.object(cli, 'launch_status', return_value={'loaded': True, 'pid': 5}), \
                     patch('bridge.transport.Transport', _FakeTransport):
                 code, data = self.run_doctor(home, '--assert')
@@ -685,12 +759,32 @@ class DoctorAssertTests(unittest.TestCase):
         self.assertEqual(names['consumer_offline'], 'fail')
         self.assertEqual(code, 1)
 
+    def test_empty_queue_does_not_mask_missing_replier_or_unknown_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = self.home_with(root)
+            (home / 'config.json').write_text(json.dumps(dict(target_open_id='ou_x', sending_enabled=True)))
+            with patch.object(cli, 'launch_status', return_value={'loaded': True, 'pid': 5}), \
+                    patch('bridge.transport.Transport', _FakeTransport):
+                code, data = self.run_doctor(home, '--assert')
+                self.assertEqual(code, 1)
+                self.assertIn('replier', data['consumer_status']['missing_roles'])
+                store = Store(home / 'state.sqlite3')
+                try:
+                    store.register_consumer('external', 'other', time.time())
+                finally:
+                    store.close()
+                code, data = self.run_doctor(home, '--assert')
+                self.assertEqual(code, 1)
+                self.assertFalse(data['consumer_status']['reply_ready'])
+                self.assertEqual(data['consumer_status']['version_mismatch'], ['external'])
+
     def test_a_warm_consumer_passes_the_offline_check(self):
         with tempfile.TemporaryDirectory() as directory:
             home = self.home_with(directory)
             store = Store(home / 'state.sqlite3')
             try:
                 store.begin_scan('live', 0, 1)
+                store.register_consumer('reply-a', 'other', time.time(), release='rel-1')
                 store.ingest_search_page('live', ['om_ok'], None, time.time())
                 store.emit_event('message', 'message:om_ok', {'message_id': 'om_ok'}, time.time())
             finally:
@@ -706,7 +800,7 @@ class DoctorAssertTests(unittest.TestCase):
             home = self.home_with(directory)
             (home / 'status.json').write_text(json.dumps({
                 'pid': 5, 'heartbeat_at': time.time(), 'running_release': 'rel-1', 'mode': 'running',
-                'workers': {'collector': True, 'details': True, 'sender': True},
+                'workers': {'collector': True, 'details': True, 'sender': True, 'knowledge': True},
                 'stats': {'attention': {'inbox_needs_attention': 3, 'events_dead': 2,
                                         'oldest_attention_at': time.time() - 7200}}}))
             with patch.object(cli, 'launch_status', return_value={'loaded': True, 'pid': 5}), \
@@ -1946,8 +2040,9 @@ class RemindCommandTests(unittest.TestCase):
                                              'om_a', now_ms)
             new_fail, _ = store.add_reminder(now_ms + 800000, '后失败的', '后失败的', 'oc_owner',
                                              'om_b', now_ms)
-            store.finish_reminder(old_fail['id'], 'failed', fired_at_ms=now_ms + 100, error='400')
-            store.finish_reminder(new_fail['id'], 'failed', fired_at_ms=now_ms + 200, error='429')
+            store.connection.executemany("UPDATE reminders SET state='failed', fired_at_ms=?, last_error=? WHERE id=?",
+                                         [(now_ms + 100, '400', old_fail['id']),
+                                          (now_ms + 200, '429', new_fail['id'])])
         finally:
             store.close()
         payload = self.run_cli('status')

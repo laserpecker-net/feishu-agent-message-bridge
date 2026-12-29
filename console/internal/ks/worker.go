@@ -62,11 +62,17 @@ func (w *Worker) Tick(ctx context.Context, nowMS int64) int {
 		result := w.execute(ctx, row)
 		switch {
 		case row.Op == "share" && result.OK():
-			_ = w.Repo.CompleteShare(ctx, row.ID, row.ItemID, result.ID, nowMS)
+			if err := w.Repo.CompleteShare(ctx, row.ID, row.ItemID, result.ID, nowMS); err != nil {
+				w.completeFailed(ctx, row, nowMS, "complete_share_failed", err, logger)
+				continue
+			}
 			done++
 			logger.Info("共享已投递", "item", row.ItemID, "ks_id", result.ID, "deduped", result.Deduped)
 		case row.Op == "revoke" && (result.OK() || result.Status == 404):
-			_ = w.Repo.CompleteRevoke(ctx, row.ID, row.ItemID)
+			if err := w.Repo.CompleteRevoke(ctx, row.ID, row.ItemID); err != nil {
+				w.completeFailed(ctx, row, nowMS, "complete_revoke_failed", err, logger)
+				continue
+			}
 			done++
 			logger.Info("共享已撤回", "item", row.ItemID, "status", result.Status)
 		case result.Stop:
@@ -77,7 +83,7 @@ func (w *Worker) Tick(ctx context.Context, nowMS int64) int {
 			}
 			attempts := int64(row.Attempts) + 1
 			next := nowMS + pause.Milliseconds()
-			_ = w.Repo.FailOutbox(ctx, row.ID, row.ItemID, result.ErrorCode, attempts, next, false)
+			w.fail(ctx, row, result.ErrorCode, attempts, next, false, logger)
 			w.Paused = true
 			w.resetAtMS = next
 			logger.Error("KS 拒绝写入，暂停投递", "status", result.Status, "detail", result.Detail, "resume_at_ms", next)
@@ -86,12 +92,12 @@ func (w *Worker) Tick(ctx context.Context, nowMS int64) int {
 			attempts := int64(row.Attempts) + 1
 			delay := backoffS[minInt(int(attempts)-1, len(backoffS)-1)]
 			next := nowMS + delay*1000
-			_ = w.Repo.FailOutbox(ctx, row.ID, row.ItemID, result.ErrorCode, attempts, next, false)
+			w.fail(ctx, row, result.ErrorCode, attempts, next, false, logger)
 			logger.Warn("投递失败，稍后重试", "item", row.ItemID, "op", row.Op, "code", result.ErrorCode, "delay_s", delay)
 		default:
 			// 400/413 等：payload 有问题，重试也不会成功 → 标 failed 出队，让人在界面看到。
 			attempts := int64(row.Attempts) + 1
-			_ = w.Repo.FailOutbox(ctx, row.ID, row.ItemID, result.ErrorCode, attempts, nowMS, true)
+			w.fail(ctx, row, result.ErrorCode, attempts, nowMS, true, logger)
 			logger.Error("投递被 KS 拒绝（不重试）", "item", row.ItemID, "op", row.Op, "code", result.ErrorCode, "detail", result.Detail)
 		}
 	}
@@ -131,7 +137,7 @@ func (w *Worker) execute(ctx context.Context, row OutboxRow) Result {
 		}
 		return w.Client.Share(ctx, ShareRequest{
 			Owner: payload.OwnerOpenID, Kind: payload.Kind, Text: payload.Text,
-			Name: payload.Name, Expose: payload.Expose,
+			Name: payload.Name, Expose: payload.Expose, ReqID: row.ID,
 		})
 	case "revoke":
 		var payload struct {
@@ -141,9 +147,28 @@ func (w *Worker) execute(ctx context.Context, row OutboxRow) Result {
 		if err := json.Unmarshal(row.Payload, &payload); err != nil || payload.KsID == "" {
 			return Result{ErrorCode: "bad_payload"}
 		}
-		return w.Client.Revoke(ctx, payload.OwnerOpenID, payload.KsID)
+		return w.Client.Revoke(ctx, payload.OwnerOpenID, payload.KsID, row.ID)
 	default:
 		return Result{ErrorCode: "unknown_op"}
+	}
+}
+
+// completeFailed 处理"远端已成功，但本地记账失败"：不能当成本轮完成，
+// 退避后重放完成（共享有去重、撤回 404 视为成功，重放是安全且必要的）。
+func (w *Worker) completeFailed(ctx context.Context, row OutboxRow, nowMS int64,
+	code string, cause error, logger *slog.Logger) {
+	attempts := int64(row.Attempts) + 1
+	delay := backoffS[minInt(int(attempts)-1, len(backoffS)-1)]
+	logger.Error("投递结果记账失败，稍后重试", "item", row.ItemID, "op", row.Op,
+		"code", code, "err", cause, "delay_s", delay)
+	w.fail(ctx, row, code, attempts, nowMS+delay*1000, false, logger)
+}
+
+func (w *Worker) fail(ctx context.Context, row OutboxRow, lastError string,
+	attempts, nextAtMS int64, permanent bool, logger *slog.Logger) {
+	if err := w.Repo.FailOutbox(ctx, row.ID, row.ItemID, lastError, attempts, nextAtMS, permanent); err != nil {
+		// 记录失败本身失败：行会保持领取状态，TTL 后由下一轮重新领取。
+		logger.Error("记录投递结果失败", "item", row.ItemID, "op", row.Op, "err", err)
 	}
 }
 

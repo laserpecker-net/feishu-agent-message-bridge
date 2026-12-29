@@ -1,8 +1,10 @@
 """共享教材（KS）客户端访问层：身份头、三个端点、本机状态读取。
 
 **进程边界**（``KS-PROTOCOL.md`` §0）：只有 ``feishu-bridge events claim`` 与几个一次性
-CLI 命令会调 KS；bridge 常驻服务与 consumer 都不直连。所以这里没有连接池、没有后台线程、
-没有定时器、没有结果缓存（PROTOCOL §4：v1 无缓存）——一次调用开一次连接、用完就关。
+CLI 命令会调 KS；bridge 常驻服务与 consumer 都不直连。所以这里没有连接池、没有结果缓存
+（PROTOCOL §4：v1 无缓存）——一次调用开一次连接、用完就关。claim 路径例外：为守住
+700ms 的**绝对**截止线，会起一条 DNS 解析线程（信号量限 1）和一条到点 ``shutdown``
+socket 的定时线程（每次调用最多 1 条，``finally`` 取消并回收）。
 
 **HTTP 写接口（share/revoke/list/report）归本文件**：``bridge/cli.py`` 只做交互、确认与
 退出码（0/2/4），不自己拼请求；超时、重试、错误分类只有这一处实现（两套 socket/分类 =
@@ -29,6 +31,9 @@ CLI 命令会调 KS；bridge 常驻服务与 consumer 都不直连。所以这�
     usage     connect  50ms / read 150ms / 硬上限 200ms
     healthz   connect 300ms / read 200ms / 硬上限 500ms
 
+claim 路径另外受一条**总截止线**约束：retrieve、计量重放、usage、probe 共用
+``CLAIM_DEADLINE_MS``（700ms），每次调用只能取剩余预算，不能把它撑大。
+
 降级/熔断/半开/重放（PROTOCOL §3/§5/§9）**不在本文件**：F-06 在 ``bridge/`` 里加状态文件
 读写与退避，本层只负责"这一次调用结果是什么"，并把 ``counts_failure`` / ``retry_after_ms``
 这类判定原料交出去（判定表只此一份，避免两处各自解释 401/403/429）。
@@ -42,6 +47,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -62,6 +68,12 @@ DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 8477
 #: 请求体自检上限（PROTOCOL §6.5）：超了不发，返回 ``too_large``。
 MAX_BODY_BYTES = 60 * 1024
+#: 响应体自检上限：任何接口都不该回超过 4 MiB；超了按坏响应降级，不能无限读进内存。
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+#: 单次读取块大小。``HTTPResponse.read()`` 内部会一直 recv，慢速滴流只要每块都有进展
+#: 就能绕过 ``socket.settimeout``；这里改用 ``read1`` 一次只取"已经到"的一块，块与块
+#: 之间检查绝对截止线。
+READ_CHUNK_BYTES = 64 * 1024
 #: 一次 claim 最多 12 条 query（PROTOCOL §7），第 13 条起只走本地。
 MAX_QUERIES = 12
 #: ``local_hashes`` 请求级上限（SPEC §5.2）。
@@ -108,16 +120,22 @@ def _is_loopback(host):
 TEACHING_RETRY_DELAYS_S = (0.2, 0.5)
 REVOKE_RETRY_DELAYS_S = (0.3, 1.0)
 
-#: claim 的**总预算**（毫秒）：一次 claim 里 KS 相关调用（retrieve+usage+probe）的总时长上限。
-#: 回环（SSH 隧道）时代 700ms 够用；tailnet 直连单次往返 0.8–1.7s，700ms 会把 claim 打成超时
-#: （2026-12-01 圆桌 P0）。这里按 `knowledge.host` 是不是回环给两档，调用方只读这个函数。
-CLAIM_BUDGET_MS_LOOPBACK = 700
-CLAIM_BUDGET_MS_REMOTE = 4000
+#: claim 的**唯一总预算**（毫秒）：一次 claim 里所有 KS 远端调用（retrieve、计量重放、
+#: usage、probe）共享这条单调时钟截止线。地址远近不再给第二档预算——700ms 是 CONTRACTS
+#: §1193 的硬上限，慢链路只能降级回纯本地，不能把整条 claim 拖长。
+CLAIM_DEADLINE_MS = 700
 
 
-def claim_budget_ms(host):
-    """一次 claim 里 KS 块的总预算（毫秒）：非回环给到 4s。"""
-    return CLAIM_BUDGET_MS_LOOPBACK if _is_loopback(host) else CLAIM_BUDGET_MS_REMOTE
+def claim_deadline(now=None):
+    """一次 claim 的单调时钟截止线（秒）。"""
+    return (time.monotonic() if now is None else now) + CLAIM_DEADLINE_MS / 1000.0
+
+
+def remaining_ms(deadline):
+    """距截止线还剩多少毫秒；``None`` 表示没有截止线（管理写请求/兼容调用）。"""
+    if deadline is None:
+        return None
+    return int((deadline - time.monotonic()) * 1000)
 
 
 #: ``budget_ms``：≤8 条 query 给 300，9–12 条给 320（必须 < read 400，PROTOCOL §1）。
@@ -373,22 +391,190 @@ def headers(home, client_req_id=None):
 def _result(state='ok'):
     """一个公开函数的返回骨架。字段只增不减（PROTOCOL §6 契约演进）。"""
     return {'state': state, 'error_code': None, 'counts_failure': False,
+            'deadline_exhausted': False,
             'retry_after_ms': None, 'http_status': None, 'sent': False,
             'elapsed_ms': 0, 'req_id': None, 'api': None, 'rev': None,
             'hash_algo': None, 'norm_impl_hash': None, 'usage_suppressed': False,
             'contract_violations': 0, 'local_reject': False}
 
 
-def _call(cfg, method, path, payload, timeouts, extra_headers=None):
+#: 有截止线时 DNS 解析必须可中断：每次最多一个解析线程，且用非阻塞信号量占位。
+#: DNS 卡住时后续 claim 直接判超时，不会再起第二个线程（线程数有上界）；解析恢复后
+#: 信号量释放，下一轮 claim 自然恢复，不需要重启进程。
+_DNS_SLOT = threading.BoundedSemaphore(1)
+
+
+def _is_ip_literal(host):
+    """是否是 IPv4/IPv6 字面量（字面量不查 DNS，直接算 sockaddr）。"""
+    try:
+        socket.inet_pton(socket.AF_INET, host)
+        return True
+    except OSError:
+        pass
+    try:
+        socket.inet_pton(socket.AF_INET6, host.strip('[]'))
+        return True
+    except OSError:
+        return False
+
+
+class _ResolverBusy(socket.timeout):
+    pass
+
+
+def _resolve_with_deadline(host, port, deadline):
+    """在截止线内解析 ``host``，返回 ``getaddrinfo`` 的地址列表。
+
+    只用**一个**后台线程：拿不到槽位（上一次解析还没回来）立刻按超时返回，绝不排队、
+    再起线程。线程只做 ``getaddrinfo``，不碰 Store、不写任何文件。
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise socket.timeout('claim deadline hit before dns')
+    if _is_ip_literal(host):
+        address = host.strip('[]')
+        family = socket.AF_INET6 if ':' in address else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 0, '', (address, port))]
+    if not _DNS_SLOT.acquire(blocking=False):
+        raise _ResolverBusy('dns resolution already in flight')
+    box = []
+
+    def run():
+        try:
+            box.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except BaseException as error:  # noqa: BLE001 - 结果原样交回主线程
+            box.append(error)
+        finally:
+            _DNS_SLOT.release()
+
+    worker = threading.Thread(target=run, name='ks-dns', daemon=True)
+    try:
+        worker.start()
+    except Exception:
+        _DNS_SLOT.release()
+        raise
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        raise socket.timeout('dns deadline hit')
+    if not box:
+        raise socket.timeout('dns returned no result')
+    value = box[0]
+    if isinstance(value, BaseException):
+        raise value
+    return value
+
+
+def _connect_with_deadline(host, port, connect_timeout, deadline):
+    """在截止线内解析并连接；返回已连接的 socket（``HTTPConnection.sock``）。"""
+    last_error = None
+    for family, socktype, proto, _name, address in _resolve_with_deadline(host, port, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout('claim deadline hit before connect')
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(max(0.001, min(connect_timeout, remaining)))
+            sock.connect(address)
+            return sock
+        except OSError as error:
+            last_error = error
+            try:
+                sock.close()
+            except OSError:
+                pass
+    raise last_error or socket.timeout('no usable address before deadline')
+
+
+class _DeadlineShutdown:
+    """绝对截止线的兜底：到点 ``shutdown`` 已连接的 socket，打断阻塞中的 recv/send。
+
+    ``socket.settimeout`` 只是**单次系统调用**的上限。服务端每 100ms 滴一个响应头/
+    正文字节时，每次 recv 都有进展，超时永远不会触发，``getresponse()`` / ``read()``
+    就能把 700ms 的 claim 拖成任意长。这里用一条有界定时线程，到点直接
+    ``shutdown(SHUT_RDWR)``；``close()`` 在 finally 取消并 join 回收（每个请求最多一条）。
+    """
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self.fired = threading.Event()
+        self._timer = None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            self.fired.set()
+            return
+        timer = threading.Timer(remaining, self._fire)
+        timer.name = 'ks-deadline'
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _fire(self):
+        self.fired.set()
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self):
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+
+
+class _ResponseTooLarge(Exception):
+    """响应体超过 ``MAX_RESPONSE_BYTES``：按坏响应降级，不再继续读。"""
+
+
+def _read_response_body(response, sock, read_timeout, deadline):
+    """按块读响应体，块与块之间检查绝对截止线和大小上限。
+
+    不能直接 ``response.read()``：它内部会一直 recv，慢速滴流每块都有进展就能无限续命。
+    ``read1`` 只取"当前已经到"的一块，把预算检查放回主循环。
+    """
+    chunks = []
+    total = 0
+    # HTTP/1.0 的最后一次 read1 可以同时关闭响应和底层描述符。
+    # 此后不能再 settimeout，也不能把尚欠 Content-Length 的 EOF 当作确认。
+    while not response.isclosed():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout('hard deadline hit while reading body')
+        sock.settimeout(max(0.001, min(read_timeout, remaining)))
+        chunk = response.read1(READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            raise _ResponseTooLarge('response body > %d bytes' % MAX_RESPONSE_BYTES)
+        chunks.append(chunk)
+    if response.length:
+        raise http.client.IncompleteRead(b''.join(chunks), response.length)
+    return b''.join(chunks)
+
+
+def _deadline_reached(deadline):
+    """这次超时是否撞在 claim 的 700ms 线上（不是协议自己的 read 超时）。"""
+    return bool(deadline is not None and time.monotonic() >= deadline - 0.02)
+
+
+def _call(cfg, method, path, payload, timeouts, extra_headers=None, deadline=None):
     """发一次请求，返回 ``{sent, http_status, json, raw, error, elapsed_ms, req_id}``。
 
-    ``error`` 是 ``(kind, detail)``：``too_large_local`` / ``timeout`` / ``connect`` /
-    ``transport`` / ``bad_json``。其它异常一律归到 ``transport``——本函数不抛。
+    ``error`` 是 ``(kind, detail)``：``too_large_local`` / ``too_large_remote`` / ``timeout`` /
+    ``connect`` / ``transport`` / ``bad_json``。其它异常一律归到 ``transport``——本函数不抛。
+
+    ``deadline``（单调时钟秒）给 claim 用：解析、连接、发送、读取全部共用这一条线，
+    connect/read 超时都再取 ``min(协议值, 剩余)``；到点立刻返回，不再排下一跳。
+    ``None`` 保留管理写/读请求原来的行为（不改变 share/revoke/list/report 的预算）。
+
+    无论有没有 claim 截止线，协议硬上限（``timeouts[2]``）都是**绝对**的：到点由
+    :class:`_DeadlineShutdown` shutdown socket，慢速滴流不能靠"每次 recv 都有进展"续命。
     """
     result = {'sent': False, 'http_status': None, 'json': None, 'raw': b'',
-              'error': None, 'elapsed_ms': 0, 'req_id': None}
+              'error': None, 'elapsed_ms': 0, 'req_id': None, 'deadline_exhausted': False}
     started = time.monotonic()
-    timeouts = timeouts_for(cfg.get('host'), timeouts)
     data = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -397,29 +583,52 @@ def _call(cfg, method, path, payload, timeouts, extra_headers=None):
                            'body %d bytes > %d（发送前自检，PROTOCOL §6.5）'
                            % (len(data), MAX_BODY_BYTES))
         return result
+    if deadline is not None and deadline - started <= 0:
+        result['error'] = ('timeout', 'claim deadline exhausted before send')
+        result['deadline_exhausted'] = True
+        return result
+    timeouts = timeouts_for(cfg.get('host'), timeouts)
+    if deadline is not None:
+        remaining = max(0.001, deadline - started)
+        timeouts = tuple(min(value, remaining) for value in timeouts)
     request_headers = {'Content-Type': 'application/json; charset=utf-8',
                        'Accept': 'application/json'}
     request_headers.update(extra_headers or {})
     connect_timeout, read_timeout, hard_timeout = timeouts
+    # 本次调用的绝对截止线：协议硬上限与 claim 总预算取更早者。
+    cutoff = started + hard_timeout
     connection = None
+    sock = None
+    guard = None
     try:
+        # 先在有截止线的解析/连接里拿到 socket，再交给 HTTPConnection：避免它内部
+        # 再走一次不受预算约束的 getaddrinfo（DNS 也受同一条线约束）。
         connection = http.client.HTTPConnection(cfg['host'], cfg['port'],
-                                               timeout=connect_timeout)
-        connection.connect()
-        result['sent'] = True
-        remaining = hard_timeout - (time.monotonic() - started)
+                                                timeout=connect_timeout)
+        sock = _connect_with_deadline(cfg['host'], cfg['port'], connect_timeout, cutoff)
+        connection.sock = sock
+        guard = _DeadlineShutdown(sock, cutoff)
+        if guard.fired.is_set():
+            raise socket.timeout('hard deadline hit before send')
+        remaining = cutoff - time.monotonic()
         if remaining <= 0:
             raise socket.timeout('hard deadline hit before send')
-        connection.sock.settimeout(max(0.001, min(read_timeout, remaining)))
+        sock.settimeout(max(0.001, min(read_timeout, remaining)))
+        # 只有真的开始发请求才算 sent；连接建立后到点没发出去，不能记成 KS 的失败。
+        result['sent'] = True
         connection.request(method, path, body=data, headers=request_headers)
-        remaining = hard_timeout - (time.monotonic() - started)
+        remaining = cutoff - time.monotonic()
         if remaining <= 0:
             raise socket.timeout('hard deadline hit before read')
-        # read 超时是**协议常量**（retrieve 400 / usage 150 / probe 200），不能被"硬上限剩余"
-        # 顶大——否则慢 KS 会吃满硬上限，claim 的 700ms 预算当场被击穿。
-        connection.sock.settimeout(max(0.001, min(read_timeout, remaining)))
+        sock.settimeout(max(0.001, min(read_timeout, remaining)))
         response = connection.getresponse()
-        raw = response.read()
+        # HTTP/1.0 的 getresponse 会把 connection.sock 置空（响应 fp 还活着），
+        # 所以后面一律用我们自己持有的 sock，不能再用 connection.sock。
+        if guard.fired.is_set():
+            raise socket.timeout('hard deadline hit while reading headers')
+        raw = _read_response_body(response, sock, read_timeout, cutoff)
+        if guard.fired.is_set():
+            raise socket.timeout('hard deadline hit while reading body')
         result['http_status'] = response.status
         result['raw'] = raw
         result['req_id'] = response.getheader('X-KS-Req-Id')
@@ -429,17 +638,34 @@ def _call(cfg, method, path, payload, timeouts, extra_headers=None):
             except (ValueError, UnicodeDecodeError) as error:
                 result['error'] = ('bad_json', '%s: %s' % (type(error).__name__,
                                                           str(error)[:120]))
+    except _ResponseTooLarge as error:
+        result['error'] = ('too_large_remote', str(error))
     except socket.timeout as error:
+        result['resolver_busy'] = isinstance(error, _ResolverBusy)
         result['error'] = ('timeout', str(error)[:120] or 'read timeout')
+        result['deadline_exhausted'] = _deadline_reached(deadline)
     except ConnectionRefusedError as error:
         result['error'] = ('connect', str(error)[:120] or 'connection refused')
     except (OSError, http.client.HTTPException, ValueError) as error:
-        result['error'] = ('transport', '%s: %s' % (type(error).__name__, str(error)[:120]))
+        if guard is not None and guard.fired.is_set():
+            # 到点 shutdown 会让阻塞读抛 ENOTCONN/RemoteDisconnected 等，统一算超时。
+            result['error'] = ('timeout', 'hard deadline hit: %s' % type(error).__name__)
+        else:
+            result['error'] = ('transport', '%s: %s' % (type(error).__name__,
+                                                       str(error)[:120]))
+        result['deadline_exhausted'] = _deadline_reached(deadline)
     finally:
+        if guard is not None:
+            guard.close()
         if connection is not None:
             try:
                 connection.close()
             except Exception:  # noqa: BLE001 - 关连接失败不该影响判定
+                pass
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
                 pass
         result['elapsed_ms'] = int((time.monotonic() - started) * 1000)
     return result
@@ -489,6 +715,7 @@ def _apply_call_common(result, call):
     result['sent'] = call['sent']
     result['elapsed_ms'] = call['elapsed_ms']
     result['req_id'] = call['req_id']
+    result['deadline_exhausted'] = bool(call.get('deadline_exhausted'))
     return result
 
 
@@ -509,10 +736,18 @@ def _apply_call_failure(result, call):
         result['counts_failure'] = False
         result['detail'] = detail
         return result
+    if kind == 'too_large_remote':
+        # 服务端回了超过 4 MiB 的正文：按坏响应降级，并计一次 KS 失败（不是本地参数问题）。
+        result['state'] = 'degraded'
+        result['error_code'] = 'too_large'
+        result['counts_failure'] = True
+        result['detail'] = detail
+        return result
     result['state'] = 'degraded'
     result['error_code'] = 'timeout' if kind == 'timeout' else (
         'connect' if kind == 'connect' else 'transport')
-    result['counts_failure'] = True
+    result['counts_failure'] = not (call.get('resolver_busy') or (
+        call.get('deadline_exhausted') and not call.get('sent')))
     result['detail'] = detail
     return result
 
@@ -722,7 +957,7 @@ def _parse_results(payload, result):
 
 
 def fetch_remote(home, items, chat_type='p2p', budget_ms=None, local_hashes=None,
-                 norm_baseline=None, client_req_id=None):
+                 norm_baseline=None, client_req_id=None, deadline=None):
     """一次批量远端检索（``POST /v1/retrieve``）。**不抛异常**，按 ``state`` 判定。
 
     参数：``items=[{event_ref, text}]``（claim 顺序，只取前 12 条可查的）；
@@ -745,6 +980,14 @@ def fetch_remote(home, items, chat_type='p2p', budget_ms=None, local_hashes=None
             if cfg['error']:
                 result['detail'] = cfg['error']
             return result
+        from . import company, personal
+        policy = personal.config(home)
+        if "company_required" in policy or (Path(home) / "workspace.enabled").is_file():
+            if (not company.consent(policy, 'query', home) or not cfg['send_query_text']
+                    or not personal.allowed(policy,'reuse') or cfg['open_id'] != policy.get('target_open_id')
+                    or (policy['knowledge'].get('console') or {}).get('sync_paused')):
+                result['state'] = 'disabled'
+                return result
         queries, refs, truncated, short = _build_queries(items, cfg['send_query_text'])
         result['queries'] = refs
         result['queries_n'] = len(queries)
@@ -770,7 +1013,8 @@ def fetch_remote(home, items, chat_type='p2p', budget_ms=None, local_hashes=None
             'queries': queries,
         }
         extra = identity_headers(cfg['open_id'], cfg['label'], client_req_id)
-        call = _call(cfg, 'POST', '/v1/retrieve', payload, TIMEOUT_RETRIEVE, extra)
+        call = _call(cfg, 'POST', '/v1/retrieve', payload, TIMEOUT_RETRIEVE, extra,
+                     deadline=deadline)
         _apply_call_common(result, call)
         if call['error']:
             return _apply_call_failure(result, call)
@@ -816,7 +1060,7 @@ def _usage_events(events):
     return out
 
 
-def report_usage(home, events, phase='injected', client_req_id=None):
+def report_usage(home, events, phase='injected', client_req_id=None, deadline=None):
     """``POST /v1/usage``（整体替换集合，幂等）。**HTTP 200 即成功**，``applied`` 仅观测。
 
     ``events`` 可以是 ``{'<event_ref>': [teaching_id, ...]}`` 或 ``[{event_ref, teaching_ids}]``。
@@ -840,7 +1084,8 @@ def report_usage(home, events, phase='injected', client_req_id=None):
         payload = {'phase': phase if isinstance(phase, str) and phase else 'injected',
                    'events': normalized}
         extra = identity_headers(cfg['open_id'], cfg['label'], client_req_id)
-        call = _call(cfg, 'POST', '/v1/usage', payload, TIMEOUT_USAGE, extra)
+        call = _call(cfg, 'POST', '/v1/usage', payload, TIMEOUT_USAGE, extra,
+                     deadline=deadline)
         _apply_call_common(result, call)
         if call['error']:
             return _apply_call_failure(result, call)
@@ -871,7 +1116,7 @@ _HEALTH_INT_FIELDS = ('rev', 'schema', 'company_entries', 'allowed_open_ids', 'u
                       'wal_size_bytes', 'usage_rejected_total')
 
 
-def probe(home, send_open_id=True, client_req_id=None):
+def probe(home, send_open_id=True, client_req_id=None, deadline=None):
     """``GET /healthz``：探活 + （带 ``X-KS-Open-Id`` 时）读 ``you_allowed``。
 
     这是 403 之后判断"是否已回白名单"的唯一手段（PROTOCOL §3），也是稳态 1 次/小时的
@@ -900,7 +1145,8 @@ def probe(home, send_open_id=True, client_req_id=None):
             ref = make_client_req_id_value(client_req_id)
             if ref:
                 extra['X-KS-Client-Req-Id'] = ref
-        call = _call(cfg, 'GET', '/healthz', None, TIMEOUT_PROBE, extra)
+        call = _call(cfg, 'GET', '/healthz', None, TIMEOUT_PROBE, extra,
+                     deadline=deadline)
         _apply_call_common(result, call)
         if call['error']:
             return _apply_call_failure(result, call)
@@ -1805,8 +2051,10 @@ def status(home, now_ms=None, pending_n=None):
 
 
 __all__ = ['API_VERSION', 'HASH_ALGO', 'DEFAULT_HOST', 'DEFAULT_PORT', 'MAX_BODY_BYTES',
-           'MAX_QUERIES', 'MAX_LOCAL_HASHES', 'TIMEOUT_RETRIEVE', 'TIMEOUT_USAGE',
+           'MAX_RESPONSE_BYTES', 'MAX_QUERIES', 'MAX_LOCAL_HASHES',
+           'TIMEOUT_RETRIEVE', 'TIMEOUT_USAGE',
            'TIMEOUT_PROBE', 'BUDGET_SMALL', 'BUDGET_LARGE', 'MAX_BUDGET_MS', 'STATES',
+           'CLAIM_DEADLINE_MS', 'claim_deadline', 'remaining_ms',
            'WHAT_LEAVES', 'NORM_IMPL_HASH', 'BACKOFF_STEPS_MS', 'CIRCUIT_FAILURE_THRESHOLD',
            'HALF_OPEN_READ_TIMEOUT', 'HALF_OPEN_BUDGET_MS', 'PROBE_STEADY_MS',
            'PROBE_UNHEALTHY_MS', 'PROBE_NOT_ALLOWED_MS', 'STATE_LOCK_TIMEOUT_MS',

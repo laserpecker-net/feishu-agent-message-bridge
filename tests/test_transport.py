@@ -11,6 +11,24 @@ def completed(stdout='', stderr='', returncode=0):
     return subprocess.CompletedProcess(['/fake/lark'], returncode, stdout, stderr)
 
 
+class SelfWindowTests(unittest.TestCase):
+    def test_self_only_keeps_current_owner_mentions_and_retries_partial_windows(self):
+        user = Transport({'target_open_id': 'ou_owner'}, threading.Event())
+        msg = dict(message_id='om_yes', chat_id='oc_self', create_time='1100',
+                   sender={'id':'ou_owner'}, mentions=[{'id': {'open_id':'ou_owner'}}])
+        rows = [msg, msg, dict(msg, message_id='om_other', chat_id='oc_other'),
+                dict(msg, message_id='om_before', create_time='1099'),
+                dict(msg, message_id='om_old', deleted=True),
+                dict(msg, message_id='om_plain', mentions=[]),
+                dict(msg, message_id='om_not_me', sender={'id':'ou_other'})]
+        with patch.object(user, 'chat_messages', return_value=(rows, False)) as read:
+            result = user.search(1100, 5300, 'old_search_token', chat_id='oc_self')
+            read.assert_called_once_with('oc_self', 1100, 5300)
+        self.assertEqual(result, {'ids':['om_yes'], 'next_token':None, 'notice':'window_too_large'})
+        with self.assertRaises(TransportError):
+            user.search(1100, 5300, chat_id='')
+
+
 class DirectMessageTests(unittest.TestCase):
     """`send_dm` 是私聊求助的唯一出口：按 open_id 发、带幂等 uuid、响应里带 chat_id。"""
 

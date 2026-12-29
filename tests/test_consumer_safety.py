@@ -246,6 +246,84 @@ class WrappedAndMessageArgumentTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertFalse(safety.blocked_command(command), command)
 
+class ComparisonTests(unittest.TestCase):
+    def render(self, source, expression, reported, unit='元'):
+        spec = dict(expression=expression, reported=reported, unit=unit)
+        return safety.finalize_reply(json.dumps({'answer':'对方漏算了退款，实收错了', 'comparison':spec}),
+                                     source=source)['answer']
+
+    def test_recomputes_from_original_values_without_inventing_a_cause(self):
+        text = self.render('4 件，每件 16.35 元，退 1 件，运费 2 元，对方报价 55 元',
+                           '(4-1)*16.35+2', '55')
+        self.assertIn('51.05元', text)
+        self.assertIn('3.95元', text)
+        self.assertIn('无法判断原因', text)
+        self.assertNotIn('漏算', text)
+        self.assertIn('一致', self.render('0.1元加0.2元共0.3元','0.1+0.2','0.3'))
+
+    def test_omitted_line_item_and_missing_source_never_confirm_a_discrepancy(self):
+        text = self.render('明细10元、20元、30元，合计60元', '10+20', '60')
+        self.assertIn('30 未纳入算式', text)
+        self.assertIn('无法判断合计', text)
+        self.assertNotIn('比计算结果', text)
+        raw = json.dumps({'answer':'错误结论','comparison':dict(expression='1+2', reported='3')})
+        self.assertIn('不能判定', safety.finalize_reply(raw)['answer'])
+
+    def test_calculated_total_is_not_a_quote(self):
+        source = '某订单 4 件，每件 12 元。请算合计。'
+        text = self.render(source, '4 * 12', '48')
+        self.assertIn('48元', text)
+        self.assertNotIn('给出', text)
+        self.assertNotIn('漏算', text)
+        for changed, amount in [(source, '49'),(source+'另加 2 元','48'),(source+'再打 90%','48')]:
+            self.assertIn('不能判定', self.render(changed, '4*12', amount))
+
+    def test_time_count_describes_a_list_not_a_line_item(self):
+        source = '共有 3 天可比，分别为 8、3、10 单，表中合计 25 单'
+        text = self.render(source, '8+3+10', '25', '单')
+        for phrase in ('21单', '高 4单', '范围', '无法判断原因'):
+            self.assertIn(phrase, text)
+        self.assertNotIn('未纳入', text)
+        self.assertIn('不能判定', self.render(source, '3+8+3+10', '25', '单'))
+        self.assertIn('不能判定', self.render(source, '8+10', '25', '单'))
+        self.assertIn('不能判定', self.render(source, '3+3+10', '25', '单'))
+        self.assertIn('不能判定', self.render(source, '8+3+10', '3', '单'))
+
+    def test_period_count_must_match_the_actual_list_not_just_the_expression(self):
+        for source, expr in (
+            ('3天分别为8、10单，另补5单，合计23单', '8+10+5'),
+            ('3天分别为8、10、5单，另补4单，合计23单', '8+10+4'),
+            ('3天分别为8、10单，5单为补记，合计23单', '8+10+5'),
+            ('3天分别为8、10单，5箱，合计23单', '8+10+5'),
+            ('3个月依次是8、10、5、4单，合计23单', '8+10+5'),
+            ('3天分别为8、8、10单，另补10单，合计26单', '8+10+10'),
+        ):
+            with self.subTest(source):
+                self.assertIn('不能判定', self.render(source, expr, '26' if '26' in source else '23', '单'))
+        text = self.render('3天分别为8单，8单和10单，合计26单', '10+8+8', '26', '单')
+        self.assertIn('26单 一致', text)
+
+    def test_scope_label_does_not_hide_real_costs(self):
+        source = '2个月分别为8元、10元，另收2元，报价20元'
+        self.assertIn('2 未纳入算式', self.render(source, '8+10', '20'))
+        self.assertIn('一致', self.render('3天每天8元，报价24元', '3*8', '24'))
+        self.assertIn('一致', self.render('2个班次分别为4件和5件，合计9件', '4+5', '9', '件'))
+
+    def test_reuses_one_unit_price_for_sales_and_returns(self):
+        text = self.render('每件12元，售出6件后退2件，报价50元','12*6-12*2','50')
+        self.assertIn('48元', text)
+        self.assertIn('高 2元', text)
+        for expr in ('12*2*2', '12*2*12', '12*2+2*2'):
+            self.assertIn('不能判定', self.render('2件，每件12元，报价48元',expr,'48'))
+
+    def test_ungrounded_numbers_and_unsupported_expressions_do_not_pass(self):
+        for formula,quoted in [('2*8','20'),('2*9','22'),('2+2','20'),('2**9','20'),
+                               ('2/9','20'),('2e9+9','20'),('2*(9+','20'), ('2+__import__(1)','20')]:
+            with self.subTest(formula=formula):
+                self.assertIn('不能判定', self.render('2个，每个9元，合计20元',formula,quoted))
+        self.assertIn('不能判定', self.render('2个，每个9元，合计20元','2*9','20',unit='台'))
+
+
 class AnswerContractTests(unittest.TestCase):
     """The JSON answer contract must accept what models actually emit."""
 

@@ -7,6 +7,7 @@ import io
 import json
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from contextlib import redirect_stdout
@@ -124,6 +125,14 @@ class TaskFinishCases(unittest.TestCase):
         self.assertFalse(payload['changed'])
         self.assertEqual(payload['reason'], 'not-running')
 
+    def test_terminal_note_is_saved_once_on_replay(self):
+        task = self.running_task()
+        self.run_cli(['task', 'finish', task['id']])
+        for _ in range(2):
+            self.run_cli(['task', 'finish', task['id'], '--body-file', '-'], '补交说明')
+        notes = [step.get('note') for step in self.store.get_task(task['id'])['steps']]
+        self.assertEqual(notes.count('补交说明'), 1)
+
     def test_finish_unknown_task_exits_nonzero(self):
         with self.assertRaises(SystemExit) as caught:
             self.run_cli(['task', 'finish', 'tsk_missing'])
@@ -163,6 +172,16 @@ class TaskFinishCases(unittest.TestCase):
             self.run_cli(['task', 'finish', task['id'],
                           '--artifacts-dir', str(Path(self.temp.name) / 'nope')])
         self.assertIn('不是目录', str(caught.exception))
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'running')
+
+    def test_storage_error_rolls_back_entire_finish(self):
+        from unittest.mock import patch
+        task = self.running_task()
+        before = self.store.get_task(task['id'])
+        with patch.object(self.store, '_close_work_events', side_effect=RuntimeError('failed')):
+            with self.assertRaises(RuntimeError):
+                self.store.finish_task(before, 'done', time.time(), note='note', artifacts=[{'path': 'out'}])
+        self.assertEqual(before, self.store.get_task(task['id']))
 
     def test_finish_after_done_can_still_record_artifacts(self):
         task = self.running_task()

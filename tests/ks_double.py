@@ -38,7 +38,9 @@ def test_403_marks_not_allowed(ks):
 ``apply_scenario(name)`` / ``scenario_names()`` / ``last_request``。
 
 ``Response`` 字段：``status=200``、``json_body=None``、``raw_body=None``（优先于 json_body，
-用来造坏 JSON）、``headers=None``、``delay_ms=0``、``drop=False``（不回任何字节就断连）。
+用来造坏 JSON）、``headers=None``、``delay_ms=0``、``drop=False``（不回任何字节就断连）、
+``drip_ms=0`` / ``chunk_bytes=1`` / ``drip_headers`` / ``drip_body``（慢速滴流：块间 sleep，
+用来证明客户端有绝对截止线，而不是只靠 ``socket.settimeout``）。
 
 ``http_json(method, url, payload=None, headers=None, timeout=5.0) -> HTTPResult``
 （不抛 HTTPError；超时/连接失败照常抛 ``urllib.error.URLError``/``socket.timeout``）。
@@ -85,10 +87,15 @@ _NOTE_TEXT = '上架素材先走运营确认，再给设计出图。'
 
 
 class Response(object):
-    """一个待发出的响应。``json_body`` 与 ``raw_body`` 二选一（后者优先）。"""
+    """一个待发出的响应。``json_body`` 与 ``raw_body`` 二选一（后者优先）。
+
+    ``drip_ms`` > 0 时把响应头和/或正文切成 ``chunk_bytes`` 字节，每块之间 sleep
+    ``drip_ms``：用来复现"每次 recv 都有进展、``settimeout`` 永远不触发"的慢速滴流。
+    """
 
     def __init__(self, status=200, json_body=None, raw_body=None, headers=None,
-                 delay_ms=0, drop=False):
+                 delay_ms=0, drop=False, drip_ms=0, chunk_bytes=1,
+                 drip_headers=True, drip_body=True, body_omit_bytes=0):
         if json_body is not None and raw_body is not None:
             raise TypeError('json_body 与 raw_body 只能给一个')
         self.status = int(status)
@@ -97,6 +104,12 @@ class Response(object):
         self.headers = dict(headers or {})
         self.delay_ms = max(0, int(delay_ms))
         self.drop = bool(drop)
+        self.drip_ms = max(0, int(drip_ms))
+        self.chunk_bytes = max(1, int(chunk_bytes))
+        self.drip_headers = bool(drip_headers)
+        self.drip_body = bool(drip_body)
+        #: 故意少发末尾 N 字节（Content-Length 仍按完整正文）：模拟半截响应。
+        self.body_omit_bytes = max(0, int(body_omit_bytes))
 
     def payload_bytes(self):
         if self.raw_body is not None:
@@ -107,7 +120,8 @@ class Response(object):
         return json.dumps(body, ensure_ascii=False).encode('utf-8')
 
     def __repr__(self):
-        return 'Response(status=%d, delay_ms=%d, drop=%s)' % (self.status, self.delay_ms, self.drop)
+        return ('Response(status=%d, delay_ms=%d, drop=%s, drip_ms=%d)'
+                % (self.status, self.delay_ms, self.drop, self.drip_ms))
 
 
 def error_response(status, code, message=None):
@@ -309,6 +323,38 @@ class _Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._serve()
 
+    def _write_dripped(self, data, delay_ms, chunk_bytes):
+        """按 ``chunk_bytes`` 分块写并 sleep：客户端到点必须自己切断，不能靠单次 recv 超时。"""
+        for start in range(0, len(data), chunk_bytes):
+            self.wfile.write(data[start:start + chunk_bytes])
+            self.wfile.flush()
+            time.sleep(delay_ms / 1000.0)
+
+    def _serve_dripped(self, response, payload, req_id):
+        """手工写响应行/头，好让"响应头也滴流"这条路径可以单独测。"""
+        phrase = self.responses.get(response.status, ('Unknown',))[0]
+        lines = ['HTTP/1.0 %d %s\r\n' % (response.status, phrase),
+                 'Content-Type: application/json; charset=utf-8\r\n',
+                 'X-KS-Req-Id: %s\r\n' % req_id,
+                 'Content-Length: %d\r\n' % len(payload)]
+        for key, value in response.headers.items():
+            lines.append('%s: %s\r\n' % (key, value))
+        lines.append('\r\n')
+        header_bytes = ''.join(lines).encode('latin-1')
+        if response.drip_headers:
+            self._write_dripped(header_bytes, response.drip_ms, response.chunk_bytes)
+        else:
+            self.wfile.write(header_bytes)
+            self.wfile.flush()
+        if response.body_omit_bytes:
+            payload = payload[:-response.body_omit_bytes]
+        if self.command != 'HEAD':
+            if response.drip_body:
+                self._write_dripped(payload, response.drip_ms, response.chunk_bytes)
+            else:
+                self.wfile.write(payload)
+                self.wfile.flush()
+
     def _serve(self):
         double = self.server.double
         double._enter_handler()
@@ -339,16 +385,21 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             payload = response.payload_bytes()
             try:
-                self.send_response(response.status)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('X-KS-Req-Id', double.req_id)
-                self.send_header('Content-Length', str(len(payload)))
-                for key, value in response.headers.items():
-                    self.send_header(key, value)
-                self.end_headers()
-                if self.command != 'HEAD':
-                    self.wfile.write(payload)
-                    self.wfile.flush()
+                if response.drip_ms:
+                    self._serve_dripped(response, payload, double.req_id)
+                else:
+                    self.send_response(response.status)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('X-KS-Req-Id', double.req_id)
+                    self.send_header('Content-Length', str(len(payload)))
+                    for key, value in response.headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    if self.command != 'HEAD':
+                        if response.body_omit_bytes:
+                            payload = payload[:-response.body_omit_bytes]
+                        self.wfile.write(payload)
+                        self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 # 客户端已经超时走了：正常现象（慢响应场景就是测这个），不是错误。
                 self.close_connection = True

@@ -1,5 +1,13 @@
 # 飞书个人助手（Feishu Personal Assistant）
 
+公司个人助理首次安装和升级请先看[公司通道、本人授权与工作目录](docs/personal-pilot.md)。
+
+
+首次使用请看[同事使用指南与验收标准](docs/assistant-onboarding.md)。
+
+[个人助理工作台与飞书用法](docs/personal-assistant.md) · [跟进与设置](docs/workspace-control.md) · [Mac 入口](INSTALL-MACOS.md#个人工作台)
+
+
 用**你自己的飞书账号**收发消息：群里 @ 你的事件由本机会话里的 AI 接住并回复；需要动手的活，
 先起一张卡片等你点头，再交给**干活端**在独立目录里做，结果带回群里。
 
@@ -32,8 +40,10 @@
 这个桥把"被 @ 的消息"变成三件可以自动化的事：
 
 1. **回话**：AI 读懂消息、查资料、给出回答，挂在原消息下面（带引用）
-2. **派活要点头**：要动东西的活（改文件、跑命令、提交、发消息），先起卡等你批准
-3. **有人真的去干**：批准后由干活端在**独立目录**里执行，产物清单回群里
+2. **帮你办事**。在已启用的本人自聊里 @ 自己，写清要交付的文件和要求。信息足够时，助手会给出任务编号。其他人提出的任务先等你批准，超出自动执行范围的任务会提示等待人工接手。
+3. **查进度、收结果**。在本人自聊里发 `进度 1`，把数字换成实际卡号。助手会告诉你是否已经开工、遇到什么阻碍，以及结果和附件是否已经发送。
+
+例如，在本人自聊里 @ 自己后说「把这两笔订单做成 UTF-8 的 orders.csv，A 买 3 件，单价 29 元，B 买 2 件，单价 41 元。逐行算小计，最后加总数和总金额，在这里交付。」核对结果应为 5 件、169 元。
 
 桥自己**没有大脑**：它只负责采集、排队、发出去。回话与干活是两个职责不同的消费者进程。
 
@@ -55,15 +65,13 @@
 
 ## 关键特性
 
-- **出站唯一出口**：所有发出去的话都先落一张 outbox 行，发送后回读校验；核对不上就停在待人工，不重发
+- **出站唯一出口**：普通回复、任务结论和到点提醒先入队。普通回复再回读校验，提醒以平台受理为准。结果未知时需人工核实
 - **任务卡与审批**：四档批准（引用回复 / 唯一待批 / `执行` 命令 / 本人直派），有 TTL、有审计三件套
 - **一次一个目录**：每个活一个独立目录，产物是文件清单；**不假设 git**（同事机器上没有 git 也能干活）
 - **看得见附件**：有人在群里发图片/文件并 @ 我，附件会被真的下到本机（`<home>/inbound/<消息 id>/`，
   文件名由我们重写、单文件 ≤30 MB、7 天自动清理），模型读到的就是本机绝对路径；
   下载失败会在提示词里明说"有附件没读到"，不假装看过
-- **产物的产物真的回群里**：干活端跑完，除了那句摘要，产物文件会**作为飞书文件消息**单独发出来
-  （每次结论最多 3 个、≤20 MB，**发送前重新校验大小与摘要**——文件被换过就拒发）；
-  缺 `im:resource` 权限时降级成"群里只给路径"，不承诺发文件
+- **文件回到原会话**。摘要说明附件排队情况，实际发送前重新核对大小与内容摘要。权限不足或超过上限时会说明未排队的数量。详见[产物回传](CONTRACTS.md#产物回传outbox-kindfileschema-v122026-11-30)。
 - **失败必交接**：超时 / 被沙箱拦 / 机器睡过去，都给交接单（需求原文、卡在哪一步、产物、续跑命令）
 - **慢答复有心跳**：15 秒还没答完先说「收到，我先看一下」，60 秒报进度并带「卡在哪一步」，
   之后每静默 60 秒续报一句「还在看（N 分钟）」——**最多 7 条**（覆盖最长 7 分钟的回话预算；
@@ -77,7 +85,7 @@
   *平台能做我们没做*（卡片/语音）与 *平台就不行*（个人账号改不了已发出的消息、收不到卡片回调）
 - **卡住会早说**：干活端连续 10 分钟没有任何进展事件就判「卡住不动了」并交接，
   不会把 30 分钟预算烧完再只说一句「超时了」
-- **挂起开关**：`下班` / `上班`，挂起期间零采集零回复，重启保持
+- **挂起开关**：`下班` / `上班`，挂起时停止业务收发，保留本人控制通道，重启保持
 - **两端等价**：macOS（launchd）与 Windows（WSL2 + systemd）同一份代码，只有平台实现差异
 
 ---
@@ -89,12 +97,13 @@
 ```bash
 git clone https://github.com/laserpecker-net/feishu-agent-message-bridge.git
 cd feishu-agent-message-bridge
-python3 install.py --verify            # 构建 release + 起服务 + 跑 doctor
+python3 install.py --with-dsh-consumer --verify  # 安装桥、回话端和工作端
 feishu-bridge status                   # running_release / mode
 feishu-bridge doctor --assert; echo rc=$?
 ```
 
 前置：`lark-cli`（`npm i -g @larksuite/cli`）已登录你的飞书账号；AI 引擎（`dsh`）可用。
+首次安装默认暂停发送。先核对本人身份、两个消费者的角色及版本。确定要启用自动发送时运行 `feishu-bridge resume`，再检查 `feishu-bridge consumer status` 的 `reply_ready` 和 `feishu-bridge doctor --assert`。
 完整步骤见 [INSTALL-MACOS.md](INSTALL-MACOS.md)。
 
 ### Windows（WSL2 全内，推荐）
@@ -144,7 +153,7 @@ docs/            设计、历史与运维文档
 | `target_open_id` | 你本人的 open_id（只服务本人） |
 | `self_chat_ids` | 允许「本人发的消息也处理」的会话白名单 |
 | `signature` | 回复末尾的署名 |
-| `reply_to_bots` | 是否回复其他机器人（默认 `false`，避免 AI 互刷） |
+| `reply_to_bots` | 是否回复其他机器人。缺键时允许，如需避免互刷请显式设为 `false` |
 | `workbench` | 干活端用哪个工作台（`direct` / `cmd-interop`，CLI 路径与 home） |
 | `worker.work_root` | 干活目录根（Windows 上要放在 `/mnt/c/...`，即 `C:\...`） |
 
@@ -167,7 +176,7 @@ feishu-bridge chats --allow <oc_…>    # 解除某个会话的标记
 feishu-bridge status                # 进程、release、采集延迟、错误
 feishu-bridge doctor --assert       # 服务/心跳/token/release/worker/积压/消费者，fail 时退出码 1
 feishu-bridge consumer status       # 谁在领事件
-feishu-bridge hold -r "下班"        # 挂起（零采集零回复）
+feishu-bridge hold -r "下班"        # 挂起业务收发
 feishu-bridge release               # 恢复
 ```
 
@@ -178,7 +187,7 @@ Windows 上额外的只读复核：`sudo bash dist/wsl2/wsl/check-consumers.sh -
 ## 安全与隐私
 
 - 凭据、会话库、日志**只在本机**；`config.json` / 凭据文件权限 `0600`
-- 只处理 **@ 本人**的消息；私聊默认不采集，除非显式加入 `self_chat_ids`
+- 群里主要处理 @ 消息。本人自聊可自动启用，白名单会话和机器人私聊另有规则，见 [会话和命令边界](CONTRACTS.md#会话和命令边界)
 - 回复一律带署名，可区分"人说的"和"助手说的"
 - 仓库里带脱敏门禁（`pytest tests/test_repo_hygiene.py`），提交前会拦住真实 open_id / 内网地址 / 机器名
 - 公开仓库是由 `tools/export-public.sh` 生成的**单提交快照**，不含私有运维台账与历史

@@ -182,6 +182,13 @@ class UserIdentity(Identity):
             raise TransportError('service stopping', 'stopped')
         if before_request:
             before_request()
+        if (self.config.get('assistant_channel') or {}).get('provider','').startswith('fpa-'):
+            from .. import access, office_user
+            try:
+                if access.identity(self.config):
+                    return office_user.run(self.config,args)
+            except (OSError,ValueError):
+                raise TransportError('公司登录信息不可用，已停止。','authorization',retryable=False) from None
         try:
             process = subprocess.run([self.config['lark_binary']] + args, capture_output=True,
                                      text=True, env=self.env,
@@ -352,18 +359,34 @@ class UserIdentity(Identity):
                              'protocol', retryable=False)
 
     def search(self, start_ms, end_ms, page_token=None, chat_id=None):
-        """搜「@ 了我」的消息。默认只搜群；给 chat_id 时精确搜那一个会话。
+        """群按 @我 搜索。本人通道按指定会话读时间窗，避免等待搜索索引。"""
+        if chat_id is not None:
+            if not chat_id:
+                raise TransportError('Missing self chat id', 'protocol')
+            # 旧版搜索的游标不适用于消息列表。重读完整窗口，inbox 以消息 ID 去重。
+            messages, complete = self.chat_messages(chat_id, start_ms, end_ms)
+            ids = []
+            for msg in messages:
+                if (msg.get('chat_id') != chat_id or msg.get('deleted')
+                        or not self.is_owner((msg.get('sender') or {}).get('id'))
+                        or not self.is_mentioned(msg)):
+                    continue
+                try:
+                    created = int(msg['create_time'])
+                except (KeyError, TypeError, ValueError):
+                    raise TransportError('Self message missing create time', 'protocol') from None
+                # 飞书参数向下取整到秒，不能接收启用边界之前的消息。
+                if start_ms <= created < end_ms and msg['message_id'] not in ids:
+                    ids.append(msg['message_id'])
+            return {'ids': ids, 'next_token': None, 'notice': None if complete else 'window_too_large'}
 
-        传 chat_id 时不带 chat_type：教材私聊是 p2p，而 p2p 消息进不来正是这个通道要解决的
-        那个空洞。范围收窄到单个会话（实测 `filter.chat_ids` 生效），不会把别的私聊卷进来。
-        """
         def iso(value):
             # The installed search endpoint rejects fractional-second RFC3339 timestamps.
             return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat(timespec='seconds')
         params = {'page_size': 50}
         if page_token:
             params['page_token'] = page_token
-        scope = {'chat_ids': [chat_id]} if chat_id else {'chat_type': 'group'}
+        scope = {'chat_type': 'group'}
         body = {'query': '', 'filter': dict(scope, is_at_me=True,
                 time_range={'start_time': iso(start_ms), 'end_time': iso(end_ms)})}
         data = self.api('POST', '/open-apis/im/v1/messages/search', params, body, True)
@@ -402,10 +425,7 @@ class UserIdentity(Identity):
         return self.api('GET', '/open-apis/im/v1/chats/%s' % chat_id)
 
     def chat_messages(self, chat_id, start_ms, end_ms, page_size=50, max_pages=20):
-        """按时间窗读取指定会话的消息（用于自聊控制通道）。
-
-        `search()` 固定带 ``is_at_me + chat_type=group`` 过滤，看不到自聊（p2p）消息，
-        所以挂起开关的指令入口必须走"列出会话消息"这个接口。
+        """按时间窗读取指定会话的消息，供自聊扫描和挂起控制通道使用。
 
         单页最多 50 条，超过一页时必须跟着 ``page_token`` 读完；只读一页而把游标推到窗口末尾
         等于静默丢弃消息。返回 ``(messages, complete)``：``complete`` 为假表示页数到了

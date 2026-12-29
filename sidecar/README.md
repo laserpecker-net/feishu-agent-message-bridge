@@ -16,20 +16,7 @@ webhook 要求一个**公网可达的 HTTPS 入口**（域名 + 证书 + 签名�
 
 ## 安装
 
-**装桥时自动完成**：`install.py --identity-mode bot` 会把 `index.js`/`package.json` 复制到
-`<bridge home>/identity-sidecar-app/` 并在那里 `npm install --omit=dev`（幂等，跨 release 复用），
-缺 `npm` 或装依赖失败会在写单元**之前**报错并给下一步——不允许出现"单元装好了、进程一启动就崩"。
-
-手工排查时等价于：
-
-```bash
-cd "$HOME/Library/Application Support/FeishuPersonalAgent/identity-sidecar-app"
-npm install --omit=dev     # 只装 @larksuiteoapi/node-sdk
-node index.js              # 前台跑一次看日志
-```
-
-依赖为什么不在 release 里：release 必须是**不变副本**，而 node_modules 是运行时产物；
-另一个原因是 ESM 的 `import` 只从脚本所在目录往上找 `node_modules`，所以 app 与依赖必须同目录。
+机器人安装时由安装器在临时目录准备 SDK，再交给对应版本的 `sidecar/node_modules`。进程使用 `current/sidecar/index.js`。缺少依赖时安装失败，重新运行安装器准备依赖。回滚时校验目标版本的依赖是否在位。
 
 ## 运行（由桥自动拉起，一般不用手工跑）
 

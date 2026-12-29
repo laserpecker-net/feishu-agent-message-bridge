@@ -122,39 +122,22 @@ def test_verify_fails_when_a_consumer_runs_under_another_unit_name(tmp_path):
     assert result.returncode == 3
 
 
-def test_verify_asserts_the_consumer_runs_the_current_release():
-    # 光"重载"还不够：验收必须能发现"bridge 升级了但消费者还在跑旧代码"。
-    verify = (ROOT / 'dist' / 'wsl2' / 'wsl' / 'verify.sh').read_text()
-    assert 'consumer_release' in verify
-    assert 'ActiveEnterTimestamp' in verify
-    assert 'installed_at' in verify
-    # 旧 → 判 fail（不是 warn），否则 check 会给出 ok 的假象
-    assert 'bad consumer_release' in verify
-
-
-def test_verify_flags_a_consumer_that_still_runs_an_old_release(tmp_path):
-    """真跑一遍 verify.sh：消费者单元比当前 release 旧 → consumer_release 必须判 fail。
-
-    只做静态断言不够——这条检查的全部价值在于"它会不会真的响"。这里用假 systemd
-    （SYSTEMD_UNIT_DIR + PATH 里的假 systemctl）在 macOS 上也能跑。
-    """
+def test_verify_checks_loaded_version_for_both_roles(tmp_path):
     import subprocess
-
-    home = tmp_path / 'home'
-    (home / '.feishu-personal-agent').mkdir(parents=True)
     import time
-    consumer_start = time.mktime(time.strptime('Tue 2023-11-14 22:13:20', '%a %Y-%m-%d %H:%M:%S'))
-    (home / '.feishu-personal-agent' / 'installation.json').write_text(
-        '{"installed_at": %d}' % (int(consumer_start) + 100))
-    (home / '.feishu-personal-agent' / 'config.json').write_text('{"target_open_id": "ou_x"}')
-
+    from contextlib import closing
+    from bridge.store import Store
+    home = tmp_path / 'home'
+    root = home / '.feishu-personal-agent'
+    root.mkdir(parents=True)
+    (root / 'installation.json').write_text('{"release_id":"r2","service_scope":"system"}')
+    (root / 'config.json').write_text('{"target_open_id":"ou_x"}')
     unit_dir = tmp_path / 'units'
     unit_dir.mkdir()
     (unit_dir / 'io.feishu-agent.dsh-consumer.service').write_text('[Unit]\n')
 
     bindir = tmp_path / 'bin'
     bindir.mkdir()
-    # 消费者启动时间（1700000000）早于 release 落地时间（1700000100）→ 旧
     (bindir / 'systemctl').write_text(
         '#!/usr/bin/env bash\n'
         'if [ "$1" = show ]; then echo "Tue 2023-11-14 22:13:20 UTC"; exit 0; fi\n'
@@ -167,50 +150,29 @@ def test_verify_flags_a_consumer_that_still_runs_an_old_release(tmp_path):
     (bindir / 'lark-cli').write_text('#!/usr/bin/env bash\nexit 1\n')
     (bindir / 'lark-cli').chmod(0o755)
 
-    result = subprocess.run(
-        ['bash', str(ROOT / 'dist' / 'wsl2' / 'wsl' / 'verify.sh'), '--user', 'tester'],
-        capture_output=True, text=True,
-        env={'PATH': '%s:/usr/bin:/bin' % bindir, 'SYSTEMD_UNIT_DIR': str(unit_dir),
-             'HOME': str(home)})
-    assert 'VERIFY consumer_release=stale' in result.stdout, result.stdout
+    def verify():
+        return subprocess.run(
+            ['bash', str(ROOT / 'dist' / 'wsl2' / 'wsl' / 'verify.sh'), '--user', 'tester'],
+            capture_output=True, text=True,
+            env={'PATH': '%s:/usr/bin:/bin' % bindir, 'SYSTEMD_UNIT_DIR': str(unit_dir),
+                 'HOME': str(home)})
+    # WSL 验收时桥已在运行。保持写连接打开，让独立的只读检查能看到 WAL，
+    # 即使测试和系统 Python 使用的 SQLite 对最后一次关闭的处理不同。
+    with closing(Store(root / 'state.sqlite3')) as db:
+        db.register_consumer('dsh-main', 'dsh', time.time(), release='r2')
+        db.register_consumer('dsh-worker', 'dsh', time.time(), role='worker', release='r1')
+        result = verify()
+        assert 'VERIFY consumer_release=stale(dsh-worker)' in result.stdout, result.stdout
+        assert result.returncode == 3
+        db.register_consumer('dsh-worker', 'dsh', time.time(), role='worker', release='r2')
+        result = verify()
+        assert 'VERIFY consumer_release=ok' in result.stdout, result.stdout
+
+    # 读不到登记表不能把缺失的证据当作版本相符。
+    (root / 'state.sqlite3').write_bytes(b'not a database')
+    result = verify()
+    assert 'VERIFY consumer_release=unknown' in result.stdout, result.stdout
     assert result.returncode == 3
-
-
-def test_verify_accepts_a_consumer_that_was_restarted_after_the_release(tmp_path):
-    import subprocess
-
-    home = tmp_path / 'home'
-    (home / '.feishu-personal-agent').mkdir(parents=True)
-    import time
-    installed_at = time.mktime(time.strptime('Tue 2023-11-14 22:13:20', '%a %Y-%m-%d %H:%M:%S'))
-    (home / '.feishu-personal-agent' / 'installation.json').write_text(
-        '{"installed_at": %d}' % int(installed_at))
-    (home / '.feishu-personal-agent' / 'config.json').write_text('{"target_open_id": "ou_x"}')
-
-    unit_dir = tmp_path / 'units'
-    unit_dir.mkdir()
-    (unit_dir / 'io.feishu-agent.dsh-consumer.service').write_text('[Unit]\n')
-
-    bindir = tmp_path / 'bin'
-    bindir.mkdir()
-    (bindir / 'systemctl').write_text(
-        '#!/usr/bin/env bash\n'
-        'if [ "$1" = show ]; then echo "Tue 2023-11-14 22:40:00 UTC"; exit 0; fi\n'
-        'if [ "$1" = is-active ]; then echo active; exit 0; fi\n'
-        'exit 0\n')
-    (bindir / 'systemctl').chmod(0o755)
-    (bindir / 'getent').write_text(
-        '#!/usr/bin/env bash\necho "tester:x:1000:1000::%s:/bin/bash"\n' % home)
-    (bindir / 'getent').chmod(0o755)
-    (bindir / 'lark-cli').write_text('#!/usr/bin/env bash\nexit 1\n')
-    (bindir / 'lark-cli').chmod(0o755)
-
-    result = subprocess.run(
-        ['bash', str(ROOT / 'dist' / 'wsl2' / 'wsl' / 'verify.sh'), '--user', 'tester'],
-        capture_output=True, text=True,
-        env={'PATH': '%s:/usr/bin:/bin' % bindir, 'SYSTEMD_UNIT_DIR': str(unit_dir),
-             'HOME': str(home)})
-    assert 'VERIFY consumer_release=ok' in result.stdout, result.stdout
 
 
 def test_consumer_unit_name_is_one_fact_across_every_script():
@@ -261,7 +223,7 @@ def test_verify_reads_the_hold_schema_that_hold_py_actually_writes(tmp_path):
     (state / 'installation.json').write_text('{"installed_at": %d}' % int(time.time()))
     (state / 'status.json').write_text(json.dumps({
         'pid': 123, 'authenticated': True, 'sending_enabled': True,
-        'workers': {'collector': True, 'details': True, 'sender': True},
+        'workers': {'collector': True, 'details': True, 'sender': True, 'knowledge': True},
         'heartbeat_at': time.time(), 'last_search_at': time.time(),
         'running_release': 'abc', 'installed_release': 'abc',
         'mode': 'held', 'dropped_during_hold': 3,
@@ -347,11 +309,11 @@ def test_verify_takes_the_worker_list_from_the_code_not_a_copy():
     """
     body = (ROOT / 'dist' / 'wsl2' / 'wsl' / 'verify.sh').read_text()
     assert 'WORKER_NAMES' in body
-    assert "('collector', 'details', 'sender')" not in body
+    assert "('collector', 'details', 'sender', 'knowledge')" not in body
     assert 'bridge/service.py' in body
     # 名单本身仍由代码定义，且 run() 用的是它（不是另抄一遍字面量）
     service = (ROOT / 'bridge' / 'service.py').read_text()
-    assert "WORKER_NAMES = ('collector', 'details', 'sender')" in service
+    assert "WORKER_NAMES = ('collector', 'details', 'sender', 'knowledge')" in service
     assert 'for name in WORKER_NAMES:' in service
 
 
@@ -360,7 +322,7 @@ def _workers_lines(out):
 
 
 def test_verify_flags_a_missing_worker(tmp_path):
-    out, code = _run_verify_with_status(tmp_path, {'collector': True, 'details': True})
+    out, code = _run_verify_with_status(tmp_path, {'collector': True, 'details': True, 'knowledge': True})
     assert _workers_lines(out) == ['VERIFY workers=missing=sender'], out
     assert code == 3
 
@@ -368,7 +330,7 @@ def test_verify_flags_a_missing_worker(tmp_path):
 def test_verify_flags_a_worker_from_another_version(tmp_path):
     """status.json 里多出一个当前代码没有的 worker = 跑的不是这份代码。"""
     out, code = _run_verify_with_status(
-        tmp_path, {'collector': True, 'details': True, 'sender': True, 'analyst': True})
+        tmp_path, {'collector': True, 'details': True, 'sender': True, 'knowledge': True, 'analyst': True})
     assert _workers_lines(out) == ['VERIFY workers=extra=analyst'], out
     assert code == 3
 
@@ -377,7 +339,7 @@ def test_verify_accepts_exactly_the_workers_the_code_runs(tmp_path):
     # 这个最小 fixture 在别的断言上本来就红（launcher/lark_login/system_unit/consumer），
     # 所以只钉 workers 这一行：它必须是 ok，而不是 fallback。
     out, _code = _run_verify_with_status(
-        tmp_path, {'collector': True, 'details': True, 'sender': True})
+        tmp_path, {'collector': True, 'details': True, 'sender': True, 'knowledge': True})
     assert _workers_lines(out) == ['VERIFY workers=ok'], out
 
 
@@ -388,7 +350,7 @@ def test_doctor_checks_the_workers_the_code_actually_runs():
     这里抄的那份就会把健康机器报成「缺失=...」。doctor 是本机人和自动化最常看的那一眼。
     """
     cli = (ROOT / 'bridge' / 'cli.py').read_text()
-    assert "('collector', 'details', 'sender')" not in cli
+    assert "('collector', 'details', 'sender', 'knowledge')" not in cli
     assert 'from .service import WORKER_NAMES' in cli
 
 
@@ -398,7 +360,7 @@ def test_worker_list_is_not_copied_anywhere_in_runtime_code():
     2026-11-05 一次收口时发现它被抄了四处：verify.sh、doctor（cli.py）、setup.sh 验收、
     以及 PowerShell 测试夹具。每抄一次，worker 增减就会有一条通道假红或假绿。
     """
-    literal = "('collector', 'details', 'sender')"
+    literal = "('collector', 'details', 'sender', 'knowledge')"
     # service.py 是定义处，天然含这一行；其余任何文件都不许再出现
     targets = [p for p in (ROOT / 'bridge').rglob('*.py') if p.name != 'service.py']
     targets += [ROOT / 'dist' / 'wsl2' / 'wsl' / 'verify.sh',

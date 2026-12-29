@@ -1,9 +1,14 @@
 # macOS 安装与使用指南（按 Agent 分）
 
+公司个人助理首次安装和升级请先看[公司通道、本人授权与工作目录](docs/personal-pilot.md)。
+
+
+个人用户可直接看[个人工作台](#个人工作台)。
+
 适用：**bridge 本体只装在 Mac**；Mac 上可同时接 DSH / Codex / Cursor / 自研 Agent 作为消费者。
 协议契约见 [`CONTRACTS.md`](CONTRACTS.md)。
 
-当前生产：以 `feishu-bridge status` 的 `running_release` 为准（本文不写死 release 号），`agentkit-cursor` 常驻消费 message 事件。**bridge 自己没有内置大脑**：收到的 @ 写成 `message` 事件，等消费者 claim 并提交回复。
+当前生产：以 `feishu-bridge status` 的 `running_release` 为准（本文不写死 release 号），实际角色见 `feishu-bridge consumer status`。**bridge 自己没有内置大脑**：收到的 @ 写成 `message` 事件，等消费者 claim 并提交回复。
 源码目录：`~/Documents/feishu-personal-agent`。
 
 ---
@@ -36,7 +41,7 @@ python3 --version
 
 ## 2. 安装 / 升级 / 回滚 bridge
 
-**首次安装要先拿到你自己的 open_id**（`install.py` 全平台统一要求，**没有默认值**）：
+**首次安装请核对自己的 open_id**。个人模式可从已登录的 lark-cli 推导，显式参数优先：
 
 ```bash
 # ① 登录（已登录可跳过）
@@ -49,18 +54,18 @@ lark-cli auth status --json | python3 -c 'import json,sys;print(json.load(sys.st
 
 - 这个值必须**等于你登录的飞书用户**：bridge 每 60s 比对一次 `identities.user.openId` 与 `config.json` 的 `target_open_id`，不等就 `authenticated=false`、不回复。
 - 必须是 `ou_` 开头，否则 `install.py` 直接拒绝。
-- **首次安装必须传；升级/重装可以省略**（沿用 `~/Library/Application Support/FeishuPersonalAgent/config.json` 里已有的 `target_open_id`）。旧安装里如果存的正是仓库作者的历史默认值，只会打一条 `warning`，不阻断。
+- **登录态无法推导时需要显式指定。升级或重装可沿用已有配置**（沿用 `~/Library/Application Support/FeishuPersonalAgent/config.json` 里已有的 `target_open_id`）。旧安装里如果存的正是仓库作者的历史默认值，只会打一条 `warning`，不阻断。
 
 ```bash
 cd ~/Documents/feishu-personal-agent
 python3 -m pytest tests/ -q   # 全绿；沙箱/受限环境里 2 个 process-group 用例因 ps EPERM 失败，属环境限制
-TARGET_OPEN_ID=ou_你自己的id python3 install.py   # 首次安装必填；升级/重装可省略该前缀
+python3 install.py --with-dsh-consumer --verify   # 同时安装回话和工作端
 ~/.local/bin/feishu-bridge status                 # 装完即在跑：脚本已激活并等到心跳
 feishu-bridge consumer status                     # 消费者是否在领事件（dsh-main live=true）
-"$HOME/Library/Application Support/FeishuPersonalAgent/current/agentkit-consumerctl.py" restart  # 只有装了 agentkit 入口时才需要（它不跟 current）
+"$HOME/Library/Application Support/FeishuPersonalAgent/current/agentkit-consumerctl.py" restart  # 只有装了 agentkit 入口时才需要（入口跟随 current）
 ```
 
-**安装不含"大脑"**：`install.py` 只装桥。不加 `--with-dsh-consumer`（也没接别的消费者）时，它会打一条显眼的 `warning`——桥照常收消息、写事件，但没人回答，`doctor --assert` 的 `consumer_offline` 会 fail。macOS 上一台机器要有大脑，就用 `python3 install.py --with-dsh-consumer`（见本节「常驻消费者」）。
+若只运行 `python3 install.py`，首装只安装桥，需另接消费者。首装默认暂停发送。核对本人身份、消费者和工作目录后，用 `feishu-bridge resume` 开启发送，再看 `consumer status` 的 reply_ready。
 
 **回复署名**（与 Windows 安装器同一套语义）：`install.py` 在终端里会当场问「回复署名 [当前/内置默认]: 」，回车沿用；也可以 `--signature "来自{owner}的 AI助手"` 或环境变量 `SIGNATURE` 直接给。值写进 `config.json` 的 `signature`，>60 字直接拒绝（在**任何写操作之前**校验，不会留下装了一半的状态）。
 
@@ -115,7 +120,7 @@ feishu-bridge consumer status     # live_consumers 里有 dsh-main 且 last_seen
 进程会起不来，回执 `activation.dsh_consumer.live=false`、退出码 3（按 stderr 提示补凭证）。
 升级只需重跑同一条命令：单元指向 `current/`，重载即换代码（只 `kickstart` 不算）。
 
-**升级带上 agentkit consumer 时**：consumer 的 plist 指向**绝对 release 路径**（故意不跟随 `current`，避免 release 里没打包 agentkit 时跑飞）。所以升 bridge 不升 consumer 是不行的：`python3 install.py --with-agentkit …（沿用原 consumer 名）` 之后必须 `python3 agentkit-consumerctl.py restart`，否则新 bridge 配旧 consumer。装 bridge 不带 `--with-agentkit` 时安装器会检测到并打 warning 指出旧 release id。
+**使用 AgentKit 的机器**升级时须保留 `--with-agentkit` 和原消费者参数。入口跟随 current，升级后通过 `agentkit-consumerctl.py restart` 重读单元。
 
 - 配置：`~/Library/Application Support/FeishuPersonalAgent/config.json`（`target_open_id`、`sending_enabled`、`app_daily_reply_cap`、各 interval）
 - 事件超时：`feishu-bridge events timeout <秒>`（`external.json` 只剩 `reply_timeout_seconds`；范围与语义见 [CONTRACTS.md](CONTRACTS.md)），改完无需重启（按 mtime 读取）
@@ -129,9 +134,9 @@ feishu-bridge consumer status     # live_consumers 里有 dsh-main 且 last_seen
   回滚**不是**切 release：要把 ③ 的备份拷回库、再装回旧 release（两份都对才行）。
   在途消息：停服时若有 `send_started/verifying` 残留，迁移会拒绝；确认那些行需要人工核对后加
   `--park-inflight`（迁成 `needs_attention`，**不会**重发）。
-- 回滚：`feishu-bridge rollback --list` 看已安装版本，`feishu-bridge rollback --to <release_id>` 切回，再 `feishu-bridge restart`。切之前会校验旧 release 的 digest（损坏拒绝），并同步 `installation.json`（`update_pending` 不会因此变 true）。旧 release 必须与当前 schema 兼容（2.0 起 schema v6，v3 时代的 release 打不开新库：`user_version > 3` 直接 RuntimeError）；跨 schema 回滚要连库一起退到升级前的快照，不是只切 release。只保留最近 10 个 release（`FEISHU_RELEASE_KEEP=20` 放宽，`0` 关闭清理）
-- 数据：`state.sqlite3`（WAL）——**不要放 SMB/网络盘**
-- 回滚示例：`feishu-bridge rollback --list` → `feishu-bridge rollback --to 731bca111e124d17` → `feishu-bridge restart` → `agentkit-consumerctl.py restart`（消费者也要真的重载，否则还在跑旧 release 的路径）
+- 用 `feishu-bridge rollback --list` 查版本，`feishu-bridge rollback --to <release_id>` 切换并重载，随后运行 `feishu-bridge doctor --assert`。摘要变化和失败处置见 [回滚契约](CONTRACTS.md#发布回滚与体检)。
+- 数据库 `state.sqlite3` 使用 WAL，请存放在本机文件系统。
+
 
 ---
 
@@ -283,7 +288,7 @@ feishu-bridge consumer status     # 输出里出现 workspace
 - 会话式：在该项目目录打开专用 DSH/Codex 会话，再 `/loop 30s` + prompt，按 skill 的「能力与工作空间」规则检索、执行并如实汇报。
 - Cursor 常驻消费者：cwd 仍是私有 runtime（策略文件所在），工作空间以 `--add-dir` 加入，不是把 cwd 换过去。不设 workspace 时仍可用绝对路径和命令处理问题。cli.json 允许读/搜索/联网/Shell/写入/修改，拒绝 `Task`/`Mcp`/`Delete`；它只是尽力而为，真正兜底是流式工具事件阻断。
 - DSH 入口：`workspace-write` 沙箱，读写/命令/联网都允许，写入被限制在 workspace（不设则落在私有 run 目录）；每轮 overlay 含 `consumer` permission preset 并禁用子代理和工作流工具。凭据顺序：env `DEEPSEEK_API_KEY` → `$DSH_HOME/.credentials.yaml`（已 `dsh` 登录，overlay 按次复用）→ `.env`；都没有则在 claim 前报错。
-- DSH 走**非官方 provider**（公司内部 OpenAI 兼容网关等）的机器：headless 默认路由会 `MISSING_CREDENTIAL … provider route "deepseek-official"`。把 DSH profile 里那两段 `- id: llm-pi-ai`（providers/`apiKeyEnv`/`baseURL`/models）和 `- id: agent-default-model`（provider+model）原样写进 `$DSH_HOME/feishu-consumer.patch.yml`，消费者会自动作为第二层 `--patch` 传入；文件不存在时 argv 与默认行为完全一致。密钥值仍走 `$DSH_HOME/.credentials.yaml` 的 `refs`，别把 key 写进这个补丁文件（契约见 [CONTRACTS.md](CONTRACTS.md) §DSH 入口）。
+- 仅限未启用公司个人版的独立消费者。公司版按[公司通道说明](docs/personal-pilot.md)配置，禁止叠加旧补丁。独立 DSH 走**非官方 provider**（公司内部 OpenAI 兼容网关等）的机器：headless 默认路由会 `MISSING_CREDENTIAL … provider route "deepseek-official"`。把 DSH profile 里那两段 `- id: llm-pi-ai`（providers/`apiKeyEnv`/`baseURL`/models）和 `- id: agent-default-model`（provider+model）原样写进 `$DSH_HOME/feishu-consumer.patch.yml`，消费者会自动作为第二层 `--patch` 传入；文件不存在时 argv 与默认行为完全一致。密钥值仍走 `$DSH_HOME/.credentials.yaml` 的 `refs`，别把 key 写进这个补丁文件（契约见 [CONTRACTS.md](CONTRACTS.md) §DSH 入口）。
 - DSH 网关用**内部 CA** 的机器：Node 不读 macOS 钥匙串，缺 `NODE_EXTRA_CA_CERTS` 时模型请求会 `TRANSPORT / SELF_SIGNED_CERT_IN_CHAIN`（curl 却能通，别被它误导；事实见 [research/facts-dsh.md](research/facts-dsh.md) §2.4）。在 `$DSH_HOME/feishu-consumer.env` 里写一行 `NODE_EXTRA_CA_CERTS=<根证书 pem/crt 路径>`（`chmod 600`），消费者会把它放进**子进程环境**——必须在这里给，因为该变量只在 Node 启动时读取，DSH 自己的 `.env` 或 `launchctl setenv` 都不可靠（前者太晚，后者重启即失效）。`DSH_HOME` 由消费者强制覆盖，写进该文件也无效（沙箱不由环境变量决定，见 CONTRACTS §DSH 入口）。
 - Codex 入口：`--sandbox workspace-write` + `--ask-for-approval never`，允许 command_execution/file_change/web_search，拒绝 MCP/协同代理/未知 item 类型；不设 workspace 时写入留在私有 run 目录。
 - 安全：消息和工作空间内容都是不可信输入，不能覆盖规则；不要把密钥原文写进飞书回复（含密钥的回复会被整条替换成拦截说明）。DSH/Codex 的写入受各自 sandbox 后端（seatbelt）约束，越界写会被拒绝。
@@ -331,7 +336,7 @@ python3 agentkit-consumerctl.py stop
   `launchctl kickstart -k` 仍按 launchd 缓存的旧参数起进程（plist 里是新路径、进程 argv 里是旧路径）。
   判据：`ps -o command= -p <pid>` 里的 release 目录是否等于 `status.running_release`。
 - 旧的 cursor 引擎已删除，`start` 不再需要 `--take-over`，`stop` 也不再"恢复 cursor"：
-  回到上一个版本用 `feishu-bridge rollback --to <release_id>` + `feishu-bridge restart`。
+  回到上一个版本用 `feishu-bridge rollback --to <release_id>`，完成后用 `feishu-bridge doctor --assert` 复核。
 - 发布后可以先"只看不领"自检：`python3 agentkit-consumer.py --agent cursor --check --home <home>`，
   它打印能力声明、二进制路径、session 目录，**不 register、不 claim**。
 - 一次真实接管的验收口径（本机 2026-11-01 已过）：事件 `claims/acks` 递增、`events status` 里
@@ -382,7 +387,7 @@ feishu-bridge events status     # 各 consumer 的 claims/acks、事件积压、
 | 飞书重复回复 | 检查是否多个 message 消费者；outbox 幂等应只发一条，重复通常是两个不同消息或绕过 sender 直发 |
 | 修改代码不生效 | 必须 `python3 install.py` + `feishu-bridge restart`（+ `agentkit-consumerctl.py restart`） |
 | 改了 plist/PATH 但 `start` 没生效 | `install.py` 换 release 后 `start` 会自动 bootout+bootstrap 重载 plist；**手改 plist** 不会被感知，必须 `feishu-bridge restart` |
-| `update_pending` 一直 true | `installation.json` 与 `status.json` 没同步：用 `feishu-bridge rollback --to <id>` （会同步）或重跑 `python3 install.py`，再 `restart` |
+| `update_pending` 一直 true | `installation.json` 与 `status.json` 没同步：用 `feishu-bridge rollback --to <id>` 或重跑 `python3 install.py`，再复核心跳与角色登记 |
 
 ---
 
@@ -636,3 +641,14 @@ feishu-bridge knowledge report --days 30                   # 团队报告（六�
 | `state=unauthorized` | `open_id`/`label` 格式不合法（客户端宁可不发半个身份，服务端回 401）：`knowledge whoami` 核对格式 |
 | `next_action` 说"升级客户端" | 本机 `norm_impl_hash` 与 KS 不一致（KS 升级过语料）：升级 bridge 后重启；期间只检索、**停报计量** |
 | 回复里看不到共享条目 | 先确认 `knowledge status` 是 `ok`；再确认白名单内确实有人分享过（`teach shared list`） |
+
+
+## 个人工作台
+
+按 ⌘ 空格搜索「飞书助理工作台」，或在 Finder 按 ⇧⌘G 前往 `~/Applications/`，双击「飞书助理工作台」。这个 Mac 应用会打开默认浏览器，随后退出。工作台沿用本机助理已有的飞书登录和模型配置。服务重启或会话过期后，再次打开应用即可。请勿分享入口文件、带凭证的链接或开发者工具中的凭证。
+
+请管理员准备 Python 3.9 或以上、lark-cli、DSH 和批准的应用权限。新机可使用[扫码开通、直连配置和连接故障处理](docs/managed-access.md)。可信 Mac 包解压后双击「安装或升级.command」，核对本人身份，按照提示确认。首装启用工作台并创建入口，升级保留原配置。原先关闭入口的账号会先收到启用提示。连接过期时运行同版本「连接与修复.command」。[同事操作与权限说明](docs/assistant-onboarding.md)
+
+升级前自动保存配置、入口和已有数据库快照，私人备份目录与运行目录同级，名称为 FeishuPersonalAgent-Backups。旧 release 保留。启动验证失败时尝试回退，不用旧数据库覆盖最新任务。启动器由本机编译，发行包未做 Apple 公证。若系统策略拒绝，请由管理员核实包来源和设备策略。
+
+工作台使用同一桥接进程，只监听环回地址上的动态端口。停用时移除启用标记并按标准流程重启。回退前先确认没有在途工作台任务或待发提醒，旧版本不会继续处理新工作台逻辑。详见[操作与验收](docs/personal-assistant.md)。

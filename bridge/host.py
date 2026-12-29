@@ -214,7 +214,7 @@ def service_state(label=LABEL):
     return {'loaded': False, 'pid': None}
 
 
-def reload_service(label, service_path, unload_timeout=30, start_timeout=30):
+def reload_service(label, service_path, unload_timeout=30, start_timeout=30, *, scope=None):
     """把磁盘上刚写好的 unit 重新加载并启动；返回 {'ok','pid','attempts','error'}。
 
     为什么必须 bootout + bootstrap，而不是 `kickstart -k`：launchd **不会重读磁盘上的 plist**，
@@ -249,19 +249,28 @@ def reload_service(label, service_path, unload_timeout=30, start_timeout=30):
         while not state.get('pid') and time.monotonic() < deadline:
             time.sleep(0.2)
             state = service_state(label)
-        return {'ok': bool(state.get('loaded')), 'pid': state.get('pid'), 'attempts': attempt,
-                'error': None if state.get('loaded') else 'bootstrap 后 launchd 没有加载单元'}
+        return {'ok': bool(state.get('pid')), 'pid': state.get('pid'), 'attempts': attempt,
+                'error': None if state.get('pid') else 'bootstrap 后没有取得进程 PID'}
     environment = dict(os.environ)
     environment.setdefault('XDG_RUNTIME_DIR', '/run/user/%d' % os.getuid())
-    scope = service_state(label).get('scope', 'user')
-    command = ['systemctl'] + (['--user'] if scope == 'user' else [])
-    subprocess.run(command + ['daemon-reload'], capture_output=True, text=True, timeout=60, env=environment)
-    done = subprocess.run(command + ['restart', label], capture_output=True, text=True,
-                          timeout=60, env=environment)
+    scope = scope or service_state(label).get('scope', 'user')
+    command = ['systemctl']
+    if scope == 'user':
+        command.append('--user')
+    elif os.geteuid() != 0:
+        command = ['sudo', '-n'] + command
+    # WSL 托管只允许精确匹配的 *.service 参数。
+    unit = label if label.endswith('.service') else label + '.service'
+    for args in (['daemon-reload'], ['restart', unit]):
+        done = subprocess.run(command + args, capture_output=True, text=True, timeout=60, env=environment)
+        if done.returncode:
+            return {'ok': False, 'pid': None, 'scope': scope, 'attempts': 1,
+                    'error': (done.stderr or done.stdout).strip()[:200] or
+                             'systemctl %s exit %d' % (args[0], done.returncode)}
     state = service_state(label)
-    return {'ok': done.returncode == 0 and bool(state.get('loaded')), 'pid': state.get('pid'),
-            'attempts': 1, 'error': None if done.returncode == 0
-            else ((done.stderr or done.stdout).strip() or 'systemctl restart exit %d' % done.returncode)}
+    ok = bool(state.get('scope') == scope and state.get('active') and state.get('pid'))
+    return {'ok': ok, 'pid': state.get('pid'), 'scope': scope, 'attempts': 1,
+            'error': None if ok else '重载后未在原作用域取得活动进程'}
 
 
 def service_definition(home, launcher, label=LABEL, args=('foreground',), log_prefix=None):

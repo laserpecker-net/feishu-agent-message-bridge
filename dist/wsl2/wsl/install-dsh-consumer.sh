@@ -52,7 +52,7 @@ HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 HOME_BRIDGE="$HOME_DIR/.feishu-personal-agent"
 # 消费者入口来自 release（current 软链），不来自仓库树：升级只需重启单元，不需要重新装包。
 CONSUMER_ENTRY="$HOME_BRIDGE/current/dsh-consumer.py"
-[ -f "$CONSUMER_ENTRY" ] || fail "缺 $CONSUMER_ENTRY：先跑 install.py（每个 release 都自带消费者运行时）"
+[ -f "$CONSUMER_ENTRY" ] || fail "缺 ${CONSUMER_ENTRY}：先跑 install.py（每个 release 都自带消费者运行时）"
 [ -x "$HOME_BRIDGE/bin/feishu-bridge" ] || fail "缺 $HOME_BRIDGE/bin/feishu-bridge（先跑 install-windows.ps1 / setup.sh）"
 [ -n "$WORKSPACE" ] || WORKSPACE="$HOME_DIR/dsh-workspace"
 # 旧命名的 unit（含作者姓名拼音）在装新 unit 之前先清掉：留着会和新单元抢同一个 home。
@@ -110,7 +110,19 @@ fi
 
 DSH_HOME="${DSH_HOME:-$HOME_DIR/.dsh}"
 CRED=""
-if [ -s "$ENV_FILE" ] && grep -q '^DEEPSEEK_API_KEY=.\+' "$ENV_FILE" 2>/dev/null; then
+UNIT_ENV="EnvironmentFile=-$ENV_FILE"
+if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("company_required") else 3)' "$HOME_BRIDGE/config.json"; then
+  UNIT_ENV=""
+  DSH_HOME="$HOME_DIR/.dsh"
+  PROFILE="$(python3 -c 'import json,re,sys
+v = (json.load(open(sys.argv[1])).get("assistant_channel") or {}).get("provider","")
+if re.fullmatch(r"fpa-[a-f0-9]{20}",v): print(v)' "$HOME_BRIDGE/config.json")"
+  [ -z "$PROFILE" ] || DSH_HOME="$HOME_DIR/.feishu-assistant-access/$PROFILE/model"
+  [ -f "$DSH_HOME/.credentials.yaml" ] || fail "请 IT 为本人配置公司通道引用的受管凭据，然后重试"
+  CRED="signin:$DSH_HOME/.credentials.yaml"
+elif [ "$?" -ne 3 ]; then
+  fail "无法核对模型通道，请修复配置后重试"
+elif [ -s "$ENV_FILE" ] && grep -q '^DEEPSEEK_API_KEY=.\+' "$ENV_FILE" 2>/dev/null; then
   CRED="env:$ENV_FILE"
 elif [ -f "$DSH_HOME/.credentials.yaml" ]; then
   CRED="signin:$DSH_HOME/.credentials.yaml"
@@ -140,7 +152,7 @@ fi
 # ---- 安装单元 ---------------------------------------------------------------
 mkdir -p "$ENV_DIR"
 chmod 0755 "$ENV_DIR"
-if [ ! -f "$ENV_FILE" ]; then
+if [ -n "$UNIT_ENV" ] && [ ! -f "$ENV_FILE" ]; then
   cat > "$ENV_FILE" <<'EOF'
 # feishu-bridge DSH consumer 的凭证（root 可读，0600）。二选一：
 #   1) DEEPSEEK_API_KEY=sk-xxxx
@@ -168,7 +180,7 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=DSH_HOME=$DSH_HOME
 # release 是不可变副本：禁止写 __pycache__，否则一次运行后目录内容就与 receipt 不一致。
 Environment=PYTHONDONTWRITEBYTECODE=1
-EnvironmentFile=-$ENV_FILE
+$UNIT_ENV
 ExecStart=/usr/bin/python3 $CONSUMER_ENTRY --consumer $CONSUMER --kind dsh --home $HOME_BRIDGE --workspace $WORKSPACE
 Restart=always
 RestartSec=10

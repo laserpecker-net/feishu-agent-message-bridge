@@ -2,13 +2,13 @@
 
 三层事实，各归各的：
 
-1. **真身**是 ``home/teachings.jsonl``（追加日志，只由 ``bridge/teach.py`` 读写）；
+1. 控制台为正本，已确认资料从本机缓存读取；
 2. **派生索引**是 ``home/memory.sqlite3``：可以随时删掉、下次自动重建，删掉不丢任何记忆；
 3. **这一轮注入的内容**是 ``retrieve()`` 的返回值，形状仍是 ``teachings`` 块（charter/notes），
    所以 `agent_prompt.teaching_section` 的渲染和"六个渲染点共用同一段文本"的约束不变。
 
 为什么检索而不是全量：教材会越攒越多，全量注入会把 prompt 预算吃光，还会让不相关的旧条目
-干扰判断。检索的硬规则是——**准则（principle/style）必须全给**，资料（fact/pointer）只给
+干扰判断。检索的硬规则是——准则优先按预算提供，资料和教训只给
 和这条消息相关的；查不到相关资料的轮次，就一条资料都不给（不做"象征性塞几条"）。
 
 索引为什么用自造的中文分词：SQLite 的 FTS5 默认分词器把一串汉字当成**一个** token，
@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 from agent_prompt import TEACHING_MAX_CHARS
-from teach_tokens import tokens
+from teach_tokens import normalize, tokens
 
 from . import teach as teach_log
 
@@ -43,15 +43,15 @@ RECENCY_HALF_LIFE_DAYS = 180.0
 #: FTS 先粗筛多少个候选，再在 Python 里精排。200 条教材时等于"全进"，不影响结果。
 CANDIDATE_LIMIT = 80
 
-_INDEX_SCHEMA = 1
+_INDEX_SCHEMA = 2
 
 
 def cache_path(home):
     return Path(home) / INDEX_NAME
 
 
-def _token_text(text):
-    return ' '.join(tokens(text))
+def _words(entry):
+    return tokens(entry.get('name')) + tokens(entry.get('text'))
 
 
 def stamp_of(entries):
@@ -59,7 +59,7 @@ def stamp_of(entries):
     digest = hashlib.sha256()
     for entry in entries:
         digest.update(('%s\x1f%s\x1f%s\x1f%s\x1e' % (entry.get('id'), entry.get('kind'),
-                                                     entry.get('status'), entry.get('text'))
+                                                     entry.get('status'), (entry.get('name'), entry.get('text')))
                        ).encode('utf-8'))
     return '%s:%d' % (digest.hexdigest()[:32], len(entries))
 
@@ -116,11 +116,11 @@ class Index:
         """整表重建。真身是 jsonl，所以这里可以放心 DELETE 一切。"""
         self.connection.execute('DELETE FROM entries' if self.mode == 'fts5' else 'DELETE FROM entries_scan')
         if self.mode == 'fts5':
-            rows = [(entry['id'], entry['kind'], _token_text(entry.get('text')))
+            rows = [(entry['id'], entry['kind'], ' '.join(_words(entry)))
                     for entry in entries if isinstance(entry.get('text'), str)]
             self.connection.executemany('INSERT INTO entries(id,kind,tokens) VALUES(?,?,?)', rows)
         else:
-            rows = [(entry['id'], entry['kind'], _token_text(entry.get('text')))
+            rows = [(entry['id'], entry['kind'], ' '.join(_words(entry)))
                     for entry in entries if isinstance(entry.get('text'), str)]
             self.connection.executemany('INSERT INTO entries_scan(id,kind,tokens) VALUES(?,?,?)', rows)
         self._write_meta('stamp', stamp)
@@ -139,13 +139,10 @@ class Index:
         if self.mode == 'fts5':
             match = ' OR '.join('"%s"' % term.replace('"', '') for term in terms)
             placeholders = ','.join('?' for _ in kinds)
-            try:
-                rows = self.connection.execute(
-                    'SELECT id, bm25(entries) AS rank FROM entries '
-                    'WHERE entries MATCH ? AND kind IN (%s) ORDER BY rank LIMIT ?' % placeholders,
-                    (match,) + tuple(kinds) + (int(limit),)).fetchall()
-            except sqlite3.OperationalError:
-                return {}
+            rows = self.connection.execute(
+                'SELECT id, bm25(entries) AS rank FROM entries '
+                'WHERE entries MATCH ? AND kind IN (%s) ORDER BY rank LIMIT ?' % placeholders,
+                (match,) + tuple(kinds) + (int(limit),)).fetchall()
             return {row['id']: -float(row['rank']) for row in rows}
         wanted = set(terms)
         counts = {}
@@ -168,8 +165,9 @@ def index_entries(home):
     - 撤回/被归并的条目不是记忆，进索引会让"撤回"在检索层看起来没生效；
     - 准则（principle/style/feedback）每轮必给，不参与检索，也不需要进索引。
     """
-    return [entry for entry in teach_log.entries(home)
-            if entry['status'] == 'active' and entry['kind'] in teach_log.SEARCH_KINDS]
+    from . import km
+    entries, _ = km.catalog(home)
+    return [entry for entry in entries if entry['kind'] in teach_log.SEARCH_KINDS]
 
 
 def _open_index(home, entries):
@@ -198,62 +196,61 @@ def _open_index(home, entries):
     return index
 
 
-def _rank(entries, candidate_scores, query_terms, kinds, now_ms):
+def _rank(entries, candidate_scores, query_terms, kinds, now_ms, query=''):
     """精排：词面覆盖率 × 置信度 × 新近度。返回按分数降序的条目列表。"""
     total = max(1, len(entries))
     document_frequency = {}
     token_cache = {}
     for entry in entries:
-        token_cache[entry['id']] = set(tokens(entry.get('text')))
+        token_cache[entry['id']] = set(_words(entry))
     for term in query_terms:
         document_frequency[term] = sum(1 for values in token_cache.values() if term in values)
     wanted = set(query_terms)
     scored = []
     for entry in entries:
-        if entry['kind'] not in kinds:
+        if entry.get('paused') or entry['kind'] not in kinds:
             continue
-        if entry['id'] not in candidate_scores:
+        name = normalize(entry.get('name') or '')
+        exact = bool(query and name == query)
+        named = bool(query and len(name) >= 3 and name in query)
+        phrase = bool(query and len(query) >= 2 and query in normalize(entry['text']))
+        if entry['id'] not in candidate_scores and not (exact or named or phrase):
             continue
         present = token_cache[entry['id']]
         matched = wanted & present
-        if not matched:
+        if not matched and not (exact or named or phrase):
             continue
         weight = sum(math.log(1.0 + total / (1.0 + document_frequency.get(term, 0)))
                      for term in matched)
         coverage = len(matched) / float(len(wanted))
         score = weight * (0.5 + 0.5 * coverage) * float(entry.get('confidence') or 0.0)
         score *= _recency_weight(entry.get('at_ms'), now_ms)
-        scored.append((score, entry))
-    scored.sort(key=lambda item: (-item[0], item[1].get('id') or ''))
+        title_hits = len(set(tokens(name)) & wanted)
+        score *= 1 + title_hits / max(1, len(wanted))
+        # Exact titles cannot be crowded out by the full-text shortlist.
+        scored.append(((int(exact), int(named), int(phrase), score), entry))
+    scored.sort(key=lambda item: tuple(-n for n in item[0]) + (item[1].get('id') or '',))
     return [entry for _score, entry in scored]
 
 
 def _view(entry):
-    return {'id': entry['id'], 'kind': entry['kind'], 'expose': entry.get('expose'),
-            'text': entry['text'], 'at_ms': entry.get('at_ms')}
+    from . import km
+    return {**{k: entry.get(k) for k in ('id', 'kind', 'expose', 'text', 'at_ms', 'name')},
+            'version': km.version(entry)}
 
 
-def retrieve(home, text, max_chars=None, now=None):
-    """这一轮要注入的教材块。返回值形状与 ``teach.payload_block`` 相同，便于直接渲染。
-
-    规则（设计稿 §5.3）：
-    - 必修：``principle``/``style``/``feedback`` 里 status=active 且 confidence ≥ 0.5 的，
-      按「置信度 × 新近度」取前 20 条；
-    - 选修：拿消息正文去检索 ``fact``/``pointer``，最多 8 条；
-    - 预算：整段不超过 ``TEACHING_MAX_CHARS``，超了先砍资料、再砍置信度最低的准则，
-      并把"这一轮注入了 N 条 / 共 M 条"如实写进 ``omitted``，不假装全都给了。
-    """
+def retrieve(home, text, max_chars=None, now=None, *, catalog=None):
+    """Rank an already authorized catalog. Use local owner data for local diagnostics."""
     budget = TEACHING_MAX_CHARS if max_chars is None else int(max_chars)
     now_ms = (time.time() if now is None else now) * 1000.0
     if not teach_log.enabled_chat(home):
         return {'enabled': False}
-    current = teach_log.state(home)
-    block = {'enabled': True, 'rev': current['rev'], 'charter': [], 'notes': [],
-             'error': current['error'], 'used_ids': [], 'omitted': 0,
-             'index_mode': 'idle'}
-    active = [entry for entry in teach_log.entries(home) if entry['status'] == 'active']
+    from . import km
+    active, error = km.catalog(home) if catalog is None else catalog
+    block = {'enabled': True, 'rev': teach_log.state(home)['rev'], 'charter': [], 'notes': [],
+             'error': error, 'used_ids': [], 'omitted': 0, 'index_mode': 'idle'}
     charter = [entry for entry in active
-               if entry['kind'] in teach_log.CHARTER_KINDS
+               if not entry.get('paused') and entry['kind'] in teach_log.CHARTER_KINDS
                and float(entry.get('confidence') or 0) >= MIN_CHARTER_CONFIDENCE]
     charter.sort(key=lambda entry: (-float(entry.get('confidence') or 0.0),
                                     -float(entry.get('at_ms') or 0.0)))
@@ -276,8 +273,9 @@ def retrieve(home, text, max_chars=None, now=None):
             index = _open_index(home, dropping)
             block['index_mode'] = index.mode
             kind_list = tuple(teach_log.SEARCH_KINDS)
-            scores = index.candidates(sorted(set(query_terms)), kind_list)
-            ranked = _rank(dropping, scores, query_terms, kind_list, now_ms)[:NOTE_LIMIT]
+            skipped = sum(bool(r.get('paused')) for r in dropping)
+            scores = index.candidates(sorted(set(query_terms)), kind_list, CANDIDATE_LIMIT + skipped)
+            ranked = _rank(dropping, scores, query_terms, kind_list, now_ms, normalize(text))[:NOTE_LIMIT]
         except (sqlite3.Error, OSError):
             # 索引不可用不该让整轮没有教材：准则已经拿到了，资料这一段这轮就空着，
             # 并且把原因写进 error（doctor/teach status 里看得见）。

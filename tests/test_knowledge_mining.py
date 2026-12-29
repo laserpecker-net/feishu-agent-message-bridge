@@ -9,7 +9,15 @@ import pytest
 
 from bridge import knowledge_miner, knowledge_mining, knowledge_sync
 
+from tests.company_double import FakeCompany, installed
 from tests.test_knowledge_sync import FakeConsole
+
+
+@pytest.fixture(autouse=True)
+def company():
+    fake = FakeCompany(permitted=True)
+    with installed(fake):
+        yield fake
 
 
 @pytest.fixture()
@@ -173,9 +181,8 @@ def test_mine_incremental_forwards_include_group_and_max_questions(tmp_path, mon
 
     def fake_mine(*args, **kwargs):
         seen.update(kwargs)
-        return {'max_event_ms': 0}, []
+        return {'state': 'ok', 'max_event_ms': 0}, []
 
-    monkeypatch.setattr(knowledge_miner, '_llm_env_tuple', lambda home: ('http://x', 'k', 'm'))
     monkeypatch.setattr(knowledge_miner, 'mine', fake_mine)
     try:
         stats, _ = knowledge_miner.mine_incremental(
@@ -197,3 +204,76 @@ def test_read_config_defaults_off_and_clamps(tmp_path):
     cfg = knowledge_mining.read_config(tmp_path)
     assert cfg['enabled'] is True and cfg['include_group'] is True
     assert cfg['min_score'] == 1.0 and cfg['max_questions'] == 200
+
+
+def test_unauthorized_tick_does_not_mine_or_flush(tmp_path, console, monkeypatch, company):
+    home = make_home(tmp_path, console)
+    knowledge_mining.enqueue(home, [candidate()], min_score=0.0)
+    company.allowed = False
+    called = []
+    monkeypatch.setattr(knowledge_mining.knowledge_miner, 'tick', lambda *a, **k: called.append(1))
+    console.requests.clear()
+    result = knowledge_mining.tick(home, background=False)
+    assert result['mining'] == 'disabled', '授权关闭是正常停用'
+    assert result['authorized'] is False and result['error'] is None
+    assert called == []
+    assert len(knowledge_mining.read_outbox(home)) == 1, '未授权不许删已入队候选'
+    assert [row for row in console.requests if row[0] == 'POST'] == []
+    assert knowledge_mining.status(home)['authorized'] is False
+
+
+def test_flush_rechecks_permission_before_sending_queued_items(tmp_path, console, company):
+    home = make_home(tmp_path, console)
+    knowledge_mining.enqueue(home, [candidate()], min_score=0.0)
+    company.allowed = False
+    console.requests.clear()
+    report = knowledge_mining.flush(home, force=True)
+    assert report['ok'] is True and report['skipped'] == 'disabled'
+    assert report['authorized'] is False and report['remaining'] == 1
+    assert [row for row in console.requests if row[0] == 'POST'] == []
+    assert len(knowledge_mining.read_outbox(home)) == 1
+
+
+def test_enqueue_refuses_automatic_candidates_when_unauthorized(tmp_path, console, company):
+    home = make_home(tmp_path, console)
+    company.allowed = False
+    outcome = knowledge_mining.enqueue(home, [candidate()], min_score=0.0)
+    assert outcome['enqueued'] == 0 and outcome['denied'] == 'mining'
+    assert knowledge_mining.read_outbox(home) == []
+
+
+def test_mine_incremental_unauthorized_keeps_watermark_and_throttle(tmp_path, monkeypatch, company):
+    from bridge.store import Store
+    store = Store(str(tmp_path / 'state.sqlite3'))
+    store.set_meta(knowledge_miner.WATERMARK_KEY, 1234)
+    store.set_meta(knowledge_miner.LAST_RUN_KEY, 5678)
+    company.allowed = False
+    called = []
+    monkeypatch.setattr(knowledge_miner, 'mine', lambda *a, **k: called.append(1))
+    try:
+        stats, candidates = knowledge_miner.mine_incremental(tmp_path, store=store, dry_run=True)
+        assert stats['state'] == 'unauthorized'
+        assert stats['watermark_before'] is None and stats['watermark_after'] is None
+        assert candidates == [] and called == []
+        assert store.meta(knowledge_miner.WATERMARK_KEY) == 1234
+        assert store.meta(knowledge_miner.LAST_RUN_KEY) == 5678
+    finally:
+        store.close()
+
+
+def test_miner_tick_unauthorized_returns_diagnostic_without_thread(tmp_path, company):
+    company.allowed = False
+    stats = knowledge_miner.tick(tmp_path, background=True, force=True)
+    assert stats['state'] == 'unauthorized'
+    assert '未授权' in stats['error']
+
+
+def test_disabled_switch_stays_disabled_when_permission_is_off(tmp_path, console, monkeypatch, company):
+    """用户自己关掉的开关不因授权也关着而误报 unauthorized/error。"""
+    home = make_home(tmp_path, console, mining={'enabled': False})
+    company.allowed = False
+    called = []
+    monkeypatch.setattr(knowledge_mining.knowledge_miner, 'tick', lambda *a, **k: called.append(1))
+    result = knowledge_mining.tick(home, background=False)
+    assert result['mining'] == 'disabled' and result['error'] is None
+    assert called == []

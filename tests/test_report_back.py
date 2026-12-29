@@ -57,6 +57,15 @@ class ReportTextTests(unittest.TestCase):
         self.assertIn('2 分钟', body)
         report.speakable(body)  # 不含系统词
 
+    def test_short_file_job_has_no_local_path_or_group_promise(self):
+        body = report.group_done(answer='生成 /tmp/task/space/a.csv', space='/tmp/task/space',
+                                 duration_seconds=6.8, artifacts=[{'path':'a.csv', 'bytes':8}], files_out=1)
+        self.assertNotIn('/tmp/', body)
+        self.assertNotIn('群里', body)
+        self.assertIn('7 秒', body)
+        self.assertIn('排队回传', body)
+        self.assertIn('缺单价', report.group_blocked(kind='incomplete', detail='缺单价'))
+
     def test_every_kind_has_a_plain_line(self):
         for kind in ('timeout', 'no_final', 'lock_conflict', 'credential_missing',
                      'cli_unavailable', 'worktree', 'error'):
@@ -162,7 +171,8 @@ class WorkerCase(unittest.TestCase):
         self.assertEqual(row['kind'], 'say')
         self.assertEqual(row['inbox_id'], 'om_origin')       # 挂在原消息下面
         self.assertEqual(row['chat_id'], 'oc_group')
-        self.assertIn('干完了', row['body'])
+        self.assertIn('1 个文件未排队回传', row['body'])
+        self.assertIn('三份 csv 汇总好了', row['body'])
         self.assertEqual(self.store.get_task(task_id)['state'], 'done')
 
     def test_success_does_not_send_a_private_message(self):
@@ -257,16 +267,15 @@ class WorkerCase(unittest.TestCase):
 
         self.store.record_work_result = boom
         try:
-            with self.assertRaises(RuntimeError):
-                self.worker.tick()
+            self.assertEqual(self.worker.tick()['result'], 'retry')
         finally:
             self.store.record_work_result = original
-        self.assertEqual(len(self.outbox('work-result:%')), 1, '话应该已经排进去了')
-        self.assertEqual(self.events()[0]['state'], 'leased', '崩溃时不该 ack')
+        self.assertEqual(len(self.outbox('work-result:%')), 0, '提交失败必须撤销入队')
+        self.assertEqual(self.events()[0]['state'], 'pending', '提交失败时不该 ack')
 
         # 租约到期后重领：不许重跑，也不许重发
         self.store.connection.execute(
-            "UPDATE events SET state='pending',consumer=NULL,claim_token=NULL,lease_until=0"
+            "UPDATE events SET state='pending',consumer=NULL,claim_token=NULL,lease_until=0,next_due=0"
             " WHERE kind='work'")
         summary = self.worker.tick()
         self.assertEqual(summary.get('recovered'), True)

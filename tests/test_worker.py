@@ -100,6 +100,13 @@ class WorkerCase(unittest.TestCase):
         return self.store.claim_events('dsh-worker', time.time(), kind='work')
 
     # -- 1 干完、产物、账本 --------------------------------------------------
+    def test_delivery_state_independent_of_work_completion(self):
+        task_id = self.approved_task()
+        self.assertEqual(self.worker.tick()['result'], 'done')
+        self.assertTrue(self.store.work_progress(task_id, time.time())['delivery'])
+        self.store.connection.execute("UPDATE outbox SET state='needs_attention'")
+        self.assertEqual(self.store.work_progress(task_id, time.time())['delivery'], {'needs_attention'})
+
     def test_tick_runs_the_work_in_its_own_space_and_marks_the_task_done(self):
         task_id = self.approved_task()
         summary = self.worker.tick()
@@ -116,6 +123,49 @@ class WorkerCase(unittest.TestCase):
         events = self.store.connection.execute(
             "SELECT state FROM events WHERE kind='work'").fetchall()
         self.assertEqual([row['state'] for row in events], ['done'], '结论落账后事件要 ack 掉')
+
+    def test_hold_while_running_interrupts_and_saves_handoff(self):
+        task_id = self.approved_task()
+        run = self.fake.run
+        def interrupted(*args, **kwargs):
+            worker_module.hold.write_state(self.home, {'active': True, 'since_ms': int(time.time()*1000)})
+            self.store.drop_pending(time.time())
+            self.assertTrue(kwargs['stop'].is_set())
+            return run(*args, **kwargs)
+        self.fake.run = interrupted
+        self.assertEqual(self.worker.tick()['kind'], 'held')
+        self.assertEqual(self.store.get_task(task_id)['state'], 'failed')
+        self.assertTrue((self.home / 'work' / task_id / 'handoff.md').is_file())
+        self.assertIsNone(self.store.claim_outbox(time.time(), 120))
+
+    def test_hold_after_final_write_rolls_back_before_commit(self):
+        task_id = self.approved_task()
+        commit = self.worker._commit_result
+
+        def interrupt(*args):
+            result = commit(*args)
+            worker_module.hold.write_state(self.home, {'active': True, 'since_ms': int(time.time()*1000)})
+            return result
+
+        self.worker._commit_result = interrupt
+        self.assertEqual(self.worker.tick()['kind'], 'held')
+        self.assertEqual(self.store.get_task(task_id)['state'], 'failed')
+        self.assertIsNone(self.store.claim_outbox(time.time(), 120))
+
+    def test_hold_after_commit_preserves_unattempted_work_delivery(self):
+        task_id = self.approved_task()
+        self.assertEqual(self.worker.tick()['result'], 'done')
+        self.store.drop_pending(time.time())
+        self.store.drop_pending(time.time())
+        self.assertEqual(self.store.get_task(task_id)['state'], 'done')
+        self.assertEqual(self.store.claim_outbox(time.time(), 120)['kind'], 'say')
+
+    def test_failed_ack_rolls_back_task_and_conclusion(self):
+        task_id = self.approved_task()
+        self.store.ack_event = lambda *args, **kwargs: False
+        self.assertEqual(self.worker.tick()['result'], 'lease_lost')
+        self.assertEqual(self.store.get_task(task_id)['state'], 'running')
+        self.assertIsNone(self.store.claim_outbox(time.time(), 120))
 
     def test_report_failure_keeps_task_running_and_retries_result_delivery(self):
         """2026-12-17 回归：投递失败曾先把任务置 failed，重领时被当 stale ack，结论永久丢失。"""

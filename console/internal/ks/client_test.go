@@ -132,7 +132,7 @@ func TestReportSuccessIsOK(t *testing.T) {
 func TestRevokeNotFoundIsOK(t *testing.T) {
 	server := fakeKS(t, http.StatusNotFound, `{"ok":false,"error":{"code":"not_found","message":"no"}}`)
 	client := New(server.URL, "kb")
-	result := client.Revoke(context.Background(), "ou_a", "k-1")
+	result := client.Revoke(context.Background(), "ou_a", "k-1", "ob-1")
 	if result.Status != http.StatusNotFound || result.Stop || result.Retryable {
 		t.Fatalf("404 撤回应视为已撤回：%+v", result)
 	}

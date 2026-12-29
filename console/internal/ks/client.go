@@ -44,6 +44,8 @@ type ShareRequest struct {
 	Text   string
 	Name   string
 	Expose string
+	// ReqID 是这次共享的幂等键：同一 outbox 行重试时保持不变，KS 日志可据此对齐。
+	ReqID string
 }
 
 // Result 是所有 KS 调用的统一结果（错误分类在这里收敛，别处不再判断状态码）。
@@ -91,15 +93,17 @@ func (c *Client) Share(ctx context.Context, req ShareRequest) Result {
 	if req.Name != "" {
 		body["name"] = Normalize(req.Name)
 	}
-	return c.do(ctx, http.MethodPost, "/v1/teachings", req.Owner, body, writeTimeout, func(status int, payload map[string]any) Result {
-		return Result{Status: status, ID: stringField(payload, "id"), Deduped: payload["deduped"] == true}
-	})
+	return c.do(ctx, http.MethodPost, "/v1/teachings", req.Owner, body, writeTimeout, req.ReqID,
+		func(status int, payload map[string]any) Result {
+			return Result{Status: status, ID: stringField(payload, "id"), Deduped: payload["deduped"] == true}
+		})
 }
 
 // Revoke 撤回一条（POST /v1/teachings/{id}/revoke）。已不存在（404）当成功。
-func (c *Client) Revoke(ctx context.Context, owner, ksID string) Result {
+// reqID 与共享一样是重试不变的幂等键。
+func (c *Client) Revoke(ctx context.Context, owner, ksID, reqID string) Result {
 	path := "/v1/teachings/" + url.PathEscape(ksID) + "/revoke"
-	result := c.do(ctx, http.MethodPost, path, owner, nil, writeTimeout, func(status int, payload map[string]any) Result {
+	result := c.do(ctx, http.MethodPost, path, owner, nil, writeTimeout, reqID, func(status int, payload map[string]any) Result {
 		return Result{Status: status}
 	})
 	if result.Status == http.StatusNotFound {
@@ -110,19 +114,19 @@ func (c *Client) Revoke(ctx context.Context, owner, ksID string) Result {
 
 // Health 探活（带身份时 KS 会回 you_allowed）。
 func (c *Client) Health(ctx context.Context) Result {
-	return c.do(ctx, http.MethodGet, "/healthz", "", nil, readTimeout, nil)
+	return c.do(ctx, http.MethodGet, "/healthz", "", nil, readTimeout, "", nil)
 }
 
 // Report 取团队报告（GET /v1/report）——控制台的复利数字直接用它的口径，不自己算。
 func (c *Client) Report(ctx context.Context, owner string, days int) (map[string]any, Result) {
 	var payload map[string]any
-	result := c.do(ctx, http.MethodGet, fmt.Sprintf("/v1/report?days=%d", days), owner, nil, readTimeout,
+	result := c.do(ctx, http.MethodGet, fmt.Sprintf("/v1/report?days=%d", days), owner, nil, readTimeout, "",
 		func(status int, body map[string]any) Result { payload = body; return Result{Status: status} })
 	return payload, result
 }
 
 func (c *Client) do(ctx context.Context, method, path, owner string, body any, timeout time.Duration,
-	onSuccess func(int, map[string]any) Result) Result {
+	reqID string, onSuccess func(int, map[string]any) Result) Result {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -136,6 +140,9 @@ func (c *Client) do(ctx context.Context, method, path, owner string, body any, t
 		return Result{ErrorCode: "request_failed", Detail: err.Error()}
 	}
 	request.Header = c.headers(owner, nil)
+	if reqID != "" {
+		request.Header.Set("X-KS-Client-Req-Id", reqID)
+	}
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}

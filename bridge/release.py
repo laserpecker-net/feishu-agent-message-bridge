@@ -1,27 +1,4 @@
-"""Release identity: sha256 over the sorted runtime files (relative path + bytes).
-
-The id is the first 16 hex characters of that digest. This module ships **inside** every
-release (``releases/<id>/bridge/release.py``), so the installer, the running service, the
-CLI (rollback) and the tests all compute the same id from the same code instead of each
-carrying its own copy.
-
-"Runtime files" = ``bridge/*.py`` **plus** the root consumer modules in ``CONSUMER_FILES``
-(exactly what ``install.py`` always copies into the release). Covering them is not cosmetic:
-the reply text is produced by ``agent_prompt.py`` / ``dsh-consumer.py``, so a bridge-only
-digest left the release id — and therefore ``installed == running`` — unchanged while the
-code that writes replies had changed. That is how a hardcoded identity survived several
-upgrades unnoticed ([docs/HISTORY.md](../docs/HISTORY.md) §4).
-
-The set must be one that exists in **both** the source tree and ``releases/<id>/``, because
-``feishu-bridge rollback`` recomputes the id from the release dir and refuses a mismatch;
-that is why the optional agentkit layer (``agentkit-consumer*.py`` + ``agentkit/``) is not
-part of the digest — its own staleness check lives in ``install.py``/``consumerctl``.
-
-``teach_tokens.py`` is in the list for the same reason as ``agent_prompt.py``: it is imported
-by ``bridge/memory.py`` (the only implementation of tokens/normalize), so a release without it
-would fail at ``import bridge.memory`` — while a bridge-only digest would happily call that
-release identical to the source tree.
-"""
+"""运行文件由同一份相对路径清单驱动构建、回执、完整性检查和回滚。"""
 import hashlib
 from pathlib import Path
 
@@ -32,18 +9,52 @@ CONSUMER_FILES = ('dsh-consumer.py', 'dsh-worker.py', 'codex-consumer.py', 'cons
                   'consumer_safety.py', 'agent_prompt.py', 'teach_tokens.py')
 
 
+AGENTKIT_FILES = ('agentkit-consumer.py', 'agentkit-consumerctl.py')
+
+
+def _files(directory, extensions):
+    """拒绝运行目录中的链接。缓存与安装时生成的依赖不属于发布源码。"""
+    if directory.is_symlink():
+        raise ValueError('运行目录不能是符号链接：%s' % directory)
+    if not directory.is_dir():
+        return
+    for path in sorted(directory.iterdir()):
+        if path.name in ('__pycache__', 'node_modules'):
+            continue
+        if path.is_symlink():
+            raise ValueError('运行文件不能是符号链接：%s' % path)
+        if path.is_dir():
+            yield from _files(path, extensions)
+        elif path.suffix in extensions:
+            yield path
+
+
 def bridge_files(source):
-    """Sorted ``bridge/*.py`` for a repo root, a release dir, or any dir with a bridge/."""
-    bridge = Path(source) / 'bridge'
-    return sorted(bridge.glob('*.py')) if bridge.is_dir() else []
+    return list(_files(Path(source) / 'bridge', {'.py'}))
 
 
-def runtime_files(source):
-    """Sorted runtime files (``bridge/*.py`` + existing ``CONSUMER_FILES``) for a root/release."""
+def runtime_files(source, *, agentkit=None):
     root = Path(source)
-    paths = [path for path in bridge_files(root) if path.is_file()]
-    paths += [root / name for name in CONSUMER_FILES if (root / name).is_file()]
+    paths = bridge_files(root)
+    paths.extend(_files(root / 'sidecar', {'.js', '.mjs', '.cjs', '.json'}))
+    if agentkit is None:
+        # 校验已经构建好的目录时，以其实际打包的可选组件为准。
+        agentkit = (root / 'agentkit').exists() or any((root / f).exists() for f in AGENTKIT_FILES)
+    names = CONSUMER_FILES
+    if agentkit:
+        paths.extend(_files(root / 'agentkit', {'.py'}))
+        names += AGENTKIT_FILES
+    for name in names:
+        path = root / name
+        if path.is_symlink():
+            raise ValueError('入口不能是符号链接：%s' % path)
+        if path.is_file():
+            paths.append(path)
     return sorted(paths, key=lambda path: path.relative_to(root).as_posix())
+
+
+def manifest(root, *, agentkit=None):
+    return file_hashes(runtime_files(root, agentkit=agentkit), root=root)
 
 
 def sha256(path):
@@ -73,9 +84,9 @@ def digest(paths, root=None):
     return value.hexdigest()
 
 
-def release_digest(source):
-    return digest(runtime_files(source), root=Path(source))
+def release_digest(source, *, agentkit=None):
+    return digest(runtime_files(source, agentkit=agentkit), root=Path(source))
 
 
-def release_id(source):
-    return release_digest(source)[:16]
+def release_id(source, *, agentkit=None):
+    return release_digest(source, agentkit=agentkit)[:16]

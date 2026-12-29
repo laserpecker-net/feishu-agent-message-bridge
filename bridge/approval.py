@@ -349,17 +349,10 @@ def expire_cards(store, now, ttl_seconds=CARD_TTL_SECONDS, announce=None):
     for task in store.tasks('open', limit=500):
         if not is_expired(task, now, ttl_seconds):
             continue
-        cancelled = store.set_task_state(task['id'], 'cancelled', now)
+        cancelled = store.expire_card(task, now, ttl_seconds)
         if cancelled is None:
             continue
-        # 作废原因写进步骤账（``cancelled`` 状态本身没有"为什么"这一列）：审计要能区分
-        # "主人叫停"（有 approval_mid）与"没人理过期作废"（没有 approval_mid + 这一行）。
-        store.note_task(task['id'], 'card_expired：卡片过点没人批，自动作废', now)
-        # 正常 open 卡没有 work 事件；若回收/迁移留下了未收口事件，随作废一起关掉。
-        store.close_task_work_events(task['id'], now, 'card_expired')
-        record = dict(task)
-        record['state'] = 'cancelled'
-        record['expired'] = True
+        record = dict(cancelled, expired=True)
         expired.append(record)
         if announce is not None:
             announce(record)

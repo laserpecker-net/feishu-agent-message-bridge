@@ -45,6 +45,9 @@ func (s *Store) ItemsSinceForDevice(ctx context.Context, owner string, afterRev 
 	return out, rows.Err()
 }
 
+// ErrReferenceConflict 拒绝将同一设备引用绑定到另一段正文。
+var ErrReferenceConflict = errors.New("知识引用冲突，请核对原条目")
+
 // DeviceItem 是设备上报的一条内容（教材或候选）。
 type DeviceItem struct {
 	ClientRef  string
@@ -70,12 +73,19 @@ func (s *Store) UpsertDeviceItem(ctx context.Context, owner string, in DeviceIte
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// 两台机器同时提交时，引用检查与正文判重必须在同一个账号写锁内。
+	if _, err := tx.Exec(ctx, `SELECT open_id FROM person WHERE open_id=$1 FOR UPDATE`, owner); err != nil {
+		return nil, false, fmt.Errorf("锁定上报账号：%w", err)
+	}
 	if in.ClientRef != "" {
 		existing, err := getItemByClientRefTx(ctx, tx, owner, in.ClientRef)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, false, err
 		}
 		if existing != nil {
+			if existing.TextHash != in.TextHash || (existing.State == "rejected" && in.State == "private") {
+				return nil, false, ErrReferenceConflict
+			}
 			return existing, false, nil
 		}
 	}
@@ -140,6 +150,21 @@ func (s *Store) GetItemByClientRef(ctx context.Context, owner, clientRef string)
 	return getItemByClientRefTx(ctx, s.pool, owner, clientRef)
 }
 
+// GetItemForOwner 按服务端条目标识找条目，且必须属于当前用户。
+// 设备决策传 server_id 时只走这一条；查不到或不属于本人一律当不存在，不做 client_ref 回退。
+func (s *Store) GetItemForOwner(ctx context.Context, owner, itemID string) (*Item, error) {
+	row := s.pool.QueryRow(ctx,
+		`SELECT `+itemColumns+` FROM item WHERE id = $1::uuid AND owner_open_id = $2`, itemID, owner)
+	item, err := scanItem(row)
+	if errors.Is(err, ErrNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("按 id 查条目：%w", err)
+	}
+	return item, nil
+}
+
 type rowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
@@ -160,8 +185,10 @@ func getItemByClientRefTx(ctx context.Context, q rowQuerier, owner, clientRef st
 // UpsertMachine 记录一台机器的同步状态（capabilities 决定任务能派给谁）。
 func (s *Store) UpsertMachine(ctx context.Context, owner, label string, capabilities []string, nowMS int64) error {
 	_, err := s.pool.Exec(ctx,
+		// COALESCE 必须在子查询**外面**：从来没有 owner_rev 行的空账户也要落 0，
+		// 否则 last_rev 会拿到 NULL 并触发非空约束，首次设备同步直接 500。
 		`INSERT INTO machine (open_id, label, capabilities, last_sync_ms, last_rev)
-         VALUES ($1, $2, $3, $4, (SELECT COALESCE(rev, 0) FROM owner_rev WHERE open_id = $1))
+         VALUES ($1, $2, $3, $4, COALESCE((SELECT rev FROM owner_rev WHERE open_id = $1), 0))
          ON CONFLICT (open_id, label) DO UPDATE
            SET capabilities = EXCLUDED.capabilities, last_sync_ms = EXCLUDED.last_sync_ms,
                last_rev = EXCLUDED.last_rev`,

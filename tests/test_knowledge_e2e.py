@@ -58,21 +58,23 @@ class ClientSideE2E(unittest.TestCase):
         (home / 'teach.json').write_text(json.dumps(
             {'schema': 1, 'enabled': True, 'chat_id': 'oc_self', 'max_entries': 200,
              'max_item_chars': 500, 'max_inject_chars': 4000}), encoding='utf-8')
-        for index, (kind, text) in enumerate(teach_entries):
-            teach.append(home, teach.new_entry(kind, text, 'om_t%d' % index, NOW))
         config = {'target_open_id': DEFAULT_OPEN_ID}
         if knowledge:
             config['knowledge'] = {'enabled': True,
                                    'port': self.double.port if port is None else port,
                                    'label': DEFAULT_LABEL, 'scopes': ['company']}
         (home / 'config.json').write_text(json.dumps(config), encoding='utf-8')
+        for index, (kind, text) in enumerate(teach_entries):
+            teach.append(home, teach.new_entry(kind, text, 'om_t%d' % index, NOW))
         with store._transaction() as db:
             for offset, (mid, text) in enumerate(events):
+                db.execute("INSERT INTO inbox(id,state,received_at,chat_id,sender_id,sender_type,text) "
+                           "VALUES(?,'completed',?,'oc_self',?,'user',?)", (mid, NOW + offset, DEFAULT_OPEN_ID, text))
                 db.execute("""INSERT INTO events(kind,dedupe_key,payload,created_at,state,next_due)
                               VALUES('message',?,?,?,'pending',?)""",
                            ('message:' + mid,
                             json.dumps({'message_id': mid, 'chat_id': 'oc_self',
-                                        'sender_id': 'ou_sender', 'text': text},
+                                        'personal': True, 'sender_type': 'user', 'chat_type': 'p2p', 'sender_id': DEFAULT_OPEN_ID, 'text': text},
                                        ensure_ascii=False),
                             NOW + offset, NOW + offset))
         if reply_with is not None:
@@ -172,10 +174,12 @@ class ClientSideE2E(unittest.TestCase):
         requests_before = len(self.double.requests)
         # 下一轮（新进程语义：只读盘上的状态文件）不再发 retrieve
         with store._transaction() as db:
+            db.execute("INSERT INTO inbox(id,state,received_at,chat_id,sender_id,sender_type,text) "
+                       "VALUES(?,'completed',?,'oc_self',?,'user',?)", ('om_2', NOW + 1, DEFAULT_OPEN_ID, '另一条问题：包装尺寸'))
             db.execute("""INSERT INTO events(kind,dedupe_key,payload,created_at,state,next_due)
                           VALUES('message',?,?,?,'pending',?)""",
                        ('message:om_2', json.dumps({'message_id': 'om_2', 'chat_id': 'oc_self',
-                                                    'sender_id': 'ou_sender',
+                                                    'personal': True, 'sender_type': 'user', 'chat_type': 'p2p', 'sender_id': DEFAULT_OPEN_ID,
                                                     'text': '另一条问题：包装尺寸'}),
                         NOW + 1, NOW + 1))
         claimed = store.claim_events('win-main', NOW + 1, limit=50, lease_seconds=600)
@@ -430,12 +434,15 @@ def _claim(home, message_id, text, now=NOW):
     store = Store(home / 'state.sqlite3')
     try:
         store.register_consumer('win-main', 'other', now)
+        owner = json.loads((home / 'config.json').read_text())['target_open_id']
         with store._transaction() as db:
+            db.execute("INSERT INTO inbox(id,state,received_at,chat_id,sender_id,sender_type,text) "
+                       "VALUES(?,'completed',?,'oc_self',?,'user',?)", (message_id, now, owner, text))
             db.execute("""INSERT INTO events(kind,dedupe_key,payload,created_at,state,next_due)
                           VALUES('message',?,?,?,'pending',?)""",
                        ('message:' + message_id,
                         json.dumps({'message_id': message_id, 'chat_id': 'oc_self',
-                                    'sender_id': 'ou_sender', 'text': text},
+                                    'personal': True, 'sender_type': 'user', 'chat_type': 'p2p', 'sender_id': owner, 'text': text},
                                    ensure_ascii=False), now, now))
         claimed = store.claim_events('win-main', now, limit=50, lease_seconds=600)
         stderr = io.StringIO()

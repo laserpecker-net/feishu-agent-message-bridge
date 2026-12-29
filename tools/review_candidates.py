@@ -26,11 +26,11 @@ from bridge.knowledge_quality import (  # noqa: E402
     tier_of as k_tier_of,
 )
 from bridge.knowledge_miner import (  # noqa: E402
-    FORMULA_VER, append_ledger as core_append_ledger, assign_buckets, block_reason,
-    bucket_of, evidence_info, ledger_key, read_ledger as core_read_ledger,
+    FORMULA_VER, MINING_PURPOSE, append_ledger as core_append_ledger, assign_buckets,
+    block_reason, bucket_of, complete as llm_complete, evidence_info, ledger_key,
+    parse_candidates_json, permitted as mining_permitted, read_ledger as core_read_ledger,
     row_source_ref, text_hash,
 )
-from tools import mine_teachings as miner  # noqa: E402
 from tools.mine_teachings import FILTERS, filter_hits  # noqa: E402
 
 CANDIDATE_DIR = REPO / 'var' / 'candidates'
@@ -204,14 +204,15 @@ def knowledge_of(row):
     return {'k': float(k), 'tier': tier, 'parts': parts}
 
 
-def borderline_model_review(row):
-    """边界带轻量模型复核：返回 ``(approved, detail)``；缺 key/失败 → ``(None, 原因)``。"""
-    import os
-    base_url = os.environ.get('MINER_LLM_BASE')
-    api_key = os.environ.get('MINER_LLM_KEY')
-    model = os.environ.get('MINER_LLM_MODEL') or 'default'
-    if not base_url or not api_key:
-        return None, '缺 MINER_LLM_*（降级拒绝）'
+def borderline_model_review(row, home):
+    """边界带轻量模型复核：返回 ``(approved, detail)``；未授权/失败 → ``(None, 原因)``。
+
+    复核与挖掘走同一公司通道、同一授权（``mining``）：没有 base URL / key 参数，
+    地址、凭据与模型名都由 `bridge/company.py` 决定；错误信息只保留 company 侧
+    脱敏后的文案或异常类型名。
+    """
+    if not mining_permitted(home, MINING_PURPOSE):
+        return None, 'mining 未授权（company.permitted=false）'
     messages = [
         {'role': 'system',
          'content': ('你是团队共享教材的入库复核员。判断给定条目是否值得进入公司共享库：'
@@ -221,9 +222,12 @@ def borderline_model_review(row):
                                     % (row.get('name') or '', row.get('text') or '')},
     ]
     try:
-        items = miner.call_llm_messages(base_url, api_key, model, messages)
-    except RuntimeError as error:
+        content = llm_complete(home, MINING_PURPOSE, messages)
+    except ValueError as error:
         return None, '模型复核失败：%s' % str(error)[:120]
+    except Exception as error:  # noqa: BLE001 - 未知异常不回显原始报文
+        return None, '模型复核失败（%s）' % type(error).__name__
+    items = parse_candidates_json(content)
     if isinstance(items, dict):
         items = [items]
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
@@ -313,7 +317,7 @@ def quality_payload(row, roi):
             'k_parts': knowledge['parts'], 'roi': roi}
 
 
-def _validate_row(row, args):
+def _validate_row(row, args, home):
     """写前校验（D1-2/3/4）：返回 ``(code, reason)``；0 表示可写。"""
     if row.get('formula_ver') != FORMULA_VER:
         return 2, ('候选不是当前排序分版本（formula_ver=%s）：先跑 '
@@ -343,7 +347,7 @@ def _validate_row(row, args):
         if not getattr(args, 'review_borderline', False):
             return 2, ('边界带（K=%.3f，0.40–0.45）：默认拒绝；加 --review-borderline 做一次模型复核'
                        % k)
-        approved, detail = borderline_model_review(row)
+        approved, detail = borderline_model_review(row, home)
         if approved is None:
             return 2, '边界复核不可用：%s' % detail
         if not approved:
@@ -437,7 +441,7 @@ def _candidate_filter_hits(row, allow_biz=False):
 
 def _accept_one(row, args, home):
     """写一条候选到 KS（不保存文件）。返回 ``(code, detail)``；成功时 row 已回填。"""
-    code, reason = _validate_row(row, args)
+    code, reason = _validate_row(row, args, home)
     if code:
         return code, reason
     key = ledger_key(row)
@@ -536,7 +540,7 @@ def cmd_accept(rows, args, path, home, db_path):
         print('账本里这一条已被 --replace 撤回：重新写入（旧 ks_id=%s）' % row['ks_id'])
         row['status'] = 'pending'
         row.pop('ks_id', None)
-    code, reason = _validate_row(row, args)
+    code, reason = _validate_row(row, args, home)
     if code:
         print('拒绝：%s' % reason, file=sys.stderr)
         return code
@@ -597,7 +601,7 @@ def _accept_all(rows, args, path, home, pending_indexes):
         return 0
     # 整批预检：任何一条版本不一致/过滤器命中都不写（避免写一半才发现问题）。
     for index in selected:
-        code, reason = _validate_row(rows[index - 1], args)
+        code, reason = _validate_row(rows[index - 1], args, home)
         if code:
             print('拒绝：第 %d 条：%s' % (index, reason), file=sys.stderr)
             return code

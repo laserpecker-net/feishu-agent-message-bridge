@@ -6,21 +6,20 @@
 
 所以判据分两半：
 * 派活这件事（本文件）：``task direct`` 建账 → 按 ``owner_direct`` 立即批准 → 产生 work 事件
-  → 群里回一句回执，**不发卡、不私聊打扰**；
+  → 回执随原回复返回，**不发卡、不私聊打扰**；
 * 干活与回执：由 PR-3/PR-4 已有的链路负责（见 test_worker.py / test_report_back.py）。
 """
 
 import contextlib
 import io
 import json
-import sqlite3
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_prompt import card_section
+from agent_prompt import build_prompt, card_section
 from bridge import cli
 from bridge.store import Store
 import consumer_safety
@@ -83,7 +82,7 @@ class OwnerDirectCase(unittest.TestCase):
         return self.run_task('direct', '--chat', 'oc_group', '--origin-mid', mid,
                              stdin=json.dumps(card or CARD, ensure_ascii=False))
 
-    # --- 1. 主人写活：免批、派活、群里回一句、不发卡 --------------------------
+    # --- 1. 主人写活：免批、派活、合并回执、不发卡 --------------------------
     def test_owner_write_is_dispatched_without_a_card(self):
         mid = self.seed_message()
         with patch.object(cli, '_send_owner_notice', side_effect=AssertionError('不许发卡')):
@@ -108,13 +107,10 @@ class OwnerDirectCase(unittest.TestCase):
             self.assertEqual(payload['task_id'], task['id'])
             self.assertIn('README', payload['requirement'],
                           '任务书取卡片正文，不是来源消息原文')
-            # 群里那一句回执：走 outbox 的 say，挂在原消息下
-            says = store.connection.execute(
-                "SELECT inbox_id,chat_id,uuid FROM outbox WHERE kind='say'").fetchall()
-            self.assertEqual(len(says), 1)
-            self.assertEqual(says[0]['inbox_id'], mid)
-            self.assertEqual(says[0]['chat_id'], 'oc_group')
-            self.assertIn(task['id'], says[0]['uuid'])
+            # 消费者在原回复里合并回执，CLI 不重复向同一消息发 say。
+            self.assertEqual(store.connection.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+            self.assertEqual(result['work_scope'], 'worker')
+            self.assertEqual(result['card_no'], store.card_no_for(task['id']))
             # 没有任何私聊卡片（卡片的 uuid 前缀是 task-card:）
             cards = store.connection.execute(
                 "SELECT 1 FROM outbox WHERE uuid LIKE 'task-card:%'").fetchall()
@@ -219,21 +215,22 @@ class OwnerDirectCase(unittest.TestCase):
         finally:
             store.close()
 
-    # --- 5. 回执发不出去：活照派，但如实说 --------------------------------
-    def test_a_failed_receipt_does_not_undo_the_dispatch(self):
-        mid = self.seed_message()
-        with patch.object(Store, 'announce', side_effect=sqlite3.OperationalError('disk full')):
-            code, result = self.direct(mid)
-        self.assertEqual(code, 0)
-        self.assertTrue(result['ok'])
-        self.assertFalse(result['receipt']['ok'])
-        self.assertIn('disk full', result['receipt']['error'])
-        store = self.open_store()
-        try:
-            self.assertEqual(store.get_task(result['task']['id'])['state'], 'running')
-        finally:
-            store.close()
+    def test_direct_receipt_uses_actual_scope_and_card_number(self):
+        import consumer_runtime
+        for mid, needs, expected in [('om_1', ['local-files'], '已排队'), ('om_2', ['production'], '需要人工接手')]:
+            self.seed_message(mid)
+            code, result = self.direct(mid, dict(CARD, needs=needs))
+            self.assertEqual(code, 0)
+            lines = consumer_runtime.action_receipts({'direct_work': CARD, 'direct_work_result': result})
+            self.assertEqual(len(lines), 1)
+            self.assertIn(expected, lines[0])
+            self.assertIn('进度 %s' % result['card_no'], lines[0])
 
+    def test_dispatch_cannot_change_source_chat(self):
+        mid = self.seed_message()
+        code, result = self.run_task('direct', '--chat', 'other', '--origin-mid', mid,
+                                     stdin=json.dumps(CARD))
+        self.assertEqual((code, result['stage']), (2, 'guard'))
 
     def test_executor_audit_is_written_by_the_worker_on_the_same_task(self):
         """免批不等于免审计：干活端领活时必须把 executor 写进这条任务（S4 余项判据）。
@@ -269,6 +266,16 @@ class OwnerDirectParsingTests(unittest.TestCase):
         direct = consumer_safety.normalize_direct_work(CARD)
         self.assertEqual(set(card), set(direct))
         self.assertEqual(card, direct)
+
+    def test_approval_reason_is_optional_only_when_owner_already_directed_the_work(self):
+        card = dict(CARD, needs=['local-files'])
+        card.pop('why_me')
+        reply = self.reply(direct_work=card)
+        self.assertNotIn('direct_work', reply['dropped'])
+        self.assertEqual(reply['direct_work']['needs'], ['local-files'])
+        self.assertIsNone(consumer_safety.normalize_task_card(card))
+        self.assertIsNone(consumer_safety.normalize_direct_work(dict(card, done_when='')))
+        self.assertIsNone(consumer_safety.normalize_direct_work(dict(card, touches=[])))
 
     def test_direct_work_without_touches_is_dropped_loudly(self):
         card = dict(CARD)
@@ -329,6 +336,20 @@ class DispatchWiringTests(unittest.TestCase):
                                        '--origin-mid', 'om_1'])
         self.assertEqual(json.loads(calls[0][1]), CARD)
 
+    def test_self_direct_reply_only_describes_goal_and_keeps_status_for_receipt(self):
+        import consumer_runtime
+        reply = dict(answer='已经全部发送！', direct_work={'summary': '汇总并交付清单'})
+        body = consumer_runtime.reply_body(reply)
+        self.assertIn('汇总并交付清单', body)
+        self.assertNotIn('已经全部发送', body)
+        goal = '生成销售明细' + '，分别核对商品与数量' * 6 + '，合计 169 元'
+        self.assertIn(goal, consumer_runtime.reply_body(
+            {'direct_work': {'summary': goal}}))
+        self.assertEqual(consumer_runtime.reply_body({'answer':'原文'}), '原文')
+        rejected = consumer_runtime.reply_body({'answer':'文件已生成', 'dropped':['direct_work']})
+        self.assertNotIn('已生成', rejected)
+        self.assertIn('没有直接执行', rejected)
+
     def test_dispatch_direct_reports_missing_payload_instead_of_raising(self):
         import consumer_runtime
         result = consumer_runtime.dispatch_direct(lambda *a, **k: {}, {'payload': {}}, CARD)
@@ -346,5 +367,14 @@ class OwnerDirectPromptTests(unittest.TestCase):
         self.assertIn('不许自己动手改东西', text)
         self.assertIn('只读的、一句话能答的，仍然直接答', text)
 
-    def test_private_chat_has_no_dispatch_protocol(self):
+    def test_owner_self_channel_can_request_files_without_teaching(self):
+        payload = {'chat_type': 'p2p', 'text': '把这两项数据整理成表'}
+        self.assertNotIn('direct_work', build_prompt(payload))
+        prompt = build_prompt(dict(payload, self_intent='infer'))
+        self.assertIn('direct_work', prompt)
+        self.assertIn('local-files', prompt)
+        self.assertNotIn('直接做，回报做了什么', prompt)
+        self.assertNotIn('需要私聊求助时再加', prompt)
+
+    def test_private_chat_has_no_approval_card_protocol(self):
         self.assertEqual(card_section('p2p'), '')

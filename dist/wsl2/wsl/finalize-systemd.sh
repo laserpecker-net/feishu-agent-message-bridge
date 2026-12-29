@@ -40,6 +40,7 @@ SYSTEM_UNIT="/etc/systemd/system/$UNIT"
 # 它的免密与重载都写在这里，是为了让升级路径（upgrade.sh → 本文件的 D 阶段）不需要
 # 再单独维护一份"要不要重启消费者"的判断。
 CONSUMER_UNIT="io.feishu-agent.dsh-consumer.service"
+WORKER_UNIT="io.feishu-agent.dsh-worker.service"
 SUDOERS_FILE="/etc/sudoers.d/feishu-bridge-$USER_NAME"
 SYSTEMCTL="$(command -v systemctl || echo /bin/systemctl)"
 
@@ -128,7 +129,7 @@ sudo install -d -m 0755 /etc/sudoers.d
 TMP_SUDO="$(mktemp)"
 cat > "$TMP_SUDO" <<EOF
 # feishu-bridge: 允许 $USER_NAME 免密管理本 unit（由 dist/wsl2/wsl/finalize-systemd.sh 生成）
-$USER_NAME ALL=(root) NOPASSWD: $SYSTEMCTL start $UNIT, $SYSTEMCTL stop $UNIT, $SYSTEMCTL restart $UNIT, $SYSTEMCTL status $UNIT, $SYSTEMCTL is-active $UNIT, $SYSTEMCTL is-enabled $UNIT, $SYSTEMCTL enable $UNIT, $SYSTEMCTL disable $UNIT, $SYSTEMCTL daemon-reload, $SYSTEMCTL restart $CONSUMER_UNIT, $SYSTEMCTL status $CONSUMER_UNIT, $SYSTEMCTL is-active $CONSUMER_UNIT
+$USER_NAME ALL=(root) NOPASSWD: $SYSTEMCTL start $UNIT, $SYSTEMCTL stop $UNIT, $SYSTEMCTL restart $UNIT, $SYSTEMCTL status $UNIT, $SYSTEMCTL is-active $UNIT, $SYSTEMCTL is-enabled $UNIT, $SYSTEMCTL enable $UNIT, $SYSTEMCTL disable $UNIT, $SYSTEMCTL daemon-reload, $SYSTEMCTL restart $CONSUMER_UNIT, $SYSTEMCTL status $CONSUMER_UNIT, $SYSTEMCTL is-active $CONSUMER_UNIT, $SYSTEMCTL restart $WORKER_UNIT
 EOF
 if command -v visudo >/dev/null 2>&1; then
   sudo visudo -cf "$TMP_SUDO" >/dev/null || { rm -f "$TMP_SUDO"; fail 'sudoers 语法校验失败，未写入'; }
@@ -190,8 +191,28 @@ fi
 # 失败要**说出来**，不能静默：消费者是 reply 链路本身，它跑旧代码时回复行为不受本次修复影响。
 say '重载 DSH 消费者（让它跑新 release）'
 if ! bash "$HERE/reload-consumer.sh"; then
-  say '警告：消费者没重载成功——它仍在跑旧 release。按上面打印的命令重试；bridge 本身不受影响。'
+  fail '已切换版本，回话端重载失败。修复托管单元后重新执行 D 阶段。'
 fi
+if [ -f "/etc/systemd/system/$WORKER_UNIT" ]; then
+  sudo -n "$SYSTEMCTL" restart "$WORKER_UNIT" || fail '已切换版本，工作端重载失败。修复托管单元后重新执行 D 阶段。'
+fi
+
+# 首装时 Python 安装器先写用户级回执。完成托管转换后，回滚和体检都要读实际作用域。
+python3 - "$HOME_DIR/.feishu-personal-agent" "$SYSTEM_UNIT" <<'PYRECEIPT' || fail '更新系统级安装回执失败'
+import json, os, sys, tempfile
+from pathlib import Path
+home, unit = Path(sys.argv[1]), sys.argv[2]
+receipt = home / 'installation.json'
+data = json.loads(receipt.read_text())
+if Path(data['home']).resolve() != home.resolve():
+    raise SystemExit('安装目录与回执不一致')
+data.update(service_scope='system', service_unit=unit, service_enabled=True)
+with tempfile.NamedTemporaryFile('w', dir=home, delete=False) as out:
+    json.dump(data, out, ensure_ascii=False, indent=2)
+    out.flush()
+    os.fsync(out.fileno())
+os.replace(out.name, receipt)
+PYRECEIPT
 
 # 等心跳：status.json 由心跳循环写，立刻读只有空对象——更糟的是可能读到**上一个进程**写的旧
 # status，于是 F 阶段验收会打印旧 release（装完了却显示没升级）。所以这里等到心跳刷新为止。

@@ -7,14 +7,18 @@
    这里**没有任何**根据内容执行命令的代码路径（Review Focus 第 1 条）。
 
 切块是纯规则的（约 460 字一块、重叠 60 字，短块丢弃；上限必须小于 500）：不调模型，
-所以不需要 miner.env 的 key，链路也更好验证。
+提炼交给统一的公司模型通道。
 """
 import html
 import json
 import os
 import re
 import subprocess
-import urllib.request
+import http.client
+import ipaddress
+import socket
+import ssl
+from urllib.parse import urlsplit
 
 from . import knowledge_miner
 
@@ -38,11 +42,32 @@ class ExtractError(Exception):
 
 
 def _fetch_web(url):
-    request = urllib.request.Request(url, headers={'User-Agent': 'kb-console/1.0 (+bridge)'})
+    # Resolve once and connect only to a validated public address. No redirects,
+    # ambient credentials, local file handlers, or clear-text requests.
     try:
-        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
-            raw = response.read(4 * 1024 * 1024)
-            charset = response.headers.get_content_charset() or 'utf-8'
+        parsed = urlsplit(url)
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.port not in (443, None)
+                or parsed.username is not None or parsed.password is not None):
+            raise ValueError
+        host = parsed.hostname
+        ips = [ipaddress.ip_address(x[4][0]) for x in
+               socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)]
+        if not ips or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in ips):
+            raise ValueError
+        connection = http.client.HTTPSConnection(host, timeout=FETCH_TIMEOUT)
+        with socket.create_connection((str(ips[0]), 443), timeout=FETCH_TIMEOUT) as sock:
+            with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as secure:
+                connection.sock = secure
+                try:
+                    target = (parsed.path or '/') + ('?' + parsed.query if parsed.query else '')
+                    connection.request('GET', target, headers={'User-Agent': 'kb-console/1.0'})
+                    with connection.getresponse() as response:
+                        if response.status != 200:
+                            raise ValueError
+                        raw = response.read(4 * 1024 * 1024)
+                        charset = response.headers.get_content_charset() or 'utf-8'
+                finally:
+                    connection.close()
     except Exception as error:  # noqa: BLE001 - 统一成可读原因
         raise ExtractError('打不开链接（%s）' % type(error).__name__) from None
     text = raw.decode(charset, 'replace')
@@ -52,6 +77,11 @@ def _fetch_web(url):
 
 
 def _fetch_feishu(doc):
+    parsed = urlsplit(doc)
+    if (parsed.scheme != 'https' or parsed.username is not None or parsed.port not in (None, 443)
+            or not (parsed.hostname or '').endswith(('.feishu.cn', '.larksuite.com'))
+            or not re.fullmatch(r'/(?:wiki|docx?)/[a-zA-Z0-9]+/?', parsed.path)):
+        raise ExtractError('请提交本人可访问的飞书文档或知识库链接')
     binary = os.environ.get('LARK_CLI') or 'lark-cli'
     argv = [binary, 'docs', '+fetch', '--doc', doc, '--detail', 'simple', '--doc-format', 'markdown']
     try:

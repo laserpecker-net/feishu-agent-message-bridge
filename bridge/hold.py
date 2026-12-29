@@ -33,7 +33,7 @@ def hold_path(home):
 def default_state():
     return {'schema': SCHEMA, 'active': False, 'since_ms': None, 'by': None, 'reason': None,
             'last_release_at_ms': None, 'released_by': None, 'dropped_at_release': 0,
-            'corrupt': False}
+            'control_chat_id': None, 'control_mid': None, 'control_at_ms': None, 'corrupt': False}
 
 
 def read_state(home):

@@ -20,6 +20,7 @@ var ErrNotFound = errors.New("not found")
 
 // Item 是 item 表的一行。JSON tag 用 snake_case：设备 API 直接按它序列化。
 type Item struct {
+	KSState     string          `json:"ks_state,omitempty"`
 	ID          string          `json:"id"`
 	OwnerOpenID string          `json:"owner_open_id"`
 	Rev         int64           `json:"rev"`
@@ -53,12 +54,13 @@ const itemColumns = `id, owner_open_id, rev, kind, expose, name, text, text_hash
     state, source_json, origin, COALESCE(client_ref, ''), COALESCE(bucket, ''),
     value_score, created_ms, updated_ms`
 
-func scanItem(row pgx.Row) (*Item, error) {
+func scanItem(row pgx.Row, extra ...any) (*Item, error) {
 	var item Item
-	err := row.Scan(&item.ID, &item.OwnerOpenID, &item.Rev, &item.Kind, &item.Expose,
+	columns := []any{&item.ID, &item.OwnerOpenID, &item.Rev, &item.Kind, &item.Expose,
 		&item.Name, &item.Text, &item.TextHash, &item.State, &item.SourceJSON,
 		&item.Origin, &item.ClientRef, &item.Bucket, &item.ValueScore,
-		&item.CreatedMS, &item.UpdatedMS)
+		&item.CreatedMS, &item.UpdatedMS}
+	err := row.Scan(append(columns, extra...)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -109,7 +111,9 @@ func (s *Store) ListItems(ctx context.Context, owner, state string, beforeRev in
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	sql := `SELECT ` + itemColumns + ` FROM item WHERE owner_open_id = $1`
+	sql := `SELECT ` + itemColumns + `, COALESCE(
+        (SELECT k.ks_state FROM ks_link k WHERE k.item_id = item.id), '')
+        FROM item WHERE owner_open_id = $1`
 	args := []any{owner}
 	if state != "" {
 		sql += ` AND state = $2`
@@ -129,10 +133,12 @@ func (s *Store) ListItems(ctx context.Context, owner, state string, beforeRev in
 	defer rows.Close()
 	items := make([]Item, 0, limit)
 	for rows.Next() {
-		item, err := scanItem(rows)
+		var ksState string
+		item, err := scanItem(rows, &ksState)
 		if err != nil {
 			return nil, err
 		}
+		item.KSState = ksState
 		items = append(items, *item)
 	}
 	return items, rows.Err()

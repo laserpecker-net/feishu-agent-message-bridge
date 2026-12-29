@@ -59,6 +59,21 @@ def build_identity(config, stop=None):
 
     return UserIdentity(config, stop)
 
+
+def can_read_owner_sources(config):
+    """Personal source discovery is unavailable to application credentials."""
+    try:
+        return (identity_mode(config) == "user" and not identity_block(config).get("bot")
+                and bool(config.get("target_open_id")))
+    except (RuntimeError, AttributeError):
+        return False
+
+
+def is_push_owner(config, sender):
+    """只有机器人长连接能为挂起控制通道提示新的本人私聊。"""
+    return identity_mode(config) == 'bot' and build_identity(config).is_owner(sender)
+
+
 def _mask(value, keep=6):
     text = str(value or '')
     if not text:

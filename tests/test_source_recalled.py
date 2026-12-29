@@ -65,8 +65,7 @@ class SourceRecalledCases(unittest.TestCase):
         return cursor.lastrowid
 
     def outgoing(self, row_id):
-        return {'row_id': row_id, 'attempt_id': 'a1', 'inbox_id': 'om_in', 'mode': 'send',
-                'body': '收到，我看下', 'uuid': 'u1', 'reply_id': None, 'chat_id': 'oc_1'}
+        return dict(self.store.get_outbox(row_id), mode='send')
 
     def attention_counts(self):
         return {

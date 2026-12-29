@@ -154,12 +154,16 @@ def test_teach_enqueues_and_sync_delivers(tmp_path, console):
 
 def test_forget_is_reported_as_decision(tmp_path, console):
     home = make_home(tmp_path, console)
+    # 首次同步完成后再教学。仿真控制台与生产一致，上报回执和增量指向同一条目。
+    assert knowledge_sync.sync_once(home)['ok']
     result = teach.add_from_model(home, 'fact', '会被忘掉的一条', 'om_f1')
+    console.sync_items = [dict(result['entry'], id='srv-0', state='private', rev=1)]
     knowledge_sync.sync_once(home)
     console.requests.clear()
     teach.disable(home, result['entry']['id'])
     queued = knowledge_sync.read_outbox(home)
     assert queued and queued[-1]['action'] == 'forget'
+    assert queued[-1]['server_id'] == 'srv-0'
     report = knowledge_sync.sync_once(home)
     assert report['ok'] is True
     posts = [row for row in console.requests if row[0] == 'POST']

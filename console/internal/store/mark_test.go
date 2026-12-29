@@ -29,11 +29,18 @@ func newStoreWithSchema(t *testing.T) (*Store, context.Context) {
 
 func insertPending(t *testing.T, st *Store) string {
 	t.Helper()
+	// 夹具必须像真实写入一样先推进 owner_rev，再用新 rev 插条目；
+	// 裸插 rev=1 会让随后的 Mark 也只拿到 1，测试就永远看不到 rev 增长。
+	var rev int64
+	if err := st.Pool().QueryRow(context.Background(),
+		`UPDATE owner_rev SET rev = rev + 1 WHERE open_id = 'ou_a' RETURNING rev`).Scan(&rev); err != nil {
+		t.Fatalf("推进 owner_rev：%v", err)
+	}
 	var id string
 	err := st.Pool().QueryRow(context.Background(),
 		`INSERT INTO item (id, owner_open_id, rev, kind, expose, name, text, text_hash, state, created_ms, updated_ms)
-         VALUES (gen_random_uuid(), 'ou_a', 1, 'fact', 'say', '名字', '正文', 'h1', 'pending', 1, 1)
-         RETURNING id::text`).Scan(&id)
+         VALUES (gen_random_uuid(), 'ou_a', $1, 'fact', 'say', '名字', '正文', 'h1', 'pending', 1, 1)
+         RETURNING id::text`, rev).Scan(&id)
 	if err != nil {
 		t.Fatalf("插 item：%v", err)
 	}

@@ -12,6 +12,9 @@
   `text_hash` 判重。
 - 已 rejected 的文本不再自动提：由控制台 `UpsertDeviceItem` 的 pending 去重兜底；
   链接任务的「重新导入」显式带 `allow_rejected` / `source.task_id`，不受影响。
+- **授权是发送前置条件**：入队与出队前都查 `company.permitted(home, 'mining')`；
+  未授权不新增、不上传，已入队的继续留在本地等复核，不删队列。授权关闭是正常的
+  disabled 状态，service 的健康检查不该因此持续报错。
 - 发送失败保留队列、60 秒退避；下轮同步/心跳重试，不因控制台短暂不可用丢候选。
 - 只上报 `value_score >= min_score` 的候选（默认 0.7，即 recommended）；值留在本地
   `var/candidates/`，以后可调低。
@@ -158,7 +161,6 @@ def candidate_report_item(candidate, min_score=DEFAULT_MIN_SCORE):
     if numeric is not None and numeric < float(min_score):
         return None
     kind = candidate.get('kind') if candidate.get('kind') in VALID_KINDS else 'fact'
-    expose = candidate.get('expose') if candidate.get('expose') in ('say', 'know') else 'say'
     cid = str(candidate.get('id') or '')
     digest = hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]
     source = {
@@ -171,7 +173,7 @@ def candidate_report_item(candidate, min_score=DEFAULT_MIN_SCORE):
     return {
         'client_ref': 'mine:%s:%s' % (cid or 'anon', digest),
         'kind': kind,
-        'expose': expose,
+        'expose': 'know',
         'name': name,
         'text': text,
         'state': 'pending',
@@ -180,10 +182,17 @@ def candidate_report_item(candidate, min_score=DEFAULT_MIN_SCORE):
 
 
 def enqueue(home, candidates, *, min_score=None):
-    """把候选追加到 pending 上传队列（按 client_ref 去重，返回计数）。"""
+    """把候选追加到 pending 上传队列（按 client_ref 去重，返回计数）。
+
+    未授权（mining）时拒绝新增：不写 outbox，返回 ``denied=mining`` 供调用方诊断。
+    """
+    existing = {row['client_ref']: row for row in read_outbox(home)}
+    if not knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE):
+        return {'enqueued': 0, 'queued': len(existing), 'skipped_score': 0,
+                'invalid': 0, 'denied': knowledge_miner.MINING_PURPOSE,
+                'error': 'mining 未授权（company.permitted=false）：不上传自动候选'}
     config = read_config(home)
     threshold = config['min_score'] if min_score is None else float(min_score)
-    existing = {row['client_ref']: row for row in read_outbox(home)}
     added = 0
     skipped_score = 0
     invalid = 0
@@ -220,6 +229,14 @@ def flush(home, *, now_ms=None, force=False):
               'skipped': None, 'error': None}
     if not pending:
         return report
+    if not knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE):
+        # 已入队也要复核：撤权是正常停用（不是持续错误），不发送、不删除，恢复后继续。
+        report.update({'ok': True, 'skipped': 'disabled', 'authorized': False,
+                       'remaining': len(pending)})
+        return report
+    if config.get('personal_pull'):
+        report['skipped'] = 'personal_pull'
+        return report
     if not config['enabled'] or not config['open_id'] or not config['label']:
         report.update({'ok': False, 'skipped': 'console_disabled',
                        'error': 'console_not_configured'})
@@ -232,7 +249,12 @@ def flush(home, *, now_ms=None, force=False):
     queue = list(pending)
     rejected_total = 0
     while queue:
-        chunk = queue[:MAX_BATCH]
+        if (not knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE)
+                or config != knowledge_sync.read_config(home)):
+            write_outbox(home, queue)
+            report.update(skipped='disabled', authorized=False, remaining=len(queue))
+            return report
+        chunk = [dict(item, expose='know') for item in queue[:MAX_BATCH]]
         result = knowledge_sync._request(config, 'POST', '/v1/report', {'items': chunk})
         if not result.get('ok'):
             error = result.get('error') or 'report_failed'
@@ -268,12 +290,18 @@ def tick(home, *, notify=None, now=None, background=True, force=False):
     now_ms = int((time.time() if now is None else now) * 1000)
     config = read_config(home)
     sync_config = knowledge_sync.read_config(home)
-    result = {'flushed': None, 'mining': 'disabled'}
-    if not sync_config['enabled']:
+    result = {'flushed': None, 'mining': 'disabled', 'error': None}
+    if not sync_config['enabled'] or sync_config.get('personal_pull'):
         return result
     result['flushed'] = flush(home, now_ms=now_ms)
     if not config['enabled']:
+        # 用户自己关掉的开关保持 disabled：即便授权也关着，也不报 unauthorized。
         result['mining'] = 'disabled'
+        return result
+    if not knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE):
+        # 授权关闭是正常停用：service 不应把它当健康错误。
+        result['mining'] = 'disabled'
+        result['authorized'] = False
         return result
 
     def on_candidates(candidates, stats):
@@ -301,6 +329,7 @@ def status(home):
     queued = read_outbox(home)
     return {
         'enabled': config['enabled'],
+        'authorized': knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE),
         'include_group': config['include_group'],
         'min_score': config['min_score'],
         'max_questions': config['max_questions'],

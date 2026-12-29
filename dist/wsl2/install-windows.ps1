@@ -21,10 +21,10 @@
     A 环境      Windows 版本 / WSL2 / 发行版 / Linux 普通用户 / systemd
     B 代码      把仓库镜像进 WSL2 ext4 家目录（依赖脚本从这里跑；不装服务）
     C 依赖      dist/wsl2/setup.sh --deps-only：apt 基础包 → Node ≥18 → lark-cli(@larksuite/cli)
-    D OpenSSH   Windows OpenSSH Server（复用 tools/windows/install-openssh.ps1）
-    E 体检      逐项断言：systemd / uid / python3 sqlite3 curl git npm / node ≥18 / lark-cli / sshd 22
+    D OpenSSH   默认不装；显式 -WithOpenSsh 才复用 tools/windows/install-openssh.ps1
+    E 体检      逐项断言：systemd / uid / python3 sqlite3 curl git npm / node ≥18 / lark-cli；仅 -WithOpenSsh 时再断言 sshd 22
 
-  为什么 Prereq 与 Install 是两个模式：前置资源（WSL/Node/lark-cli/sshd）是「机器能力」，
+  为什么 Prereq 与 Install 是两个模式：前置资源（WSL/Node/lark-cli）是「机器能力」，
   装一次可以反复用；bridge 是「这台机器上的一个服务」，还要飞书应用、登录、署名、验收。
   混在一个模式里，装 bridge 失败时没人分得清是环境没装好还是 bridge 没配好。Prereq 只做前者，
   失败点全部落在「环境」这一层；装完再跑 -Mode Install 装 bridge。
@@ -45,8 +45,9 @@
   Install（默认，装 bridge）/ Prereq（只装前置资源和环境）/ PrereqCheck（只读验证前置环境，不提权不改文件）/
   Check（整套安装的只读体检，不提权不改文件）/ Uninstall（拆除托管与保活）。
 
-.PARAMETER SkipOpenSsh
-  Prereq 模式下跳过 Windows OpenSSH Server（你另有远程通道时用）。
+.PARAMETER WithOpenSsh
+  Prereq 模式下显式安装/启动 Windows OpenSSH Server（远程协助通道）。默认不安装、不启动；
+  首次安装不会因为执行 Prereq 就悄悄多出一个远程入口。
 
 .PARAMETER AllowLanSsh
   Prereq 模式装 OpenSSH 时，防火墙额外放行本机所在局域网（默认只放行 Tailscale 网段）。
@@ -119,7 +120,7 @@ param(
     [string]$LinuxUser = '',
     [securestring]$LinuxPassword = $null,
     [switch]$SkipHolder,
-    [switch]$SkipOpenSsh,
+    [switch]$WithOpenSsh,
     [switch]$AllowLanSsh,
     [switch]$NoElevate,
     [switch]$RootUser,
@@ -1340,12 +1341,17 @@ function Install-PhaseBridge {
     }
 
     $openId = $TargetOpenId
+    if (-not $openId) {
+        $link = Invoke-WslBash -Script 'cd "$HOME/feishu-personal-agent" && python3 -B -m bridge.assistant_login' -AsUser $user -IgnoreExitCode
+        if ($link.Code -ne 0) { Write-Err '未完成个人连接，请核对飞书登录、网络和配额。'; return 5 }
+        if ($link.Output.Trim() -match '^ou_[A-Za-z0-9_-]+$') { $openId = $link.Output.Trim() }
+    }
     if (-not $openId) { $openId = Invoke-LarkLogin -User $user }
     if (-not $openId) {
         Write-Err '拿不到飞书 open_id：请先登录 lark-cli，或用 -TargetOpenId 指定。'
         return 5
     }
-    Write-Ok "飞书身份 open_id=$openId"
+    Write-Ok "已确认飞书身份"
 
     Write-Warn '执行 dist/wsl2/setup.sh（apt 依赖 → node/lark-cli → cursor-agent → install.py → 验收），首次约 5-10 分钟…'
     $setup = Invoke-WslBash -Script ("cd `"`$HOME/feishu-personal-agent/dist/wsl2`" && TARGET_OPEN_ID=$openId bash setup.sh" + (Get-SetupPayloadArgs) + (Get-TailnetSetupArgs)) -AsUser $user -IgnoreExitCode
@@ -1482,10 +1488,22 @@ function Test-SshPortOpen {
 }
 
 function Install-PhaseOpenSsh {
-    Write-Step 'D OpenSSH：Windows OpenSSH Server（远程协助通道）'
-    if ($SkipOpenSsh) {
-        Write-Warn '已按 -SkipOpenSsh 跳过（以后要远程协助时再补）'
-        Add-PhaseResult 'D OpenSSH' 'skip' '-SkipOpenSsh'
+    Write-Step 'D OpenSSH：Windows OpenSSH Server（仅显式选用时）'
+    if (-not $WithOpenSsh) {
+        # 首装绝不静默安装/启动远程运维服务：已有 sshd 也只报告，不改启动类型、不拉起。
+        $service = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
+        if (-not $service) {
+            Write-Warn '未选用 Windows OpenSSH Server：默认不安装（以后需要远程协助时加 -WithOpenSsh）。'
+            Add-PhaseResult 'D OpenSSH' 'skip' 'opt-in'
+        }
+        elseif ($service.Status -eq 'Running') {
+            Write-Warn '检测到已存在的 sshd 正在运行；未选用时不改动它（安装器不接管远程运维服务）。'
+            Add-PhaseResult 'D OpenSSH' 'skip' 'already-running-not-managed'
+        }
+        else {
+            Write-Warn ('检测到已存在的 sshd（{0}）；未选用时不启动、不改启动类型。' -f $service.Status)
+            Add-PhaseResult 'D OpenSSH' 'skip' 'existing-not-started'
+        }
         return 0
     }
     $service = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
@@ -1655,8 +1673,8 @@ fi
         foreach ($problem in $problems) { Write-Err $problem }
     }
 
-    if ($SkipOpenSsh) {
-        Write-Warn 'Windows sshd：已按 -SkipOpenSsh 跳过（不算失败）'
+    if (-not $WithOpenSsh) {
+        Write-Warn 'Windows sshd：未选用（默认不安装；需要远程协助时加 -WithOpenSsh 重跑）'
     }
     else {
         $service = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
@@ -2037,12 +2055,8 @@ function Invoke-Check {
                 $verdict -match '(mismatch|stale|should-be-off|not-running|unknown)') {
                 Write-Err ("运行 {0} = {1}" -f $check.Key, $verdict); $problems++
             }
-            elseif ($check.Key -eq 'sending_enabled' -and $verdict -ne 'true') {
-                # 与 verify.sh 同一个答案：sending_enabled=false 不是 warn 而是失败。
-                # 新装默认 false（install.py setdefault），F 阶段就会红；检查模式要是只 warn，
-                # 同一台机器用两条通道跑出两个结论（2026-11-05 清单 §10-②）。
-                Write-Err ("运行 {0} = {1}（已安装但没 resume：'feishu-bridge resume' 后重跑 -Mode Check）" -f $check.Key, $verdict)
-                $problems++
+            elseif ($check.Key -eq 'sending_enabled' -and $verdict -eq 'local-only') {
+                Write-Host '本机可用，未开启飞书发送。请在工作台的设置与连接中按需确认。'
             }
             else { Write-Ok ("运行 {0} = {1}" -f $check.Key, $verdict) }
         }
@@ -2157,7 +2171,7 @@ function Invoke-Main {
         if ($PayloadDir) { $childArgs += @('-PayloadDir', ('"{0}"' -f $PayloadDir)) }
         if ($DistroRoot) { $childArgs += @('-DistroRoot', ('"{0}"' -f $DistroRoot)) }
         if ($SkipHolder) { $childArgs += '-SkipHolder' }
-        if ($SkipOpenSsh) { $childArgs += '-SkipOpenSsh' }
+        if ($WithOpenSsh) { $childArgs += '-WithOpenSsh' }
         if ($AllowLanSsh) { $childArgs += '-AllowLanSsh' }
         if ($RootUser) { $childArgs += '-RootUser' }
         if ($ReportPath) { $childArgs += @('-ReportPath', ('"{0}"' -f $ReportPath)) }
@@ -2228,8 +2242,12 @@ function Invoke-Main {
             Write-InstallReport -ExitCode $code
             if ($code -eq 0) {
                 Write-Host ''
-                Write-Host '前置资源就绪（WSL2/Ubuntu/systemd/apt/Node/lark-cli/OpenSSH）。' -ForegroundColor Green
-                Write-Host '下一步：配飞书自建应用（5 个 scope）→ lark-cli config init + auth login → 再跑 -Mode Install 装 bridge。' -ForegroundColor Green
+                $withSsh = if ($WithOpenSsh) { '/OpenSSH' } else { '' }
+                Write-Host ('前置资源就绪（WSL2/Ubuntu/systemd/apt/Node/lark-cli{0}）。' -f $withSsh) -ForegroundColor Green
+                if (-not $WithOpenSsh) {
+                    Write-Host 'Windows OpenSSH 未安装（默认）：需要远程协助时显式加 -WithOpenSsh 重跑。' -ForegroundColor Yellow
+                }
+                Write-Host '下一步：由管理员受控执行 lark-cli config init，本人只做 lark-cli auth login → 再跑 -Mode Install 装 bridge（默认不开启飞书发送）。' -ForegroundColor Green
             }
             return $code
         }

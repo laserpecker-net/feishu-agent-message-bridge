@@ -3,11 +3,14 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"feishu.local/console/internal/auth"
 	"feishu.local/console/internal/items"
@@ -26,6 +29,7 @@ type DeviceRepo interface {
 	ItemsSinceForDevice(ctx context.Context, owner string, afterRev int64, limit int) ([]store.Item, error)
 	UpsertDeviceItem(ctx context.Context, owner string, in store.DeviceItem, nowMS int64) (*store.Item, bool, error)
 	GetItemByClientRef(ctx context.Context, owner, clientRef string) (*store.Item, error)
+	GetItemForOwner(ctx context.Context, owner, itemID string) (*store.Item, error)
 	Mark(ctx context.Context, itemID, actor, action, note string, nowMS int64) (*store.Item, error)
 	UpsertMachine(ctx context.Context, owner, label string, capabilities []string, nowMS int64) error
 }
@@ -143,13 +147,16 @@ func registerDeviceRoutes(mux *http.ServeMux, deps Deps) {
 			} `json:"items"`
 			Decisions []struct {
 				ClientRef string `json:"client_ref"`
-				Action    string `json:"action"`
+				// ServerID 是控制台返回的服务端条目 id；新客户端可以直接用它做决策。
+				// 一旦提供，就只按它查并校验归属，绝不回退到 client_ref。
+				ServerID string `json:"server_id"`
+				Action   string `json:"action"`
 			} `json:"decisions"`
 		}
 		if !readJSONBodyLimit(w, r, &payload, maxDeviceJSONBody) {
 			return
 		}
-		if len(payload.Items) > maxDeviceItems {
+		if len(payload.Items)+len(payload.Decisions) > maxDeviceItems {
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "too_large", "一次最多 500 条，分批上报")
 			return
 		}
@@ -164,7 +171,7 @@ func registerDeviceRoutes(mux *http.ServeMux, deps Deps) {
 			untruncated := ks.NormalizeUntruncated(in.Text)
 			text := ks.Normalize(in.Text)
 			if reason := validateDeviceItem(in.Kind, in.Expose, in.Name, untruncated, text, in.State); reason != "" {
-				rejected = append(rejected, map[string]any{"client_ref": in.ClientRef, "reason": reason})
+				rejected = append(rejected, map[string]any{"client_ref": in.ClientRef, "reason": reason, "retryable": false})
 				continue
 			}
 			state := "private"
@@ -178,7 +185,12 @@ func registerDeviceRoutes(mux *http.ServeMux, deps Deps) {
 				AllowRejected: in.AllowRejected || sourceHasTaskID(in.Source),
 			}, nowMS)
 			if err != nil {
-				rejected = append(rejected, map[string]any{"client_ref": in.ClientRef, "reason": "写入失败"})
+				conflict := errors.Is(err, store.ErrReferenceConflict)
+				reason := "写入失败"
+				if conflict {
+					reason = store.ErrReferenceConflict.Error()
+				}
+				rejected = append(rejected, map[string]any{"client_ref": in.ClientRef, "reason": reason, "retryable": !conflict})
 				continue
 			}
 			accepted = append(accepted, map[string]any{
@@ -186,17 +198,41 @@ func registerDeviceRoutes(mux *http.ServeMux, deps Deps) {
 			})
 		}
 		for _, decision := range payload.Decisions {
+			// retryable=true 表示系统暂时失败，客户端应原样重试；终态拒绝才丢弃这条决策。
+			reject := func(reason string, retryable bool) {
+				entry := map[string]any{"client_ref": decision.ClientRef, "reason": reason}
+				if decision.ServerID != "" {
+					entry["server_id"] = decision.ServerID
+				}
+				if retryable {
+					entry["retryable"] = true
+				}
+				rejected = append(rejected, entry)
+			}
 			if _, err := items.ParseAction(decision.Action); err != nil {
-				rejected = append(rejected, map[string]any{"client_ref": decision.ClientRef, "reason": "不认识的动作"})
+				reject("不认识的动作", false)
 				continue
 			}
-			item, err := deps.Devices.GetItemByClientRef(r.Context(), machine.OpenID, decision.ClientRef)
+			var item *store.Item
+			var err error
+			switch {
+			case decision.ServerID != "":
+				// server_id 优先且唯一：找不到/不属于当前用户都直接拒绝，不回退 client_ref。
+				item, err = deps.Devices.GetItemForOwner(r.Context(), machine.OpenID, decision.ServerID)
+			case decision.ClientRef != "":
+				item, err = deps.Devices.GetItemByClientRef(r.Context(), machine.OpenID, decision.ClientRef)
+			default:
+				reject("缺 client_ref 或 server_id", false)
+				continue
+			}
 			if err != nil {
-				rejected = append(rejected, map[string]any{"client_ref": decision.ClientRef, "reason": "找不到这条"})
+				reason, retryable := lookupFailureReason(err)
+				reject(reason, retryable)
 				continue
 			}
 			if _, err := deps.Devices.Mark(r.Context(), item.ID, machine.OpenID, decision.Action, "", nowMS); err != nil {
-				rejected = append(rejected, map[string]any{"client_ref": decision.ClientRef, "reason": "状态不允许"})
+				reason, retryable := markFailureReason(err)
+				reject(reason, retryable)
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -206,6 +242,39 @@ func registerDeviceRoutes(mux *http.ServeMux, deps Deps) {
 
 	mux.HandleFunc("POST /v1/report", deps.withDevice(report))
 	mux.HandleFunc("POST /v1/bootstrap", deps.withDevice(report))
+}
+
+// lookupFailureReason 把"查目标条目"的失败分成三类：
+// 不存在（含不属于本人）、server_id 不是合法 UUID、以及可重试的系统失败。
+func lookupFailureReason(err error) (string, bool) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return "找不到这条", false
+	case isInvalidUUID(err):
+		return "server_id 不是合法 UUID", false
+	default:
+		return "系统繁忙，稍后重试", true
+	}
+}
+
+// markFailureReason：状态机拒绝是终态；数据库/未知错误必须让客户端重试，不能报成"状态不允许"。
+func markFailureReason(err error) (string, bool) {
+	switch {
+	case errors.Is(err, items.ErrInvalidTransition):
+		return "状态不允许", false
+	case errors.Is(err, items.ErrUnknownAction):
+		return "不认识的动作", false
+	case errors.Is(err, store.ErrNotFound):
+		return "找不到这条", false
+	default:
+		return "系统繁忙，稍后重试", true
+	}
+}
+
+// isInvalidUUID 识别 PostgreSQL 的 22P02（server_id 传了非 UUID 文本）。
+func isInvalidUUID(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "22P02"
 }
 
 func validateDeviceItem(kind, expose, name, untruncated, text, state string) string {

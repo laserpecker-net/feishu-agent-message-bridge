@@ -10,19 +10,16 @@
 边界（KS-INGEST §8 不变式）：
 - 机器只产候选（本机 `var/candidates/`），**绝不写 KS**；accept 是唯一出口；
 - 不回显正文（统计/日志只带计数、name、ref）；
-- LLM key 只从环境变量读，不落盘、不打印。
+- 模型调用只走 `company.complete(home, purpose, messages)`，本模块不接触
+  base URL / key，也不提供任何传任意地址或凭据的入口。
 """
 
-import argparse  # noqa: F401  (CLI 包装层复用 argparse.Namespace)
 import json
 import math
 import os
 import re
 import sqlite3
-import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -61,14 +58,10 @@ MAX_CANDIDATES_PER_CALL = 10
 #: 每条打包（1 问 + 1 答）的字符上限；答案按剩余额度截断（截断发生在打包层，不是候选层）。
 MAX_PACK_CHARS = 1200
 DEFAULT_DAYS = 30
-DEFAULT_BASE_URL_ENV = 'MINER_LLM_BASE'
-DEFAULT_KEY_ENV = 'MINER_LLM_KEY'
-DEFAULT_MODEL_ENV = 'MINER_LLM_MODEL'
-#: 机器级 miner 环境文件（0600）：`KEY=VALUE` 每行一条。为什么要有它：
-#: `MINER_LLM_BASE/KEY` 是**凭证**，写进 shell profile 会进 git/历史；写进 systemd 单元又只对
-#: 那个进程有效。放一个 0600 文件、由工具自己读，既不用每次手工 export，也不落进任何配置。
-MINER_ENV_NAME = 'miner.env'
 DEFAULT_TIMEOUT_SECONDS = 120
+MINING_PURPOSE = 'mining'
+DIGEST_PURPOSE = 'digest'
+PURPOSES = (MINING_PURPOSE, DIGEST_PURPOSE)
 
 SYSTEM_PROMPT = (
     '你是"团队共享教材"的提炼器。输入是某位同事与他的 AI 助手的真实问答（Q/A），'
@@ -260,7 +253,7 @@ def build_pairs(events, answers, owner, *, days=60, include_group=False,
 
 
 # ---------------------------------------------------------------------------
-# LLM 提炼（OpenAI 兼容；key 只从环境变量读，绝不落盘/打印）
+# 模型提炼（唯一通道 company.complete；本模块不接触地址/凭据）
 # ---------------------------------------------------------------------------
 
 
@@ -273,107 +266,51 @@ def build_request(pairs):
                         json.dumps(pair['answer'], ensure_ascii=False)))
     user = ('下面是 %d 条问答，每条一行 JSON（event_id/Q/A）。按系统要求提炼候选条目，'
             '只输出 JSON 数组：\n%s' % (len(pairs), '\n'.join(lines)))
-    return {'model': None, 'temperature': 0,
-            'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
+    return {'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
                          {'role': 'user', 'content': user}]}
 
 
-def miner_env_path(home):
-    """机器级 miner 环境文件路径（``<bridge home>/miner.env``）。"""
-    return Path(str(home)) / MINER_ENV_NAME
+def _company():
+    """公司模型通道（``bridge/company.py``）。延迟导入：它是唯一凭证/权限入口。"""
+    from . import company
+    return company
 
 
-def load_env_file(path, environ=None):
-    """读 ``KEY=VALUE`` 文件并注入进程环境（**已有值不覆盖**）。返回注入的键名列表。
-
-    规则（与 ``consumer_runtime`` 的机器级 env 文件同一套纪律）：
-    * 每行 ``KEY=VALUE``，``#`` 注释，``export `` 前缀可选；
-    * 权限必须是 0600（<> 0600 视为"别人可能读到凭证"，拒绝加载并抛错）；
-    * 不覆盖进程里已有的同名变量（显式 export 的优先级更高）；
-    * 值里的引号只剥一层，不做变量展开。
-    """
-    environ = os.environ if environ is None else environ
-    path = Path(path)
-    if not path.exists():
-        return []
-    mode = path.stat().st_mode & 0o777
-    if mode & 0o077:
-        raise RuntimeError('miner 环境文件权限 %o 太宽（该文件含 LLM 凭证）：请 chmod 600 %s'
-                           % (mode, path))
-    injected = []
-    for raw in path.read_text(encoding='utf-8').splitlines():
-        line = raw.strip()
-        if not line or line.startswith('#'):
-            continue
-        if line.startswith('export '):
-            line = line[len('export '):].strip()
-        key, sep, value = line.partition('=')
-        key = key.strip()
-        if not sep or not key:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
-        if key in environ:
-            continue
-        environ[key] = value
-        injected.append(key)
-    return injected
-
-
-def _llm_env(home=None):
-    """LLM 相关环境变量（**唯一入口**）：先加载 ``<home>/miner.env``，再读环境。
-
-    service/定时路径与 CLI 共用这一处，凭证来源只有一个（以前只有 CLI 一处会加载
-    miner.env，service 里跑挖掘读不到）。
-    """
-    if home:
-        try:
-            load_env_file(miner_env_path(home))
-        except RuntimeError:
-            pass          # 权限不对：调用方拿不到凭证会报明确错，这里不吞掉用户命令
-    return {'base': os.environ.get(DEFAULT_BASE_URL_ENV),
-            'key': os.environ.get(DEFAULT_KEY_ENV),
-            'model': os.environ.get(DEFAULT_MODEL_ENV)}
-
-
-def _llm_env_tuple(home=None):
-    """`_llm_env` 的三元组形态（base, key, model）；供旧调用点使用。"""
-    env = _llm_env(home)
-    return env['base'], env['key'], env['model']
-
-
-def call_llm_messages(base_url, api_key, model, messages, timeout=DEFAULT_TIMEOUT_SECONDS):
-    """发一次 OpenAI 兼容 chat/completions，返回模型输出的 JSON 数组（失败抛 RuntimeError）。
-
-    唯一发网络的地方：挖闲聊（Q&A）与导入文档（chunk）都走它，key/错误处理只有这一份。
-    key 只在 Authorization 头里出现；异常信息不回显它，也不回显请求体。
-    """
-    body = {'model': model, 'temperature': 0, 'messages': messages}
-    url = base_url.rstrip('/') + '/chat/completions'
-    request = urllib.request.Request(
-        url, data=json.dumps(body, ensure_ascii=False).encode('utf-8'),
-        headers={'Content-Type': 'application/json; charset=utf-8',
-                 'Authorization': 'Bearer ' + api_key})
+def permitted(home, purpose):
+    """``company.permitted`` 的只读判定；权限模块不可用一律视为未授权（fail closed）。"""
+    if purpose not in PURPOSES:
+        return False
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode('utf-8'))
-    except urllib.error.HTTPError as error:
-        raise RuntimeError('LLM HTTP %s' % error.code) from None
-    except (OSError, ValueError) as error:
-        raise RuntimeError('LLM 调用失败：%s: %s' % (type(error).__name__, str(error)[:120]))
+        return bool(_company().permitted(home, purpose))
+    except Exception:  # noqa: BLE001 - 权限模块缺失/异常时不能默认同意
+        return False
+
+
+def complete(home, purpose, messages, timeout=DEFAULT_TIMEOUT_SECONDS):
+    """调一次公司模型通道，返回 chat completion 的 content 纯文本。
+
+    唯一模型入口：purpose 只能是 mining/digest，地址、凭证、模型名都由
+    ``company.complete`` 决定；本模块不传也不接受 base URL / key。
+    失败统一 ``ValueError``，错误信息由 company 侧脱敏，绝不回显请求体或凭据。
+    """
+    if purpose not in PURPOSES:
+        raise ValueError('未知提炼用途：%s' % purpose)
     try:
-        content = payload['choices'][0]['message']['content']
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError('LLM 响应结构不符合 OpenAI chat/completions') from None
-    return parse_candidates_json(content)
+        content = _company().complete(home, purpose, messages, timeout=timeout)
+    except ValueError as error:
+        raise ValueError(str(error)[:200] or '模型调用失败') from None
+    except Exception as error:  # noqa: BLE001 - 不把底层原始错误带到调用方
+        raise ValueError('模型调用失败：%s' % type(error).__name__) from None
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError('模型返回空文本')
+    return content
 
 
-def call_llm(base_url, api_key, model, pairs, timeout=DEFAULT_TIMEOUT_SECONDS):
-    """Q&A 批次 → 候选列表（挖闲聊专用；文档导入用 :func:`call_llm_messages`）。"""
+def call_llm(home, pairs, timeout=DEFAULT_TIMEOUT_SECONDS):
+    """Q&A 批次 → 候选列表（只走 company.complete 的 mining 用途）。"""
     body = build_request(pairs)
-    return call_llm_messages(base_url, api_key, model or body.get('model') or 'default',
-                             body['messages'], timeout=timeout)
+    content = complete(home, MINING_PURPOSE, body['messages'], timeout=timeout)
+    return parse_candidates_json(content)
 
 
 def parse_candidates_json(content):
@@ -501,25 +438,31 @@ def candidate_output_path(repo, day=None):
 
 
 def mine(db_path, home, *, days=DEFAULT_DAYS, include_group=False, max_questions=None,
-         dry_run=False, base_url=None, model=None, api_key=None, repo=REPO, now=None,
-         since_ms=None):
-    """核心流程：事件 → pairs → （非 dry-run 时）LLM → 候选。返回 ``(stats, candidates)``。
+         dry_run=False, repo=REPO, now=None, since_ms=None):
+    """核心流程：事件 → pairs → （非 dry-run 时）company.complete → 候选。
 
-    ``dry_run=True`` 时**不调模型、不写文件**，只把"能挖出多少"的统计算出来；
-    这条路径也就是验收用的 `--dry-run --days 30`。
+    返回 ``(stats, candidates)``。**先判权限再扫库**：未授权时 ``state=unauthorized``，
+    ``scanned`` 保持 0，不读事件、不调模型、不写文件。
+    ``dry_run=True`` 时同样要授权，但不调模型、不写文件。
     """
-    owner = load_owner(home)
-    events = load_events(db_path, days, now=now, since_ms=since_ms)
-    stats = {'dry_run': bool(dry_run), 'days': int(days), 'db': str(db_path),
-             'since_ms': since_ms,
-             'max_event_ms': max((int(event['created_at'] * 1000) for event in events),
-                                 default=0),
-             'owner_known': bool(owner), 'scanned': 0, 'owner_questions': 0,
+    stats = {'state': 'ok', 'dry_run': bool(dry_run), 'days': int(days), 'db': str(db_path),
+             'since_ms': since_ms, 'max_event_ms': 0,
+             'owner_known': False, 'scanned': 0, 'owner_questions': 0,
              'skipped': {}, 'eligible_pairs': 0, 'batches': 0, 'llm_calls': 0,
              'raw_candidates': 0, 'dropped_candidates': {'invalid': 0, 'filtered': 0,
                                                          'duplicate': 0, 'over_limit': 0},
-             'candidates': 0, 'output': None, 'model': model, 'include_group': bool(include_group)}
+             'candidates': 0, 'output': None, 'include_group': bool(include_group)}
+    if not permitted(home, MINING_PURPOSE):
+        stats['state'] = 'unauthorized'
+        stats['error'] = 'mining 未授权（company.permitted=false）：不扫库、不调模型'
+        return stats, []
+    owner = load_owner(home)
+    events = load_events(db_path, days, now=now, since_ms=since_ms)
+    stats.update({
+        'max_event_ms': max((int(event['created_at'] * 1000) for event in events), default=0),
+        'owner_known': bool(owner)})
     if not owner:
+        stats['state'] = 'error'
         stats['error'] = 'config.json 里没有 target_open_id：不知道"主人"是谁，拒绝挖矿'
         return stats, []
     # 必须带 since_ms：以前这里重新 `load_events(...)` 时丢掉了水位参数，
@@ -537,12 +480,10 @@ def mine(db_path, home, *, days=DEFAULT_DAYS, include_group=False, max_questions
     stats['owner_questions'] = owner_questions
     stats['eligible_pairs'] = len(pairs)
     stats['batches'] = (len(pairs) + MAX_QUESTIONS_PER_CALL - 1) // MAX_QUESTIONS_PER_CALL
-    if dry_run or not pairs:
+    if dry_run:
+        stats['state'] = 'dry_run'
         return stats, []
-    key = api_key if api_key is not None else os.environ.get(DEFAULT_KEY_ENV)
-    if not key:
-        stats['error'] = ('没有 LLM key：请设置环境变量 %s（或用 --api-key-env 指定变量名）；'
-                          '只做统计请加 --dry-run' % DEFAULT_KEY_ENV)
+    if not pairs:
         return stats, []
     day = time.strftime('%Y%m%d')
     candidates = []
@@ -552,8 +493,9 @@ def mine(db_path, home, *, days=DEFAULT_DAYS, include_group=False, max_questions
         allowed = {pair['event_id'] for pair in batch}
         stats['llm_calls'] += 1
         try:
-            raw_items = call_llm(base_url, key, model or 'default', batch)
-        except RuntimeError as error:
+            raw_items = call_llm(home, batch)
+        except ValueError as error:
+            stats['state'] = 'error'
             stats['error'] = str(error)
             return stats, candidates
         for raw in raw_items[:MAX_CANDIDATES_PER_CALL]:
@@ -582,7 +524,6 @@ def mine(db_path, home, *, days=DEFAULT_DAYS, include_group=False, max_questions
                                            and isinstance(pair['chat_id'], str)}),
                 'created_ms': int((time.time() if now is None else now) * 1000),
                 'status': 'pending', 'ks_id': None,
-                'model': model,
             })
             candidates.append(cleaned)
         if len(raw_items) > MAX_CANDIDATES_PER_CALL:
@@ -1111,11 +1052,8 @@ def batch_entries(repo, batch_id):
 MINER_INTERVAL_MS = 24 * 3600 * 1000
 WATERMARK_KEY = 'miner_watermark_ms'
 LAST_RUN_KEY = 'miner_last_run_ms'
-NO_KEY_NOTIFIED_KEY = 'miner_no_key_notified'
 DEFAULT_MAX_QUESTIONS = 60
 INCREMENTAL_DAYS = 3650
-NO_KEY_NOTICE = ('未配置模型（MINER_LLM_*），自动挖掘暂停；'
-                 '配置后可用 feishu-bridge knowledge mine 手动补跑。')
 
 
 def candidates_dir(home):
@@ -1171,10 +1109,10 @@ def should_run(home, *, store=None, now_ms=None, force=False):
 
 
 def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=False,
-                     max_questions=DEFAULT_MAX_QUESTIONS, include_group=False,
-                     base_url=None, model=None, api_key=None):
-    """增量挖一轮：只扫水位之后的事件；成功才推进水位；失败不推进。
+                     max_questions=DEFAULT_MAX_QUESTIONS, include_group=False):
+    """增量挖一轮：先判 mining 授权，再只扫水位之后的事件；成功才推进水位。
 
+    未授权：不扫库、不调模型、不改水位/节流；返回 ``state=unauthorized``。
     返回 ``(stats, candidates)``；``stats['notify']`` 是要发给主人的一句话（可为 None）。
     """
     home = Path(home)
@@ -1183,6 +1121,10 @@ def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=Fals
              'watermark_before': None, 'watermark_after': None, 'scanned': 0,
              'eligible_pairs': 0, 'candidates': 0, 'recommend': 0, 'notify': None,
              'error': None}
+    if not permitted(home, MINING_PURPOSE):
+        stats['state'] = 'unauthorized'
+        stats['error'] = 'mining 未授权（company.permitted=false）：不扫库、不改水位'
+        return stats, []
     owned = store is None
     store = store or _open_store(home)
     db_path = home / 'state.sqlite3'
@@ -1191,35 +1133,28 @@ def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=Fals
         if not isinstance(watermark, int) or isinstance(watermark, bool):
             watermark = 0
         stats['watermark_before'] = watermark
-        env_base, env_key, env_model = _llm_env_tuple(home)
-        base_url = base_url if base_url is not None else env_base
-        api_key = api_key if api_key is not None else env_key
-        model = model if model is not None else env_model
-        if not base_url or not api_key:
-            # 未配置模型：不扫不写不改水位；notify 只发一次（直到配置成功跑过一次）。
-            already = store.meta(NO_KEY_NOTIFIED_KEY)
-            if not already:
-                store.set_meta(NO_KEY_NOTIFIED_KEY, True)
-                stats['notify'] = NO_KEY_NOTICE
-            if not dry_run:
-                store.set_meta(LAST_RUN_KEY, now_ms)  # 节流：24h 内不重复尝试
-            stats['state'] = 'no_key'
-            return stats, []
         if dry_run:
             candidate_stats, _candidates = mine(
                 db_path, home, days=INCREMENTAL_DAYS, max_questions=max_questions,
-                include_group=include_group,
-                dry_run=True, base_url=base_url, model=model, api_key=api_key,
+                include_group=include_group, dry_run=True,
                 repo=home, now=now_ms / 1000.0, since_ms=watermark)
+            if candidate_stats.get('error'):
+                stats['state'] = candidate_stats.get('state') or 'error'
+                stats['error'] = candidate_stats['error']
+                return stats, []
             stats.update({key: candidate_stats.get(key) for key in
                           ('scanned', 'eligible_pairs', 'candidates')})
             stats['state'] = 'dry_run'
             return stats, []
         candidate_stats, candidates = mine(
             db_path, home, days=INCREMENTAL_DAYS, max_questions=max_questions,
-            include_group=include_group,
-            dry_run=False, base_url=base_url, model=model, api_key=api_key,
+            include_group=include_group, dry_run=False,
             repo=home, now=now_ms / 1000.0, since_ms=watermark)
+        if candidate_stats.get('state') == 'unauthorized':
+            # 运行中被撤权：不记 LAST_RUN、不推进水位，授权恢复后立即可补跑。
+            stats['state'] = 'unauthorized'
+            stats['error'] = candidate_stats.get('error')
+            return stats, []
         if candidate_stats.get('error'):
             store.set_meta(LAST_RUN_KEY, now_ms)  # 失败不推进水位：下轮重挖
             stats['state'] = 'error'
@@ -1236,8 +1171,6 @@ def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=Fals
         new_watermark = max(watermark, int(max_event_ms))
         store.set_meta(WATERMARK_KEY, new_watermark)
         store.set_meta(LAST_RUN_KEY, now_ms)
-        if store.meta(NO_KEY_NOTIFIED_KEY):
-            store.set_meta(NO_KEY_NOTIFIED_KEY, False)
         stats['watermark_after'] = new_watermark
         stats['state'] = 'ok'
         if candidates:
@@ -1269,6 +1202,9 @@ def tick(home, *, store=None, notify=None, now=None, background=True, force=Fals
     """
     home = Path(home)
     now_ms = int((time.time() if now is None else now) * 1000)
+    if not permitted(home, MINING_PURPOSE):
+        return {'state': 'unauthorized', 'notify': None,
+                'error': 'mining 未授权（company.permitted=false）：不触发挖掘'}
     if not should_run(home, store=store, now_ms=now_ms, force=force):
         return None
 

@@ -5,7 +5,7 @@
 
 三条规矩：
 
-* **只在这里定义**：六种结局的群里那句话、拦截后那句"接着干"、成功摘要模板、长度上限；
+* **只在这里定义**：各种结局的群里那句话、拦截后那句"接着干"、成功摘要模板、长度上限；
   ``worker.py`` 只负责把它们交给 outbox（§出口唯一）。
 * **说人话**：不出现系统词（借用卡片的 ``BANNED_WORDS`` 同一份表，不复制），
   ``speakable()`` 在测试里当门禁。
@@ -13,6 +13,7 @@
   私聊交接单按 ``help.chunk_text`` 那套规则分条（规则只有一处）。
 """
 import re
+from pathlib import Path
 
 from . import help as help_module
 from .approval import BANNED_WORDS
@@ -22,19 +23,18 @@ GROUP_LIMIT = 800
 #: 私聊交接单单条上限（与说明书同一套分条规则）。
 DM_LIMIT = help_module.MAX_CHARS
 
-#: 哪些结局算"卡住了、等人处理"，哪些算"干不成"。与 ``worker.BLOCKED_KINDS`` 同源：
-#: 这里只决定"文案里要不要请人回一句执行"，不参与状态判定。
 #: 回话端被沙箱拦住 / 判断这是"要动手的活"时该对主人说的那句（提示词与失败路径共用一处）。
 ROLE_OFFLOAD_LINE = '这件事得派给干活端，我这就派／要我发卡给你批吗？'
 
 BLOCKED_KINDS = frozenset(('lock_conflict', 'credential_missing', 'cli_unavailable',
-                          'workdir', 'policy_violation', 'stalled'))
+                          'workdir', 'policy_violation', 'stalled', 'incomplete'))
 
 #: 每种结局**一句话**：主语是"这件活"，不是"系统"。键与 ``WorkResult.kind`` 一致。
 KIND_LINES = {
     # `done` 不是"失败"，但它是 `WorkResult.kind` 的取值之一；写在这里是为了让
     # `set(KIND_LINES) == set(RESULT_KINDS)` 这条断言成立（圆桌 P1-5）。
     'done': '干完了',
+    'incomplete': '还没有完成所需的交付',
     'timeout': '超时了',
     'stalled': '卡住不动了',
     'no_final': '机器好像睡过去了，我没干完',
@@ -48,6 +48,7 @@ KIND_LINES = {
 
 #: 被拦住时那句"接着干"：统一用命令「重试」（2026-12-02 起；旧词「执行」仍可用）。
 QUESTIONS = {
+    'incomplete': '请先补齐所需资料或核对交付条件，再重试。',
     'lock_conflict': '把那个会话关掉之后，回我「重试」，我再试一次。',
     'credential_missing': '把登录修好之后，回我「重试」，我再试一次。',
     'cli_unavailable': '把工具修好之后，回我「重试」，我再试一次。',
@@ -128,13 +129,20 @@ def group_done(*, answer, artifacts=(), duration_seconds=0, space=None, skipped_
     这台机器上**不假设有 git**（主人 2026-11-19 定）：同事机没有 git，所以我们不建工作树、
     不提交，产物就是文件。回执里只报产物路径与大小，**任何地方都不出现提交号**。
     """
-    lines = ['这件活干完了。']
-    body = strip_identifiers((answer or '').strip())
+    lines = ['任务已执行，%d 个文件未排队回传。' % int(files_skipped)
+             if files_skipped else '这件活干完了。']
+    body = (answer or '').strip()
+    if space:
+        body = body.replace(str(space).rstrip('/\\') + '/', '').replace(str(space), '工作目录')
+    body = strip_identifiers(body)
     if body:
         lines += ['', body]
-    minutes = max(1, int(round((duration_seconds or 0) / 60.0)))
-    if space:
-        lines += ['', '干活的目录是 `%s`，用时约 %d 分钟。' % (space, minutes)]
+    if duration_seconds:
+        amount = ('%d 秒' % max(1, round(duration_seconds)) if duration_seconds < 60
+                  else '%d 分钟' % round(duration_seconds / 60.0))
+        lines += ['', '执行用时约%s。' % amount]
+    if space and not files_out and artifacts:
+        lines.append('文件保存在工作目录 `%s/space`。' % Path(space).parent.name)
     items = list(artifacts or ())
     if items:
         shown = []
@@ -149,10 +157,7 @@ def group_done(*, answer, artifacts=(), duration_seconds=0, space=None, skipped_
         lines.append('跑完了，但没有产出文件。')
     if files_out:
         # 文件是**另一条**出站消息（一个附件一行 outbox），先说一句让人知道后面还有东西。
-        lines.append('另外 %d 个文件我单独发在群里。' % int(files_out))
-    if files_skipped:
-        # 少排了就说：清单里还有几个没排上（典型原因：符号链接、文件已经不在了）。
-        lines.append('另有 %d 个产物没能排上回传（清单里仍列着路径）。' % int(files_skipped))
+        lines.append('已排队回传 %d 个文件，将在本对话中单独发送。' % int(files_out))
     if skipped_links:
         # 不许静默少报：链接不算产物，但"有几个没算"要让人知道（详情在交接单/账本里）。
         lines.append('另外有 %d 个符号链接没算产物。' % int(skipped_links))
@@ -172,9 +177,11 @@ def group_failure(*, kind, last_step=None, dm_sent=False, handoff_path=None):
     return _trim('\n'.join(lines), GROUP_LIMIT)
 
 
-def group_blocked(*, kind, dm_sent=False, handoff_path=None):
+def group_blocked(*, kind, dm_sent=False, handoff_path=None, detail=None):
     """被拦住：群里那句人话 + 需要人做的那一件事。"""
     lines = ['这件活我没法动：%s。' % line_for(kind)]
+    if kind == 'incomplete' and detail:
+        lines.append(strip_identifiers(detail)[:240])
     question = question_for(kind)
     if question:
         lines.append(question)

@@ -29,7 +29,7 @@ import time
 
 import agent_prompt
 import teach_tokens
-from . import knowledge_pending, memory, shared_teach
+from . import experience, knowledge_pending, memory, shared_teach
 from . import teach as teach_log
 from .events_view import parse_payload
 
@@ -37,10 +37,6 @@ from .events_view import parse_payload
 KS_PREFIX = 'ks:'
 #: 一次 claim 最多几条事件带远端检索（PROTOCOL §7）。
 QUERY_LIMIT = shared_teach.MAX_QUERIES
-#: claim 进程内 KS 调用的总预算（PROTOCOL §0：retrieve ≤500 + usage ≤200 = 700ms）。
-#: 重放只在"还剩 ≥200ms"时放（PROTOCOL §4），所以它是被这个数约束的。
-#: 兼容旧引用：真正的预算是 `shared_teach.claim_budget_ms(host)`（回环 700 / 远端 4000）。
-CLAIM_BUDGET_MS = shared_teach.CLAIM_BUDGET_MS_LOOPBACK
 #: 远端资料 / 远端准则的条数上限（PLAN §7）。
 REMOTE_NOTE_LIMIT = 5
 REMOTE_CHARTER_LIMIT = 5
@@ -79,7 +75,8 @@ def local_hashes_for(home):
 
     请求级一次（不是每条 query 一份）：按 query 各带一份会撑爆 64 KiB body（SPEC §5.2）。
     """
-    entries = [entry for entry in teach_log.entries(home) if entry.get('status') == 'active']
+    from . import km
+    entries, _ = km.catalog(home)
     entries.sort(key=lambda entry: (-float(entry.get('at_ms') or 0.0), str(entry.get('id'))))
     hashes = []
     for entry in entries[:shared_teach.MAX_LOCAL_HASHES]:
@@ -360,8 +357,20 @@ def attach_teachings(store, home, claimed, now=None):
     now_seconds = time.time() if now is None else float(now)
     now_ms = int(now_seconds * 1000)
     started = time.monotonic()
+    deadline = shared_teach.claim_deadline(started)
     texts = [event_text(event) for event in events]
-    local_blocks = [memory.retrieve(home, text) for text in texts]
+    from . import km, personal
+    reuse = personal.permits(home, 'reuse')
+    private = [reuse and e.get('kind') == 'message' and km.personal(home, parse_payload(e.get('payload')), store)
+               for e in events]
+    # Only a validated self-chat may consume this account's private library.
+    catalog = None
+    if any(private):
+        actor = parse_payload(events[private.index(True)]['payload'])
+        catalog = km.for_use(home, store, actor['sender_id'], actor['chat_id'])
+    texts = [text if ok else '' for text, ok in zip(texts, private)]
+    local_blocks = [memory.retrieve(home, text, catalog=catalog) if ok else {'enabled': False}
+                    for text, ok in zip(texts, private)]
     enabled = any(block.get('enabled') for block in local_blocks)
     report = {'ts_ms': now_ms, 'pid': os.getpid(), 'event_count': len(events), 'claim_id': None,
               'retrieve_state': 'disabled', 'queries_n': 0, 'queries_truncated_n': 0,
@@ -376,12 +385,13 @@ def attach_teachings(store, home, claimed, now=None):
               'replay_error': None, 'usage_event_refs': [],
               'degraded_reason': None, 'state_before': None, 'state_after': None,
               'rev': None, 'client_req_id': None, 'ks_req_id': None,
-              'omitted_local_notes': 0}
+              'omitted_local_notes': 0, 'deadline_exhausted': False,
+              'probe_skipped': None}
     merged_blocks = list(local_blocks)
     if enabled:
         try:
             merged_blocks = _attach_remote(home, events, texts, local_blocks, now_ms,
-                                           report, started)
+                                           report, deadline, catalog[0])
             report['omitted_local_notes'] = sum(
                 int(block.get('omitted_local_notes') or 0) for block in merged_blocks
                 if isinstance(block, dict))
@@ -395,7 +405,17 @@ def attach_teachings(store, home, claimed, now=None):
         block = merged_blocks[index]
         if block.get('enabled'):
             store.set_event_used_ids(event['id'], block.get('used_ids') or [])
-        views.append(_event_view(event, block))
+        view = _event_view(event, block)
+        payload = view['payload']
+        if event.get('kind') == 'message' and isinstance(payload, dict):
+            payload.pop('personal_reference', None)
+            if private[index]:
+                km.record(store, '问答', payload['message_id'], payload['sender_id'], payload['chat_id'],
+                          block, now_seconds, payload.get('text', ''))
+            note = experience.reference(store, payload, '问答', event['id'], now_seconds) if reuse else ''
+            if note:
+                payload['personal_reference'] = note
+        views.append(view)
     if enabled and report['state_before'] != 'disabled':
         _log(report)  # 关闭时不打（与旧版输出一致）；只记"真的尝试过"的轮次
     return views
@@ -406,7 +426,7 @@ def _event_view(event, block):
     return event_view(event, with_token=True, teachings=block)
 
 
-def _attach_remote(home, events, texts, local_blocks, now_ms, report, started):
+def _attach_remote(home, events, texts, local_blocks, now_ms, report, deadline, local_entries):
     """远端检索 + 合并 + 计量；返回合并后的块列表（与 ``events`` 等长）。"""
     report['claim_id'] = '%s-%d' % (events[0].get('id'), now_ms)
     decision = shared_teach.gate(home, now_ms=now_ms)
@@ -415,30 +435,42 @@ def _attach_remote(home, events, texts, local_blocks, now_ms, report, started):
     report['local_charter_n'] = sum(len(block.get('charter') or ()) for block in local_blocks)
     report['local_notes_n'] = sum(len(block.get('notes') or ()) for block in local_blocks)
     remote = None
-    if decision['allow_remote'] and unique:
-        remote = _fetch(home, events, unique, decision, now_ms, report)
+    remaining = shared_teach.remaining_ms(deadline)
+    if remaining <= 0:
+        report['deadline_exhausted'] = True
+    if decision['allow_remote'] and unique and remaining > 0:
+        eligible = [event for event, text in zip(events, texts) if text]
+        remote = _fetch(home, eligible, unique, decision, now_ms, report, deadline)
+        # Do not reintroduce paused personal material through an identical shared copy.
+        excluded = {teach_tokens.normalize(r['text']) for r in local_entries if r.get('paused')}
+        if excluded and remote and remote.get('state') == 'ok':
+            for block in (remote.get('results') or {}).values():
+                for group in ('notes','charter'):
+                    block[group] = [r for r in block.get(group) or []
+                                    if teach_tokens.normalize(r.get('text','')) not in excluded]
     else:
-        report['degraded_reason'] = decision['reason']
+        report['degraded_reason'] = ('deadline' if decision['allow_remote'] and unique
+                                     and remaining <= 0 else decision['reason'])
     merged = []
     for index, block in enumerate(local_blocks):
         entry = by_text.get(teach_tokens.normalize(texts[index]))
         event_ref = unique[entry][0] if (remote is not None and entry is not None) else None
         merged_block = merge(block, remote, texts[index], event_ref=event_ref)
         merged.append(merged_block)
-    _report_usage(home, events, merged, decision, now_ms, report)
+    _report_usage(home, events, merged, decision, now_ms, report, deadline)
     remote_state = remote.get('state') if isinstance(remote, dict) else None
     remote_healthy = remote_state is None or remote_state == 'ok'
     # 重放/探针都只在"这一轮没白等一次坏 KS"时跑：retrieve 刚失败就别再叠第二个必失败的
     # 调用（claim 的 700ms 是给 retrieve+usage 的）；下一轮 60s 内自然会补。
-    _replay_pending(home, now_ms, report, started, decision, remote_healthy)
+    _replay_pending(home, now_ms, report, decision, remote_healthy, deadline)
     if remote_healthy:
-        _probe_if_due(home, now_ms, report)
+        _probe_if_due(home, now_ms, report, deadline)
     state = shared_teach.read_state(home)
     report['state_after'] = shared_teach.derive_state(state, now_ms)[0]
     return merged
 
 
-def _fetch(home, events, unique, decision, now_ms, report):
+def _fetch(home, events, unique, decision, now_ms, report, deadline):
     """一次批量远端检索；返回 ``fetch_remote`` 的结果（失败也返回，state 里带原因）。"""
     items = [{'event_ref': ref, 'text': text} for ref, text in unique]
     hashes = local_hashes_for(home)
@@ -450,16 +482,22 @@ def _fetch(home, events, unique, decision, now_ms, report):
                 report['degraded_reason'] = 'half_open_busy'
                 report['retrieve_state'] = 'degraded'
                 return None
-            return _do_fetch(home, events, items, hashes, decision, now_ms, report)
-    return _do_fetch(home, events, items, hashes, decision, now_ms, report)
+            return _do_fetch(home, events, items, hashes, decision, now_ms, report, deadline)
+    return _do_fetch(home, events, items, hashes, decision, now_ms, report, deadline)
 
 
-def _do_fetch(home, events, items, hashes, decision, now_ms, report):
+def _do_fetch(home, events, items, hashes, decision, now_ms, report, deadline):
+    if shared_teach.remaining_ms(deadline) <= 0:
+        # 本地检索/哈希已经吃满预算：一个字节都不发，也不把"没试过"记成 KS 失败。
+        report['deadline_exhausted'] = True
+        report['retrieve_state'] = 'degraded'
+        report['degraded_reason'] = 'deadline'
+        return None
     started = time.monotonic()
     result = shared_teach.fetch_remote(
         home, items, chat_type=_batch_chat_type(events),
         budget_ms=decision.get('budget_ms'), local_hashes=hashes,
-        norm_baseline=shared_teach.NORM_IMPL_HASH)
+        norm_baseline=shared_teach.NORM_IMPL_HASH, deadline=deadline)
     report['retrieve_ms'] = int((time.monotonic() - started) * 1000)
     report['retrieve_state'] = result.get('state')
     report['queries_n'] = result.get('queries_n') or 0
@@ -473,11 +511,16 @@ def _do_fetch(home, events, items, hashes, decision, now_ms, report):
                                       or ()) for ref in result.get('results') or {})
     if result.get('state') != 'ok':
         report['degraded_reason'] = result.get('error_code') or result.get('state')
+    if result.get('deadline_exhausted'):
+        report['deadline_exhausted'] = True
+    if result.get('deadline_exhausted') and not result.get('sent'):
+        # 预算在发请求前就用完了（本地整理 body 花掉最后几毫秒）：这不是 KS 的错。
+        return result
     shared_teach.record_outcome(home, result, 'retrieve', now_ms=now_ms)
     return result
 
 
-def _report_usage(home, events, merged, decision, now_ms, report):
+def _report_usage(home, events, merged, decision, now_ms, report, deadline):
     """一次 ``POST /v1/usage``：只报真正注入的远端条目（剥 ``ks:`` 前缀）。"""
     if not decision.get('needs_usage', True):
         report['usage_suppressed'] = True
@@ -497,8 +540,16 @@ def _report_usage(home, events, merged, decision, now_ms, report):
     # 写前日志（PROTOCOL §2A-5 / §4）：先落盘，再发送。进程此刻被 kill -9 掉，下一轮 claim 能补发。
     for event_ref, ids in usage.items():
         knowledge_pending.append(home, event_ref, ids, now_ms=now_ms)
+    remaining = shared_teach.remaining_ms(deadline)
+    if remaining < shared_teach.TIMEOUT_USAGE[2] * 1000:
+        # 到点/不够一次 usage 的硬上限：**先落盘再放弃发送**，下一轮重放补报。
+        # 不把这次"没发"记成 KS 失败，否则慢 retrieve 会把熔断器误打开。
+        report['deadline_exhausted'] = True
+        report['degraded_reason'] = report['degraded_reason'] or 'deadline'
+        report['usage_pending_n'] = knowledge_pending.count(home)
+        return
     report['usage_attempted'] = True
-    result = shared_teach.report_usage(home, usage)
+    result = shared_teach.report_usage(home, usage, deadline=deadline)
     report['usage_applied'] = result.get('applied') or 0
     report['usage_rejected'] = result.get('rejected') or 0
     if result.get('state') == 'ok':
@@ -514,10 +565,14 @@ def _report_usage(home, events, merged, decision, now_ms, report):
         report['degraded_reason'] = report['degraded_reason'] or result.get('error_code')
         report['usage_failed'] = True
     report['usage_pending_n'] = knowledge_pending.count(home)
-    shared_teach.record_outcome(home, result, 'usage', now_ms=now_ms)
+    if result.get('deadline_exhausted'):
+        # 预算是共享的：usage 被截止线截断不是"KS 坏了"，不累计熔断失败。
+        report['deadline_exhausted'] = True
+    else:
+        shared_teach.record_outcome(home, result, 'usage', now_ms=now_ms)
 
 
-def _replay_pending(home, now_ms, report, started, decision, remote_healthy=True):
+def _replay_pending(home, now_ms, report, decision, remote_healthy, deadline):
     """TTL 过期 + 重放一批积压计量（PROTOCOL §2A-6 / §4）。
 
     TTL 过期**永远**执行（它是纯本地清理，到期才 `usage_lost_total += n`，且只加一次）；
@@ -533,10 +588,8 @@ def _replay_pending(home, now_ms, report, started, decision, remote_healthy=True
     if not remote_healthy:
         report['replay_skipped'] = 'retrieve_failed'
         return
-    # 总预算跟着 KS 位置走（tailnet 直连 4s；回环 700ms），否则远端每次 replay 都被判"超预算"。
-    budget_total = shared_teach.claim_budget_ms(shared_teach.config(home).get('host'))
-    remaining = budget_total - int((time.monotonic() - started) * 1000)
-    replay = knowledge_pending.replay(home, now_ms=now_ms, budget_ms=remaining,
+    replay = knowledge_pending.replay(home, now_ms=now_ms,
+                                      deadline=deadline,
                                       exclude_refs=report.get('usage_event_refs') or ())
     report['replay_attempted'] = bool(replay.get('attempted'))
     report['replay_sent'] = int(replay.get('sent') or 0)
@@ -546,12 +599,21 @@ def _replay_pending(home, now_ms, report, started, decision, remote_healthy=True
     report['usage_pending_n'] = knowledge_pending.count(home)
 
 
-def _probe_if_due(home, now_ms, report):
+def _probe_if_due(home, now_ms, report, deadline):
     """顺带探一次 ``/healthz``（稳态 1/h、非 ok 60s、403 期间 15min）。"""
     if not shared_teach.probe_due(home, now_ms=now_ms):
         return
-    result = shared_teach.probe(home)
+    if shared_teach.remaining_ms(deadline) <= 0:
+        report['deadline_exhausted'] = True
+        report['probe_skipped'] = 'budget'
+        return
+    result = shared_teach.probe(home, deadline=deadline)
     report['probe_state'] = result.get('state')
     report['probe_ok'] = bool(result.get('probe_ok'))
     report['probe_you_allowed'] = result.get('you_allowed')
+    if result.get('deadline_exhausted'):
+        # 同上：截止线造成的 timeout 不算 KS 失败，下一轮 claim 再探。
+        report['deadline_exhausted'] = True
+        report['probe_skipped'] = 'budget'
+        return
     shared_teach.record_outcome(home, result, 'probe', now_ms=now_ms)

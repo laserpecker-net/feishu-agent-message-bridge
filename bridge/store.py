@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 
 
+PRIVATE_FOLLOW_PREFIX = 'workspace:'
 REPLY_UUID_PREFIX = 'feishu-personal-agent-v1:'
 _OPEN_CONSUMER_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 
@@ -596,6 +597,127 @@ class Store:
                     task_id TEXT PRIMARY KEY REFERENCES tasks(id),
                     card_no INTEGER NOT NULL UNIQUE
                 );
+                -- 本机私聊工作记录。只附加独立的表，旧版可继续使用原账本。
+                CREATE TABLE IF NOT EXISTS desk_follow (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+                    title TEXT NOT NULL, due TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL UNIQUE, created REAL NOT NULL, closed REAL
+                );
+                CREATE INDEX IF NOT EXISTS desk_open ON desk_follow(scope, closed, due);
+                CREATE TABLE IF NOT EXISTS desk_review (
+                    scope TEXT NOT NULL, task_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+                    verdict TEXT NOT NULL, note TEXT NOT NULL, source TEXT NOT NULL UNIQUE,
+                    created REAL NOT NULL, resolved REAL, PRIMARY KEY(scope,task_id,attempt)
+                );
+                CREATE TABLE IF NOT EXISTS desk_method (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, topic TEXT NOT NULL,
+                    topic_key TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
+                    source TEXT NOT NULL UNIQUE, created REAL NOT NULL, previous INTEGER,
+                    card_no INTEGER, attempt INTEGER, confirmed REAL, retired REAL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS desk_topic ON desk_method(scope,topic_key)
+                    WHERE state IN ('draft','active');
+                CREATE TABLE IF NOT EXISTS desk_reference (
+                    method INTEGER NOT NULL REFERENCES desk_method(id), stage TEXT NOT NULL,
+                    ref TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(method,stage,ref)
+                );
+                CREATE TABLE IF NOT EXISTS desk_feedback (
+                    source TEXT PRIMARY KEY, method INTEGER NOT NULL REFERENCES desk_method(id),
+                    useful INTEGER NOT NULL, note TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS desk_local (
+                    task_id TEXT PRIMARY KEY REFERENCES tasks(id), scope TEXT NOT NULL,
+                    request TEXT NOT NULL UNIQUE, parent TEXT, created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS desk_place (
+                    scope TEXT NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL, device TEXT NOT NULL,
+                    inode TEXT NOT NULL, PRIMARY KEY(scope,id)
+                );
+                CREATE TABLE IF NOT EXISTS desk_excerpt (
+                    task TEXT PRIMARY KEY REFERENCES desk_local(task_id) ON DELETE CASCADE,
+                    source TEXT NOT NULL, name TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    start INTEGER NOT NULL, size INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS desk_location (
+                    task TEXT PRIMARY KEY REFERENCES desk_local(task_id) ON DELETE CASCADE,
+                    path TEXT NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS desk_result (
+                    task_id TEXT REFERENCES desk_local(task_id), attempt INTEGER, summary TEXT NOT NULL,
+                    created REAL NOT NULL, PRIMARY KEY(task_id,attempt)
+                );
+                CREATE TABLE IF NOT EXISTS desk_request (
+                    request TEXT PRIMARY KEY, scope TEXT NOT NULL, payload TEXT NOT NULL,
+                    result TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS desk_dialog (
+                    scope TEXT PRIMARY KEY, plan TEXT NOT NULL, expires REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS desk_dataset (
+                    id TEXT PRIMARY KEY, scope TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS desk_dataset_scope ON desk_dataset(scope,created);
+                CREATE TABLE IF NOT EXISTS desk_source (
+                    scope TEXT NOT NULL, product TEXT NOT NULL, anchor TEXT NOT NULL REFERENCES tasks(id),
+                    binding TEXT NOT NULL, revision TEXT NOT NULL, granted REAL NOT NULL, expires REAL NOT NULL,
+                    PRIMARY KEY(scope,product)
+                );
+                CREATE TABLE IF NOT EXISTS desk_confirmation (
+                    proof TEXT PRIMARY KEY, expires REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS desk_check (
+                    task TEXT NOT NULL REFERENCES desk_local(task_id), attempt INTEGER NOT NULL,
+                    scope TEXT NOT NULL, product TEXT NOT NULL, revision TEXT NOT NULL,
+                    outcome TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(task,attempt)
+                );
+                CREATE TABLE IF NOT EXISTS desk_input (
+                    task_id TEXT NOT NULL REFERENCES desk_local(task_id) ON DELETE CASCADE,
+                    attempt INTEGER NOT NULL, scope TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL,
+                    PRIMARY KEY(task_id,attempt)
+                );
+                CREATE TABLE IF NOT EXISTS desk_handled (
+                    scope TEXT NOT NULL, task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    revision TEXT NOT NULL, changed REAL NOT NULL, PRIMARY KEY(scope,task)
+                );
+                CREATE TABLE IF NOT EXISTS desk_personal (
+                    scope TEXT NOT NULL, task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    alias TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', changed REAL NOT NULL,
+                    PRIMARY KEY(scope,task)
+                );
+                CREATE TABLE IF NOT EXISTS desk_due (
+                    follow INTEGER PRIMARY KEY REFERENCES desk_follow(id), fire REAL NOT NULL,
+                    notify INTEGER NOT NULL, fired REAL, task_id TEXT REFERENCES tasks(id)
+                );
+                CREATE TABLE IF NOT EXISTS desk_tip (
+                    id INTEGER PRIMARY KEY, scope TEXT NOT NULL, card INTEGER NOT NULL,
+                    attempt INTEGER NOT NULL, topic TEXT NOT NULL, body TEXT NOT NULL,
+                    reason TEXT NOT NULL, created REAL NOT NULL, handled REAL,
+                    UNIQUE(scope,card,attempt)
+                );
+                CREATE TABLE IF NOT EXISTS km_context (
+                    stage TEXT NOT NULL, ref TEXT NOT NULL, owner TEXT NOT NULL, chat TEXT NOT NULL,
+                    material TEXT NOT NULL, provided REAL NOT NULL, issue TEXT NOT NULL,
+                    PRIMARY KEY(stage,ref)
+                );
+                CREATE INDEX IF NOT EXISTS km_recent ON km_context(owner,chat,provided);
+                CREATE TABLE IF NOT EXISTS km_pause (
+                    owner TEXT NOT NULL, chat TEXT NOT NULL, item TEXT NOT NULL, version TEXT NOT NULL,
+                    changed REAL NOT NULL, PRIMARY KEY(owner,chat,item,version)
+                );
+                CREATE TABLE IF NOT EXISTS km_feedback (
+                    task TEXT REFERENCES tasks(id), attempt INTEGER, item TEXT, version TEXT,
+                    decision TEXT NOT NULL, note TEXT NOT NULL, recorded REAL NOT NULL,
+                    PRIMARY KEY(task,attempt,item,version)
+                );
+                CREATE TABLE IF NOT EXISTS desk_effect (
+                    task TEXT REFERENCES tasks(id), attempt INTEGER, scope TEXT NOT NULL,
+                    state TEXT NOT NULL, objective TEXT NOT NULL, evidence TEXT NOT NULL,
+                    changed REAL NOT NULL, PRIMARY KEY(task,attempt)
+                );
+                CREATE TABLE IF NOT EXISTS desk_km (
+                    method INTEGER PRIMARY KEY REFERENCES desk_method(id),
+                    state TEXT NOT NULL, ref TEXT UNIQUE NOT NULL, changed REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS reminders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     fire_at_ms INTEGER NOT NULL,
@@ -689,13 +811,50 @@ class Store:
                     # v11→v12：outbox 允许 kind='file' 并加 attach 列（产物回传）。
                     # 全新库已是 v12，这里按"列在不在"幂等；v11 库被门禁拦下要求先跑迁移脚本。
                     migrate_outbox_to_v12(self.connection)
-                if version < 13:
+                # 早期迁移工具允许缺整张表。补建后也要安装 v13 字段，不能只看版本号。
+                if (version < 13 or not all(
+                        column in {r[1] for r in self.connection.execute('PRAGMA table_info(%s)' % table)}
+                        for table, columns in [('tasks', TASKS_V13_COLUMNS), ('events', EVENTS_V13_COLUMNS)]
+                        for column, _ in columns)):
                     # v12→v13：tasks.needs（能力标签）+ events.scope（谁能领）。
                     # v12 库就地升级（不锁库、幂等）；这是"能力边界"的数据地基。
                     migrate_tasks_to_v13(self.connection)
+                # 接手是任务轮次的事实。只在首次升级把已有的明确确认补齐，普通事件可以继续清理。
+                if not self.connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_takeovers'").fetchone():
+                    self.connection.execute("""CREATE TABLE task_takeovers (
+                        task_id TEXT NOT NULL, attempt INTEGER NOT NULL, accepted_by TEXT NOT NULL,
+                        accepted_at REAL NOT NULL, PRIMARY KEY(task_id,attempt))""")
+                    self.connection.execute("""INSERT INTO task_takeovers
+                        SELECT t.id,t.attempts,e.consumer,e.acked_at """ + self.CURRENT_WORK + """
+                        AND t.state IN ('running','blocked') AND e.scope='owner' AND e.state='done'
+                        AND e.acked_at>=e.created_at AND e.consumer IS NOT NULL AND e.error IS NULL""")
+                self.connection.execute("""CREATE TABLE IF NOT EXISTS work_delivery (
+                    row_id INTEGER PRIMARY KEY REFERENCES outbox(row_id), task_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL)""")
+                # 一条提醒绑定唯一 outbox 行，终态与发送记录在同一写事务更新。
+                self.connection.execute("""CREATE TABLE IF NOT EXISTS reminder_delivery (
+                    reminder_id INTEGER PRIMARY KEY REFERENCES reminders(id), notified INTEGER DEFAULT 0,
+                    row_id INTEGER NOT NULL UNIQUE REFERENCES outbox(row_id))""")
+                self.connection.execute("""CREATE TRIGGER IF NOT EXISTS reminder_outcome
+                    AFTER UPDATE OF state ON outbox WHEN NEW.kind='say'
+                    BEGIN
+                      UPDATE reminders SET attempts=NEW.attempts, last_error=NEW.error,
+                        fired_at_ms=CAST(NEW.sent_at*1000 AS INTEGER),
+                        state=CASE WHEN NEW.state='sent' THEN 'sent'
+                                   WHEN NEW.state IN ('dropped','needs_attention','outcome_unknown','dead')
+                                   THEN 'failed' ELSE 'sending' END
+                      WHERE id=(SELECT reminder_id FROM reminder_delivery WHERE row_id=NEW.row_id)
+                        AND state<>'cancelled';
+                    END""")
                 # 卡号回填（幂等，不需要提 schema 版本）：v12 之前建的卡没有 cards 行，
                 # 按 creation 顺序一次性补号；之后每个新任务在建卡时分配（见 `_assign_card_no`）。
                 self._backfill_card_numbers(self.connection)
+                # Previous workspace task reminders lived alongside chat reminders.
+                self.connection.execute("""UPDATE desk_follow SET scope=?||scope
+                    WHERE source LIKE 'desk:%' AND scope NOT LIKE ? AND id IN
+                    (SELECT follow FROM desk_due WHERE notify=0 AND task_id IS NOT NULL)""",
+                    (PRIVATE_FOLLOW_PREFIX, PRIVATE_FOLLOW_PREFIX + '%'))
                 self.connection.commit()
             except BaseException:
                 self.connection.rollback()
@@ -727,6 +886,10 @@ class Store:
     def _transaction(self):
         with self._lock:
             db = self.connection
+            if db.in_transaction:
+                # 同一线程的组合操作共享最外层事务，不允许子步骤提前 commit。
+                yield db
+                return
             db.execute('BEGIN IMMEDIATE')
             try:
                 yield db
@@ -958,14 +1121,23 @@ class Store:
                 lease_until=NULL,attempt_id=NULL WHERE state IN (%s)''' % self._placeholders(states),
                        (error,) + states)
             states = self.UNFINISHED_OUTBOX_STATES
-            replies = db.execute('SELECT COUNT(*) FROM outbox WHERE state IN (%s)'
-                                 % self._placeholders(states), states).fetchone()[0]
-            db.execute('''UPDATE outbox SET state='dropped',error=?,next_due=0,
-                lease_until=NULL,attempt_id=NULL WHERE state IN (%s)''' % self._placeholders(states),
-                       (error,) + states)
+            # 已经随任务提交的结论和提醒延后。仅保留尚未尝试、仍属本轮的投递。
+            replies = db.execute("""UPDATE outbox SET state='dropped',error=?,next_due=0,
+                lease_until=NULL,attempt_id=NULL WHERE state IN (%s) AND
+                (first_send_at IS NOT NULL OR row_id NOT IN (
+                    SELECT row_id FROM reminder_delivery UNION ALL
+                    SELECT w.row_id FROM work_delivery w JOIN tasks t ON w.task_id=t.id
+                    WHERE w.attempt=t.attempts AND t.state IN ('done','blocked','failed')))"""
+                % self._placeholders(states), (error,) + states).rowcount
             # attention 事件没有 inbox 行：它们才是"另一类待办"，按事件算一条。
             notices = db.execute("""SELECT COUNT(*) FROM events WHERE state IN ('pending','leased')
-                AND kind <> 'message'""").fetchone()[0]
+                AND kind = 'attention'""").fetchone()[0]
+            # 作废本轮执行权的同时关闭对应的在办任务，不触碰已由人确认的事件。
+            work = db.execute("SELECT t.id " + self.CURRENT_WORK +
+                              " AND t.state='running' AND e.state IN ('pending','leased')")
+            for task in work.fetchall():
+                self.record_work_result(task['id'], state='failed', now=now,
+                                        note='助手挂起，本轮执行已终止。如需继续请重新确认。')
             db.execute("""UPDATE events SET state='dead',error=?,next_due=0,lease_until=NULL
                 WHERE state IN ('pending','leased')""", (error,))
         self.set_meta('hold_dropped_detail', {'messages': messages, 'replies': replies, 'notices': notices})
@@ -1227,6 +1399,11 @@ class Store:
                 " WHERE id IN (SELECT inbox_id FROM outbox"
                 "              WHERE state='outcome_unknown' AND kind='reply' AND inbox_id IS NOT NULL)"
                 "   AND state IN ('reply_queued','external_queued')")
+            # say 也用同一平台幂等窗口。崩溃后不能重放已经超窗的请求。
+            db.execute("UPDATE outbox SET state='needs_attention',attempt_id=NULL,lease_until=NULL,"
+                       "error='发送结果未知，请人工核实' WHERE kind='say' AND reply_id IS NULL "
+                       "AND state IN ('queued','retry_wait','send_started') AND first_send_at<=? "
+                       "AND (lease_until IS NULL OR lease_until<=?)", (now - self.UNCERTAIN_SEND_SECONDS, now))
             blocking = self.OUTBOX_BLOCKING_STATES
             row = db.execute(
                 "SELECT o.* FROM outbox o WHERE o.state IN (%s) AND o.next_due<=?"
@@ -1608,7 +1785,7 @@ class Store:
         if mid:
             db.execute("UPDATE inbox SET state='needs_attention',error=? WHERE id=?", (error[:500], mid))
 
-    def register_consumer(self, name, kind, now, role='replier'):
+    def register_consumer(self, name, kind, now, role='replier', *, release=None):
         """登记（或刷新）一个消费者身份；``role`` 决定它能领哪种事件（默认回话端）。
 
         重复注册会**同时更新 kind 与 role**：一个消费者改行当干活端时，身份只有一处，
@@ -1626,6 +1803,11 @@ class Store:
                 ON CONFLICT(name) DO UPDATE SET kind=excluded.kind,role=excluded.role,
                 last_seen_at=excluded.last_seen_at''',
                        (name, kind, now, now, role))
+            # 外部消费者不一定报告版本。重新登记不能继承上一个进程的版本。
+            key = 'consumer_release:' + name
+            db.execute('DELETE FROM meta WHERE key=?', (key,))
+            if release:
+                db.execute('INSERT INTO meta(key,value) VALUES (?,?)', (key, json.dumps(release)))
             return self._dict(db.execute('SELECT * FROM consumers WHERE name=?', (name,)).fetchone())
 
     def consumers(self):
@@ -1639,6 +1821,7 @@ class Store:
         删了等于把"谁在什么时候答过什么"抹掉。活跃度判断在 CLI 层（``consumer forget``）。
         """
         with self._transaction() as db:
+            db.execute('DELETE FROM meta WHERE key=?', ('consumer_release:' + name,))
             return db.execute('DELETE FROM consumers WHERE name=?', (name,)).rowcount == 1
 
     def emit_event(self, kind, dedupe_key, payload, now):
@@ -1872,6 +2055,16 @@ class Store:
             if result.rowcount != 1:
                 return False
             db.execute('UPDATE consumers SET acks=acks+1,last_seen_at=? WHERE name=?', (now, consumer))
+            event = db.execute("SELECT e.*,c.role FROM events e JOIN consumers c ON c.name=e.consumer "
+                               "WHERE e.id=? AND e.kind='work'", (event_id,)).fetchone()
+            if event and (event['scope'] == 'owner' or event['role'] == 'panel'):
+                task = db.execute("SELECT t.id,t.attempts " + self.CURRENT_WORK +
+                                  " AND t.state IN ('running','blocked') AND e.id=?", (event_id,)).fetchone()
+                if task:
+                    db.execute("UPDATE events SET scope='owner' WHERE id=?", (event_id,))
+                    db.execute("INSERT INTO task_takeovers VALUES (?,?,?,?)",
+                               (task['id'], task['attempts'], consumer, now))
+                    self.note_task(task['id'], '人工接手：%s，完成后请用 task finish 收尾' % consumer, now)
             return True
 
     def fail_event(self, consumer, event_id, now, error, retry_delay=30, permanent=False, max_attempts=5,
@@ -2278,12 +2471,31 @@ class Store:
     # 而且会出现"steps 说属于 A、映射表说属于 B"两套事实。所以 message→task 只有一个答案：
     # task_messages 表；tasks.steps 只记录"这一步发生了什么"。
 
+    # 旧版普通回复也可能增加 attempts。只有最新 work 与本轮面板批准、开工时间完全
+    # 一致时才认旧短键。迁移、人工确认和挂起清队使用同一判据，避免沿用上一轮的接手。
+    CURRENT_WORK = """FROM tasks t JOIN events e
+        ON e.id=(SELECT MAX(w.id) FROM events w WHERE w.kind='work'
+                 AND (w.dedupe_key='work:'||t.id OR w.dedupe_key GLOB 'work:'||t.id||':*'))
+        WHERE (e.dedupe_key='work:'||t.id||CASE WHEN t.attempts>1 THEN ':'||t.attempts ELSE '' END
+               OR (t.approval_kind='panel' AND e.dedupe_key='work:'||t.id
+                   AND t.approved_at=t.started_at AND e.created_at=t.approved_at))"""
+
+    HUMAN_WORK = """SELECT t.id AS task_id,h.accepted_by,h.accepted_at
+        FROM tasks t JOIN task_takeovers h ON h.task_id=t.id AND h.attempt=t.attempts
+        WHERE t.state IN ('running','blocked')"""
+
     @staticmethod
     def _task(dbc, row):
         """把一行 tasks 变成对外 dict（steps/artifacts 解成对象）。"""
         if row is None:
             return None
         task = dict(row)
+        if dbc.execute('SELECT 1 FROM desk_local WHERE task_id=?',(task['id'],)).fetchone():
+            task['desk_local'] = True
+        if task.get('state') in ('running', 'blocked'):
+            accepted = dbc.execute(Store.HUMAN_WORK + ' AND t.id=?', (task['id'],)).fetchone()
+            if accepted:
+                task['human_work'] = dict(accepted, next_action='task finish ' + task['id'])
         for key in ('steps', 'artifacts', 'hints', 'needs'):
             try:
                 value = json.loads(task.get(key) or '[]')
@@ -2362,6 +2574,44 @@ class Store:
         with self._transaction() as db:
             return self._assign_card_no(db, task_id)
 
+    def work_progress(self, task_id, now):
+        """只认本轮的派活、接手及结果投递记录，不能把批准时间当成实际开工时间。"""
+        with self._lock:
+            event = self.connection.execute(
+                'SELECT e.scope,e.state,e.claimed_at,e.lease_until ' + self.CURRENT_WORK +
+                ' AND t.id=?', (task_id,)).fetchone()
+            rows = self.connection.execute(
+                """SELECT o.state,o.kind,o.attach,o.chat_id,t.chat_id AS target,t.artifacts
+                   FROM work_delivery w JOIN outbox o ON o.row_id=w.row_id
+                   JOIN tasks t ON t.id=w.task_id AND t.attempts=w.attempt WHERE t.id=? ORDER BY o.row_id""",
+                (task_id,)).fetchall()
+            local = self.connection.execute(
+                """SELECT r.summary FROM desk_local l JOIN tasks t ON t.id=l.task_id
+                   LEFT JOIN desk_result r ON r.task_id=t.id AND r.attempt=t.attempts
+                   WHERE t.id=?""", (task_id,)).fetchone()
+        delivery = {row['state'] for row in rows}
+        # A matching count alone cannot establish delivery of the requested files.
+        files_match = False
+        if rows:
+            try:
+                wanted = json.loads(rows[0]['artifacts'])
+                actual = [json.loads(r['attach']) for r in rows if r['kind'] == 'file']
+                files_match = (isinstance(wanted, list) and len(wanted) == len(actual)
+                               and all(Path(a['path']).name == b['name']
+                                       and a['bytes'] == b['bytes'] and len(a['sha256']) == 64
+                                       and a['sha256'] == b['sha256'] for a, b in zip(wanted, actual)))
+            except (KeyError, TypeError, ValueError):
+                files_match = False
+        live = bool(event and event['state'] == 'leased' and (event['lease_until'] or 0) > now)
+        return {'scope': event['scope'] if event else None,
+                'local': local is not None, 'local_summary': local['summary'] if local else None,
+                'state': event['state'] if event else None,
+                'live': live, 'claimed_at': event['claimed_at'] if live else None,
+                'delivery': delivery, 'files_queued': sum(row['kind'] == 'file' for row in rows),
+                'files_match': files_match,
+                'target_matches': all(r['chat_id'] == r['target'] for r in rows),
+                'summary_queued': any(row['kind'] in ('say', 'reply') for row in rows)}
+
     def task_by_card_no(self, card_no):
         """卡号 → 任务（找不到返回 None）。反向映射与 :meth:`card_no_for` 同源，不会两套说法。"""
         try:
@@ -2406,6 +2656,10 @@ class Store:
                 # 不假装又派了一次（否则调用方会以为有两件活在跑）。
                 result['work_event_id'], result['work_queued'] = self._work_event_id(db, task_id), False
                 return result
+            from .approval import is_expired
+            if is_expired(dict(row), now):
+                return dict(self._approval_result(db, task_id, ok=False, applied=False,
+                                                  duplicate=False), expired=True)
             if row['state'] != 'open':
                 return self._approval_result(db, task_id, ok=False, applied=False, duplicate=False)
             hints = self._task(db, row)['hints']
@@ -2440,6 +2694,7 @@ class Store:
             event_id, queued = self._enqueue_work(db, task_id, now, scope=scope)
             result = self._approval_result(db, task_id, ok=True, applied=True, duplicate=False)
             result['work_event_id'], result['work_queued'] = event_id, queued
+            result['work_scope'] = scope
             return result
 
     #: 活派给干活端时用的去重键：**每次派活一条**，重复批准/重投不会派第二次。
@@ -2465,8 +2720,8 @@ class Store:
         该关的还在跑、已经收口的反而被"复活"。
         """
         row = db.execute(
-            "SELECT id FROM events WHERE kind='work' AND dedupe_key LIKE ? ORDER BY id DESC LIMIT 1",
-            ('work:%s%%' % task_id,)).fetchone()
+            "SELECT id FROM events WHERE kind='work' AND (dedupe_key=? OR dedupe_key GLOB ?) "
+            "ORDER BY id DESC LIMIT 1", ('work:' + task_id, 'work:' + task_id + ':*')).fetchone()
         return row['id'] if row is not None else None
 
     @staticmethod
@@ -2478,9 +2733,9 @@ class Store:
         保留 consumer 字段供审计，清掉 claim_token/lease 防止旧持有者继续 ack。
         """
         rows = db.execute(
-            "SELECT id FROM events WHERE kind='work' AND dedupe_key LIKE ? "
+            "SELECT id FROM events WHERE kind='work' AND (dedupe_key=? OR dedupe_key GLOB ?) "
             "AND state IN ('pending','leased')",
-            ('work:%s%%' % task_id,)).fetchall()
+            ('work:' + task_id, 'work:' + task_id + ':*')).fetchall()
         for row in rows:
             db.execute(
                 "UPDATE events SET state='done',claim_token=NULL,lease_until=NULL,"
@@ -2548,6 +2803,23 @@ class Store:
                                 (executor, now, task_id))
             return cursor.rowcount == 1
 
+    @contextmanager
+    def work_transaction(self, task_id, attempt, event_id, consumer, token, now):
+        """检查任务轮次和领取权。出站意图、结论和 ack 在同一个写事务里生效。"""
+        with self._transaction() as db:
+            event = db.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone()
+            if (not self._event_live(event, consumer, token, now)
+                    or event['kind'] != 'work'
+                    or event['dedupe_key'] != self.work_dedupe_key(task_id, attempt)):
+                yield False
+                return
+            task = db.execute('SELECT attempts FROM tasks WHERE id=?', (task_id,)).fetchone()
+            # BEGIN IMMEDIATE 期间只有本次提交能新增 outbox 行，包括附件和分段交接单。
+            before = db.execute('SELECT COALESCE(MAX(row_id),0) FROM outbox').fetchone()[0]
+            yield task is None or int(task['attempts'] or 1) == attempt
+            db.execute('INSERT INTO work_delivery SELECT row_id,?,? FROM outbox WHERE row_id>?',
+                       (task_id, attempt, before))
+
     def record_work_result(self, task_id, *, state, now, note, artifacts=None,
                            open_question=None):
         """干活端交结果：状态 + 一笔交代（steps）+ 产物，**同一个事务**。
@@ -2575,6 +2847,40 @@ class Store:
                        (state, json.dumps(steps, ensure_ascii=False), paths, question, now, task_id))
             return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
 
+    def expire_card(self, snapshot, now, ttl_seconds):
+        """过期扫描只是候选，写事务内复核当前状态、轮次和重开时间。"""
+        from .approval import is_expired
+        with self._transaction() as db:
+            task = self.get_task(snapshot['id'])
+            if (not is_expired(task, now, ttl_seconds)
+                    or task['attempts'] != snapshot['attempts']
+                    or task['updated_at'] != snapshot['updated_at']):
+                return None
+            self.set_task_state(task['id'], 'cancelled', now)
+            self._close_work_events(db, task['id'], now, 'card_expired')
+            return self.note_task(task['id'], 'card_expired：卡片过点没人批，自动作废', now)
+
+    def finish_task(self, snapshot, state, now, *, note='', artifacts=None, keep_event=False):
+        """扫描文件在事务外，提交前复核任务轮次。失败时整批撤销。"""
+        task_id = snapshot['id']
+        with self._transaction() as db:
+            task = self.get_task(task_id)
+            if not task or task['attempts'] != snapshot['attempts']:
+                raise ValueError('任务已换轮次，请重新核实交付目标')
+            changed = task['state'] in ('running', 'blocked')
+            if changed:
+                self.set_task_state(task_id, state, now)
+            if note and (changed or task['state'] == state):
+                last = task['steps'][-1] if task['steps'] else {}
+                if changed or last.get('note') != note.strip()[:500]:
+                    self.note_task(task_id, note, now)
+            if artifacts is not None and (changed or task['state'] == state):
+                self.set_task_artifacts(task_id, artifacts, now)
+            closed = 0
+            if not keep_event and (changed or task['state'] in ('done', 'failed')):
+                closed = self._close_work_events(db, task_id, now, 'task finish: %s' % state)
+            return self.get_task(task_id), changed, closed
+
     def reject_task(self, task_id, *, approval_mid, now):
         """主人说「不做」：``open → cancelled``。返回与 :meth:`approve_task` 同形状。
 
@@ -2589,6 +2895,10 @@ class Store:
                 return {'ok': False, 'applied': False, 'duplicate': False, 'task': None}
             if row['state'] == 'cancelled' and row['approval_mid'] == approval_mid:
                 return self._approval_result(db, task_id, ok=True, applied=False, duplicate=True)
+            from .approval import is_expired
+            if is_expired(dict(row), now):
+                return dict(self._approval_result(db, task_id, ok=False, applied=False,
+                                                  duplicate=False), expired=True)
             if row['state'] != 'open':
                 return self._approval_result(db, task_id, ok=False, applied=False, duplicate=False)
             db.execute("""UPDATE tasks SET state='cancelled',approval_mid=?,updated_at=?
@@ -2822,33 +3132,38 @@ class Store:
                 ('pending', int(now_ms), int(limit))).fetchall()
             return [self._dict(row) for row in rows]
 
-    def claim_reminder(self, reminder_id):
-        """把一条 pending 抢成 sending；抢不到返回 None（另一个线程/进程已经拿走了）。"""
+    def queue_reminder(self, reminder_id, body, now):
+        """抢占与入队原子完成。恢复只需沿用 outbox 租约和稳定发送键。"""
         with self._transaction() as db:
-            cursor = db.execute(
-                "UPDATE reminders SET state='sending', attempts=attempts+1 WHERE id=? AND state='pending'",
-                (int(reminder_id),))
-            if cursor.rowcount != 1:
-                return None
-            row = db.execute('SELECT * FROM reminders WHERE id=?', (int(reminder_id),)).fetchone()
-            return self._dict(row)
+            row = db.execute("SELECT * FROM reminders WHERE id=? AND state='pending' AND fire_at_ms<=?",
+                             (reminder_id, int(now * 1000))).fetchone()
+            if row is None:
+                return False
+            uid = reply_uuid(row['source_message_id'], 'reminder')
+            queued = self._publish_say(db, now, body, uid, chat_id=row['chat_id'], inbox_id=None)
+            if not queued.get('ok') or queued.get('duplicate'):
+                raise RuntimeError('提醒与已有出站记录冲突')
+            db.execute('INSERT INTO reminder_delivery(reminder_id,row_id) VALUES (?,?)',
+                       (reminder_id, queued['row_id']))
+            db.execute("UPDATE reminders SET state='sending' WHERE id=?", (reminder_id,))
+            return True
+
+    def failed_reminders(self):
+        with self._lock:
+            return [dict(row) for row in self.connection.execute(
+                """SELECT r.* FROM reminders r JOIN reminder_delivery d ON r.id=d.reminder_id
+                   WHERE r.state='failed' AND d.notified=0 ORDER BY r.id LIMIT 10""")]
+
+    def reminder_notified(self, reminder_id):
+        with self._transaction() as db:
+            db.execute("UPDATE reminder_delivery SET notified=1 WHERE reminder_id=?", (reminder_id,))
 
     def recover_reminders(self):
-        """把卡在 sending 的提醒放回 pending（服务重启时做一次）。
-
-        抢到（sending）之后、标记 sent 之前进程被杀，这条会永远停在 sending：`due_reminders`
-        只看 pending，于是它既不响也不报错——静默丢一条提醒，正是本仓不允许的那种降级。
-        只有服务会 claim（CLI 只读写不抢），所以启动时无条件放回是安全的。
-        """
+        """旧版直发没有请求键，退出后无法断言未送达。标记待核实，避免重复发送。"""
         with self._transaction() as db:
-            cursor = db.execute("UPDATE reminders SET state='pending' WHERE state='sending'")
-            return cursor.rowcount
-
-    def finish_reminder(self, reminder_id, state, fired_at_ms=None, error=None):
-        with self._transaction() as db:
-            db.execute('UPDATE reminders SET state=?, fired_at_ms=?, last_error=? WHERE id=?',
-                       (state, None if fired_at_ms is None else int(fired_at_ms),
-                        None if error is None else str(error)[:500], int(reminder_id)))
+            return db.execute("UPDATE reminders SET state='failed',last_error='旧版发送结果未知，请人工核实' "
+                              "WHERE state='sending' AND id NOT IN "
+                              "(SELECT reminder_id FROM reminder_delivery)").rowcount
 
     def reminders(self, live_only=True, chat_id=None, limit=50):
         query = 'SELECT * FROM reminders'
@@ -2884,6 +3199,16 @@ class Store:
 
     def cancel_reminder(self, reminder_id, now_ms=None):
         with self._transaction() as db:
+            delivery = db.execute('SELECT row_id FROM reminder_delivery WHERE reminder_id=?',
+                                  (reminder_id,)).fetchone()
+            if delivery:
+                changed = db.execute("UPDATE outbox SET state='dropped',error='reminder cancelled',"
+                                     "attempt_id=NULL,lease_until=NULL WHERE row_id=? AND first_send_at IS NULL "
+                                     "AND state IN ('queued','retry_wait','send_started')",
+                                     (delivery['row_id'],)).rowcount
+                if changed:
+                    db.execute("UPDATE reminders SET state='cancelled' WHERE id=?", (reminder_id,))
+                return bool(changed)
             cursor = db.execute(
                 "UPDATE reminders SET state='cancelled', fired_at_ms=? WHERE id=? "
                 'AND state IN (%s)' % self._LIVE_MARKS,
@@ -3136,7 +3461,8 @@ class Store:
         """
         cutoff = now - max(0.0, float(lease_seconds))
         with self._transaction() as db:
-            rows = db.execute("SELECT * FROM tasks WHERE state='running' AND updated_at<=?",
+            rows = db.execute("SELECT * FROM tasks WHERE state='running' AND updated_at<=? "
+                              "AND id NOT IN (SELECT task_id FROM (" + self.HUMAN_WORK + "))",
                               (cutoff,)).fetchall()
             recovered = 0
             for row in rows:
@@ -3209,7 +3535,8 @@ class Store:
                 db.execute('UPDATE tasks SET steps=?,updated_at=? WHERE id=?',
                            (json.dumps(steps, ensure_ascii=False), now, task_id))
                 chat_id = payload.get('chat_id') if isinstance(payload, dict) else None
-                if notify and isinstance(chat_id, str) and chat_id:
+                if (notify and isinstance(chat_id, str) and chat_id and
+                        not db.execute('SELECT 1 FROM desk_local WHERE task_id=?',(task_id,)).fetchone()):
                     self._publish_say(db, now,
                                       '这活机器那边没接上，先留给我本人，稍后我处理。',
                                       self.safe_outbox_uuid('work-stale:%s' % row['id']),

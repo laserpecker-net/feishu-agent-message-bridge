@@ -273,7 +273,6 @@ function Invoke-StagePrereq {
         LinuxPassword = (ConvertTo-SecureString ([string]$Config.LinuxPassword) -AsPlainText -Force)
         PayloadDir = $payload
         # 接入层（sshd/防火墙/公钥）统一由 setup-remote-debug.ps1 做，这里不重复调用 install-openssh.ps1。
-        SkipOpenSsh = $true
         NoElevate = $true
     }
     return (Invoke-ChildScript -ScriptPath $installer -Parameters $parameters -Plan:$Plan)

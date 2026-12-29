@@ -7,6 +7,8 @@ Windows/WSL2 归 systemd unit（`io.feishu-agent.dsh-consumer`）。
 每个消费者每轮都会 `events register` 刷新 `last_seen_at`。
 """
 import argparse
+from contextlib import closing
+import sqlite3
 import json
 from pathlib import Path
 import time
@@ -28,42 +30,79 @@ def live_consumers(home, now=None, within=LIVE_CONSUMER_SECONDS):
     if not database.exists():
         return []
     now = time.time() if now is None else now
-    try:
-        rows = Store(database).consumers()
-    except Exception:  # 数据库被锁/损坏时不要因为一个清单字段而 raise
-        return []
+    with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("""SELECT c.*,m.value AS version,EXISTS(
+                SELECT 1 FROM events e WHERE e.consumer=c.name AND e.state='leased' AND e.lease_until>?
+            ) AS busy FROM consumers c LEFT JOIN meta m ON m.key='consumer_release:'||c.name""",
+                          (now,)).fetchall()
     observed = []
     for row in rows:
-        age = now - (row.get('last_seen_at') or 0)
-        observed.append({'consumer': row.get('name'), 'kind': row.get('kind'),
-                         'last_seen_age_seconds': round(age, 1),
-                         'claims': row.get('claims', 0), 'acks': row.get('acks', 0),
-                         'fails': row.get('fails', 0), 'live': age < within})
+        age = now - (row['last_seen_at'] or 0)
+        observed.append({'consumer': row['name'], 'kind': row['kind'], 'role': row['role'],
+                         'running_release': json.loads(row['version'] or 'null'),
+                         'last_seen_at': row['last_seen_at'], 'last_seen_age_seconds': round(age, 1), 'busy': bool(row['busy']),
+                         'claims': row['claims'], 'acks': row['acks'], 'fails': row['fails'],
+                         'live': age < within or bool(row['busy'])})
     return sorted(observed, key=lambda item: item['last_seen_age_seconds'])
+
+
+def _read(home, name):
+    try:
+        data = json.loads((home / name).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def managed_roles(receipt):
+    roles = {}
+    activation = receipt.get('activation') or {}
+    for key, role in [('dsh_consumer', 'replier'), ('dsh_worker', 'worker')]:
+        unit = activation.get(key) or {}
+        if unit or receipt.get(key + '_plist') or receipt.get('service_scope') == 'system':
+            roles[role] = unit.get('consumer')
+    return roles
 
 
 def status(home):
     home = Path(home)
-    observed = live_consumers(home)
-    live = [item for item in observed if item['live']]
-    installed = None
+    error = None
     try:
-        installed = json.loads((home / 'installation.json').read_text()).get('release_id')
-    except (OSError, ValueError):
-        pass
+        observed = live_consumers(home)
+    except (sqlite3.Error, ValueError, OSError, IndexError) as exc:
+        error, observed = str(exc), []
+    live = [item for item in observed if item['live']]
+    receipt = _read(home, 'installation.json')
+    installed = receipt.get('release_id')
+    managed = managed_roles(receipt)
+    required = {'replier': None, **managed}
+    missing = [role for role, name in required.items()
+               if not any(item['role'] == role and (not name or item['consumer'] == name) for item in live)]
+    drift = [item['consumer'] for item in live if installed
+             and item['role'] in ('replier', 'worker') and item['running_release'] != installed]
+    healthy = not error and not missing and not drift
+    sending = _read(home, 'config.json').get('sending_enabled') is True
     # 挂起是**事实**（hold.json，`bridge.hold.read_state` 是唯一读取口），不是推断：
     # 挂起期间消费者按语义不领事件、也不再每轮 register，`last_seen_at` 自然变旧。
     # 不把这条事实说出来，`healthy=false` + "可能已停止" 就成了误报——消费者进程好着，
     # 只是被挂起门禁挡住了（2026-11-06 在挂起的同事机上读到的原话）。
     hold = hold_switch.read_state(home)
     hold_active = bool(hold.get('active'))
-    data = {'consumers': observed, 'live_consumers': live, 'healthy': bool(live),
+    data = {'consumers': observed, 'live_consumers': live, 'healthy': healthy,
+            'required_roles': sorted(required), 'managed_roles': sorted(managed),
+            'missing_roles': missing, 'version_mismatch': drift, 'read_error': error,
+            'sending_enabled': sending, 'reply_ready': sending and not hold_active and not error
+            and 'replier' not in missing and not any(i['consumer'] in drift and i['role'] == 'replier'
+                                                   for i in live),
             'installed_release': installed,
             'hold': {'active': hold_active,
                      'since': hold_switch.clock(hold.get('since_ms')) if hold_active else None,
                      'by': hold.get('by'), 'reason': hold.get('reason')},
             'idle_expected': hold_active and not live}
-    if not observed:
+    if error:
+        data['note'] = '消费者登记读取失败：' + error
+    elif not observed:
         data['note'] = ('没有任何消费者登记过：macOS 用 agentkit-consumerctl.py start 起一个，'
                         'WSL2 用 systemd unit')
     elif hold_active:
@@ -80,6 +119,8 @@ def status(home):
                             '最近一次登记是 %ss 前，release 之后一个轮询周期内会重新登记'
                             % (data['hold']['since'], data['hold']['by'] or '未知',
                                freshest['last_seen_age_seconds']))
+    elif drift or (missing and live):
+        data['note'] = '缺少角色 %s，运行版本不符或未知 %s' % (missing, drift)
     elif live:
         data['note'] = '当前在领事件的是 ' + '、'.join(item['consumer'] for item in live)
     else:
@@ -117,7 +158,7 @@ def forget(home, name, force=False, now=None):
         if not store.forget_consumer(name):
             raise LookupError('没有这个消费者：%s' % name)
         return {'ok': True, 'forgotten': {'name': name, 'kind': row.get('kind'),
-                                         'last_seen_age_seconds': round(age, 1),
+                                         'last_seen_at': row['last_seen_at'], 'last_seen_age_seconds': round(age, 1),
                                          'claims': row.get('claims', 0), 'acks': row.get('acks', 0),
                                          'fails': row.get('fails', 0)}}
     finally:

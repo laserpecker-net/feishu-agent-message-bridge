@@ -30,7 +30,7 @@ if "%HERE:~0,2%"=="\\" (
 
 rem --- no arguments: elevation would drop them silently ------------------------
 rem This launcher is for double-click with zero arguments. If you need options
-rem (-Distro / -DistroRoot / -SkipOpenSsh / -AllowLanSsh), run the .ps1 from an
+rem (-Distro / -DistroRoot / -WithOpenSsh / -AllowLanSsh), run the .ps1 from an
 rem administrator PowerShell instead, so nothing is silently ignored.
 if not "%~1"=="" (
   echo.

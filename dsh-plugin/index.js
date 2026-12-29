@@ -1745,7 +1745,7 @@ export function createInbox(ctx, config, options = {}) {
    *
    * 为什么必须动账本：`pending` 的 work 事件就是面板"待领"列表的全部来源；只复制文本
    * 不动账本，同一件事就会在**每个会话**的输入框上方一直提示（2026-12-16 真机）。
-   * 顺序是合同（与 `report()` 一致）：**领取 → 留痕 → ack**；任何一步失败都如实回报，
+   * 顺序是合同（与 `report()` 一致）：**领取 → ack 同时留痕**；任何一步失败都如实回报，
    * 不假装接成功（否则事件还在，人却以为收口了）。
    */
   async function take(eventId) {
@@ -1791,14 +1791,7 @@ export function createInbox(ctx, config, options = {}) {
     }
     const token = String(row.claim_token)
 
-    // 账本留一笔人话：以后对账能看出"这条是人在会话里接的"，不是机器干的。
-    if (plan.taskId) {
-      try {
-        await invoke(['task', 'note', plan.taskId, '--body-file', '-'],
-          '面板接手：人在会话里做（event ' + String(eventId) + '）')
-      } catch { /* 留痕失败不影响接手 */ }
-    }
-
+    // 桥在 ack 事务内记录接手人、时间与下一步。领取失败不留下虚假接手记录。
     const ack = parseJsonOutput(await invoke([
       'events', 'ack',
       '--consumer', cfg.consumer,

@@ -1,7 +1,7 @@
 # Windows 前置环境安装包（WSL2 全内 · 离线优先）
 
 给一台**新的 Windows** 准备「能跑 Linux 工具链」的环境。装完这台机器是**准备好的空机器**：
-有 WSL2 + Ubuntu + systemd + Node + lark-cli + Windows OpenSSH Server，**但还没装 bridge 服务、没登录飞书**。
+有 WSL2 + Ubuntu + systemd + Node + lark-cli（远程支持另选），**但还没装 bridge 服务、没登录飞书**。
 
 - 断网也能装完：所有依赖都在包里的 `payload\` 下（Ubuntu 镜像 / Node / lark-cli / apt 包 / 两个 MSI）。
 - 哪一项载荷缺了才联网补（脚本自己判断，不用你选）。
@@ -59,7 +59,7 @@
 | A 环境 | 检查 Windows/WSL2 → 需要时启用 Windows 功能、装包里的 WSL MSI → 导入包里的 Ubuntu 镜像 → 建 Linux 普通用户 → 开 systemd | **要你输一次 Linux 用户名和密码**（见下） |
 | B 代码 | 把 `repo\` 复制进 WSL2 的 ext4 家目录 | — |
 | C 依赖 | 离线装 sqlite3 → Node ≥18（包里 v22.23.4）→ lark-cli（包里 1.0.98） | **会弹一个 WSL 窗口让你再输一次那个 Linux 密码**（sudo 用）；载荷缺项时才会去联网 |
-| D OpenSSH | 装 Windows OpenSSH Server，防火墙默认**只放行 Tailscale 网段** | 家庭版可能要先装 MSI（包里带了） |
+| D OpenSSH | 默认跳过，显式启用才安装 Windows OpenSSH Server，防火墙默认**只放行 Tailscale 网段** | 家庭版可能要先装 MSI（包里带了） |
 | E 体检 | 逐项断言，任一不过退出码 7 | — |
 
 **A 阶段会问一次 Linux 用户名和密码**（这台 WSL2 的账号，和 Windows 账号不是一回事）：
@@ -82,14 +82,14 @@
 跑的是和 01 最后一步**同一套断言**（安装器的 `-Mode PrereqCheck`），不是另写一套判断。逐条 `[ok]`：
 
 - WSL 里：`pid1=systemd`、普通用户 `uid>=1000`、`python3 sqlite3 curl git npm lark-cli` 六个命令都在、Node ≥ 18；
-- Windows 侧：`sshd` 服务在跑、`127.0.0.1:22` 读到的是**真的 SSH banner**（不是 WSL 转发的假象）。
+- 仅远程支持检查 Windows 侧的 `sshd` 服务在跑、`127.0.0.1:22` 读到的是**真的 SSH banner**（不是 WSL 转发的假象）。
 
 ---
 
 ## 3. 装完是什么状态 / 下一步
 
 装完你得到：这台 Windows 上有一个 Ubuntu 24.04 的 WSL2 发行版，`systemd` 正常，Node 22 + lark-cli 1.0.98 可用，
-Windows OpenSSH Server 在 22 端口上（防火墙只放行 Tailscale 网段）。
+仅选择远程协助时 Windows OpenSSH Server 在 22 端口上（防火墙只放行 Tailscale 网段）。
 
 **还没有**：bridge 服务、飞书登录、飞书自建应用配置、回复能力。这些是下一阶段，见包内
 `repo\dist\wsl2\README.md`（`-Mode Install` 一节）与 `repo\docs\windows-prereq-install.md` 文末。
@@ -159,8 +159,8 @@ sudo -n true && echo 免密    # 本包不给人免密提权：正常应要求�
 ## 7. 安全边界
 
 - 包里没有飞书凭据、没有 open_id、没有内网地址、没有任何人的密码；安装过程中问的 Linux 密码只进系统，不进文件。
-- 装 OpenSSH Server 默认**只放行 Tailscale 网段**，不放行局域网、不开外网端口。想让同网段的人连：给 `scripts\run-prereq.ps1` 加 `-AllowLanSsh`（管理员 PowerShell 里跑，见 §8）。
-- 不想开 sshd：给 `scripts\run-prereq.ps1` 加 `-SkipOpenSsh`（以后要远程排障就得人坐到机器前）。**注意**：编号 `.cmd` 不接受参数（会被 UAC 提权丢掉），带参数请直接用 `.ps1`。
+- 单独选择远程支持时，OpenSSH Server 默认**只放行 Tailscale 网段**，不放行局域网、不开外网端口。想让同网段的人连：给 `scripts\run-prereq.ps1` 加 `-AllowLanSsh`（管理员 PowerShell 里跑，见 §8）。
+- 默认不装 sshd。如确需远程支持，由管理员给 `scripts\run-prereq.ps1` 加 `-WithOpenSsh`。**注意**：编号 `.cmd` 不接受参数（会被 UAC 提权丢掉），带参数请直接用 `.ps1`。
 - `payload\` 下 10 个载荷文件的校验和都在 `payload\SHA256SUMS`（全包校验和是根目录 `MANIFEST.sha256`），装之前 `00` 会核一遍；装完想复核可以再跑一次 `00`。
 
 ---
@@ -186,7 +186,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1
 |---|---|---|
 | `-Distro <名字>` | 例如 `-Distro Ubuntu-24.04` | 机器上已有别的发行版名，`wsl -l -q` 看真名 |
 | `-DistroRoot <目录>` | 例如 `-DistroRoot D:\WSL\Ubuntu` | 想把发行版盘放到 D 盘（默认 `C:\WSL\Ubuntu`） |
-| `-SkipOpenSsh` | — | 公司策略不许开 sshd |
+| `-WithOpenSsh` | — | 经批准启用远程协助 |
 | `-AllowLanSsh` | — | 没有 Tailscale、又要让同网段连进来调试 |
 | `-SkipHash` | — | 跳过载荷校验（只在已经单独核过哈希时用） |
 

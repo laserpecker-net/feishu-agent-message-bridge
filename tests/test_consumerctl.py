@@ -21,7 +21,7 @@ def home_with(directory, **consumers):
     (home / 'installation.json').write_text(json.dumps({'release_id': 'rel1'}))
     store = Store(home / 'state.sqlite3')
     for name, age in consumers.items():
-        store.register_consumer(name.replace('_', '-'), 'other', time.time() - age)
+        store.register_consumer(name.replace('_', '-'), 'other', time.time() - age, release='rel1')
     return home
 
 
@@ -120,3 +120,39 @@ def test_live_consumer_under_hold_is_still_reported_live():
         assert '挂起' in data['note']
         assert '不领事件' in data['note']
         assert '当前在领事件的是' not in data['note']
+
+
+def test_worker_is_not_a_replier_and_managed_release_must_match(tmp_path):
+    home = tmp_path
+    (home / 'installation.json').write_text(json.dumps({'release_id': 'r2', 'service_scope': 'system'}))
+    (home / 'config.json').write_text(json.dumps({'sending_enabled': True}))
+    store = Store(home / 'state.sqlite3')
+    try:
+        store.register_consumer('job', 'dsh', time.time(), role='worker', release='r2')
+        assert consumerctl.status(home)['missing_roles'] == ['replier']
+        store.register_consumer('answer', 'dsh', time.time(), release='r1')
+        data = consumerctl.status(home)
+        assert not data['healthy'] and not data['reply_ready']
+        assert data['version_mismatch'] == ['answer']
+        store.register_consumer('answer', 'dsh', time.time(), release='r2')
+        assert consumerctl.status(home)['reply_ready']
+        store.register_consumer('answer', 'dsh', time.time())
+        assert not consumerctl.status(home)['healthy']
+    finally:
+        store.close()
+
+
+def test_long_lease_is_live_and_does_not_count_as_waiting(tmp_path):
+    from bridge import cli
+    store = Store(tmp_path / 'state.sqlite3')
+    now = time.time()
+    try:
+        store.register_consumer('answer', 'other', now - 200)
+        store.emit_event('message', 'msg:long', {'message_id': 'om_long'}, now - 200)
+        assert store.claim_events('answer', now - 200, lease_seconds=600)
+        data = consumerctl.status(tmp_path)
+        assert data['healthy'] and data['live_consumers'][0]['busy']
+        assert cli._consumer_busy_since(tmp_path, now) is None
+        assert cli._consumer_busy_since(tmp_path, now + 600) >= 800
+    finally:
+        store.close()

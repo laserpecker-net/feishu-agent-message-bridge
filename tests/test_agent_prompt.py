@@ -22,6 +22,17 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(data['message']['text'], payload['text'])
         self.assertEqual(data['context'], payload['context'])
 
+    def test_comparison_requires_evidence_before_explaining_a_discrepancy(self):
+        for channel in ('group', 'p2p'):
+            payload = {'message_id': 'om_check', 'text': '这个金额对吗', 'chat_type': channel}
+            if channel == 'p2p':
+                payload['self_intent'] = 'infer'
+            prompt = build_prompt(payload)
+            self.assertIn('差额不能证明差错原因', prompt)
+            self.assertIn('未上报不等于零或不存在', prompt)
+            self.assertIn('原始明细', prompt)
+            self.assertIn('仅有税率不能算出金额', prompt)
+
     def test_replier_prompt_grants_retrieve_but_not_execute(self):
         """回话端只说话：能检索，**不能执行**（角色边界，权限层同时用 read-only 沙箱兜住）。"""
         prompt = build_prompt({'text': 'q', 'message_id': 'm', 'context': []})

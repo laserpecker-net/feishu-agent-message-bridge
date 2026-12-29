@@ -13,7 +13,9 @@
 4. 产出只到 `var/candidates/ks-doc-<slug>-<date>.jsonl`；写 KS 只能走
    `tools/review_candidates.py accept`（人审，复用 `bridge/shared_teach.share_teaching`）。
 
-输出纪律：统计里只有计数/长度/ref，**没有正文**；错误信息也不带正文。
+模型只走 `company.complete(home, 'digest', messages)`：本 CLI **没有** base URL /
+api key / model 参数；授权由 `company.permitted(home, 'digest')` 判定，未授权不读文档、
+不调模型。输出纪律：统计里只有计数/长度/ref，**没有正文**；错误信息也不带正文/凭据。
 """
 
 import argparse
@@ -30,7 +32,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 import teach_tokens  # noqa: E402
-from bridge import host  # noqa: E402
+from bridge import host, knowledge_miner  # noqa: E402
 from tools import mine_teachings as miner  # noqa: E402
 
 #: 分块参数（KS-MINING §8 / 任务 C-01）。
@@ -448,9 +450,13 @@ def output_path(repo, title, token, day=None):
 def import_doc(doc, *, home=None, dry_run=False, allow_rules=False, allow_biz=False,
                redact_pii=False, deny_candidate_patterns=(), exclude_heading_patterns=(),
                max_chunks=DEFAULT_MAX_CHUNKS, chunk_chars=DEFAULT_CHUNK_CHARS,
-               overlap_chars=DEFAULT_OVERLAP_CHARS, base_url=None, model=None,
-               api_key=None, host_name=None, lark_binary=None, repo=REPO, now=None):
+               overlap_chars=DEFAULT_OVERLAP_CHARS, host_name=None, lark_binary=None,
+               repo=REPO, now=None):
     """文档 → 候选。返回 ``(stats, candidates)``；``dry_run`` 不调模型、不写文件。
+
+    模型只走 ``bridge.knowledge_miner.complete(home, 'digest', messages)``：没有
+    base URL / key / model 参数，地址、凭据与模型名都由公司通道决定；未授权时
+    ``state=unauthorized``，不读文档正文、不调模型、不写候选。
 
     三个"粒度开关"（C-03）：
     - ``allow_biz``：``sensitive_biz``（毛利/成本/薪酬…）从"拒绝"降为"警告计数"；
@@ -467,7 +473,7 @@ def import_doc(doc, *, home=None, dry_run=False, allow_rules=False, allow_biz=Fa
              'dropped_chunks': {}, 'excluded_heading_chunks': 0,
              'warnings': {}, 'batches': 0, 'llm_calls': 0, 'raw_candidates': 0,
              'dropped_candidates': {'invalid': 0, 'filtered': 0, 'duplicate': 0, 'denied': 0},
-             'candidates': 0, 'output': None, 'model': model,
+             'candidates': 0, 'output': None,
              'allow_rules': bool(allow_rules), 'allow_biz': bool(allow_biz),
              'redact_pii': bool(redact_pii),
              'deny_patterns': len(list(deny_candidate_patterns or ())),
@@ -477,6 +483,11 @@ def import_doc(doc, *, home=None, dry_run=False, allow_rules=False, allow_biz=Fa
         heading_patterns = [re.compile(pattern) for pattern in (exclude_heading_patterns or ())]
     except re.error as error:
         stats['error'] = '正则不合法：%s' % error
+        return stats, []
+    if not dry_run and not knowledge_miner.permitted(home, knowledge_miner.DIGEST_PURPOSE):
+        # 文档导入使用链接提炼授权：未授权不读文档、不调模型、不产出候选。
+        stats.update({'state': 'unauthorized',
+                      'error': 'digest 未授权（company.permitted=false）：不读文档、不调模型'})
         return stats, []
     try:
         doc_arg, url_host, token_hint = parse_doc_arg(doc)
@@ -528,11 +539,6 @@ def import_doc(doc, *, home=None, dry_run=False, allow_rules=False, allow_biz=Fa
     stats['batches'] = len(kept)
     if dry_run or not kept:
         return stats, []
-    key = api_key if api_key is not None else os.environ.get(miner.DEFAULT_KEY_ENV)
-    if not key:
-        stats['error'] = ('没有 LLM key：请设置环境变量 %s（或用 --api-key-env 指定变量名）；'
-                          '只做统计请加 --dry-run' % miner.DEFAULT_KEY_ENV)
-        return stats, []
     resolved_host = host_name or url_host
     url = doc_url(resolved_host, token)
     source_doc = {'token': token, 'title': title}
@@ -547,10 +553,15 @@ def import_doc(doc, *, home=None, dry_run=False, allow_rules=False, allow_biz=Fa
                                         allow_rules=allow_rules, heading=chunk['heading'])
         stats['llm_calls'] += 1
         try:
-            raw_items = miner.call_llm_messages(base_url, key, model or 'default', messages)
-        except RuntimeError as error:
-            stats['error'] = str(error)
+            content = knowledge_miner.complete(home, knowledge_miner.DIGEST_PURPOSE, messages)
+        except ValueError as error:
+            # company 侧已脱敏（固定文案，不含地址/凭据/请求体）。
+            stats['error'] = str(error)[:200]
             return stats, candidates
+        except Exception as error:  # noqa: BLE001 - 未知异常不能把原始报文带出去
+            stats['error'] = '模型调用失败（%s）' % type(error).__name__
+            return stats, candidates
+        raw_items = knowledge_miner.parse_candidates_json(content)
         for raw in raw_items[:miner.MAX_CANDIDATES_PER_CALL]:
             stats['raw_candidates'] += 1
             cleaned = clean_candidate(raw, {ref}, allow_rules=allow_rules, allow_biz=allow_biz)
@@ -578,7 +589,7 @@ def import_doc(doc, *, home=None, dry_run=False, allow_rules=False, allow_biz=Fa
                 'source_doc': dict(source_doc),
                 'source_chat_ids': [],
                 'created_ms': int((time.time() if now is None else now) * 1000),
-                'status': 'pending', 'ks_id': None, 'model': model,
+                'status': 'pending', 'ks_id': None,
             })
             candidates.append(cleaned)
     stats['candidates'] = len(candidates)
@@ -626,13 +637,8 @@ def parse_args(argv=None):
     parser.add_argument('--host', default=None,
                         help='文档所在飞书域名（默认从 --doc URL 取；只影响候选里的 source.url）')
     parser.add_argument('--lark-cli', default=None, help='lark-cli 路径（默认 PATH 里那个；也可 LARK_CLI）')
-    parser.add_argument('--home', default=None, help='bridge home（仅用于读 config 里的 lark_binary）')
-    parser.add_argument('--base-url', default=None,
-                        help='OpenAI 兼容 base URL（默认取环境变量 %s）' % miner.DEFAULT_BASE_URL_ENV)
-    parser.add_argument('--api-key-env', default=miner.DEFAULT_KEY_ENV,
-                        help='从哪个环境变量读 key（默认 %s；key 不落盘、不打印）' % miner.DEFAULT_KEY_ENV)
-    parser.add_argument('--model', default=None,
-                        help='模型名（默认取环境变量 %s）' % miner.DEFAULT_MODEL_ENV)
+    parser.add_argument('--home', default=None,
+                        help='bridge home（默认 host.default_home()；用于读 config 与公司模型授权）')
     return parser.parse_args(argv)
 
 
@@ -646,25 +652,14 @@ def main(argv=None):
             lark_binary = config.get('lark_binary') if isinstance(config, dict) else None
         except (OSError, ValueError):
             lark_binary = None
-    base_url = args.base_url or os.environ.get(miner.DEFAULT_BASE_URL_ENV)
-    model = args.model or os.environ.get(miner.DEFAULT_MODEL_ENV) or ''
-    api_key = os.environ.get(args.api_key_env)
-    if not args.dry_run and not base_url:
-        print(json.dumps({'error': '没有 LLM base URL：设置 %s 或 --base-url（只做统计请加 --dry-run）'
-                          % miner.DEFAULT_BASE_URL_ENV}, ensure_ascii=False))
-        return 2
     stats, _candidates = import_doc(
         args.doc, home=home, dry_run=args.dry_run, allow_rules=args.allow_rules,
         allow_biz=args.allow_biz, redact_pii=args.redact_pii,
         deny_candidate_patterns=args.deny_candidate_regex or (),
         exclude_heading_patterns=args.exclude_heading or (),
         max_chunks=args.max_chunks, chunk_chars=args.chunk_chars,
-        overlap_chars=args.overlap_chars, base_url=base_url, model=model or None,
-        api_key=api_key, host_name=args.host, lark_binary=lark_binary)
+        overlap_chars=args.overlap_chars, host_name=args.host, lark_binary=lark_binary)
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     if 'error' in stats or stats.get('rejected'):
         return 2
     return 0
-
-# 2026-12-08：本脚本的**人用入口已删除**（共享/导入/审核搬到知识库网页，见 docs/ops-kb-console.md）。
-# 保留的是模块函数（抽取/过滤/评分），供测试与机器侧执行器复用；不要再加 argparse 或 __main__。
