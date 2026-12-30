@@ -209,10 +209,9 @@ def suggest_method(db, c, check, now):
         return
     match = re.search("广告归因|pixel|purchase|capi|归因|交付|复验|去重", c["objective"], re.I)
     topic = match[0] if match else "交付核查"
-    if not db.execute(
-        "SELECT 1 FROM desk_method WHERE scope=? AND body=?", (c["scope"], check["lesson"])
-    ).fetchone():
-        experience._new(db, c["scope"], "case:" + uuid.uuid4().hex, now, topic, check["lesson"])
+    from . import learning
+    if learning.capture_allowed(c["objective"], check["lesson"]):
+        learning.propose(db, c["scope"], "case", [(topic, check["lesson"])], now)
 
 
 def review_task(db, task, record, now):
@@ -500,5 +499,10 @@ def handle(service, data, now=None):
                           draft='',draft_state='',due=NULL WHERE id=?""",
                 (text, cid),
             )
-            return dict(message="已结束此项跟进，任务验收和业务效果仍单独记录。")
+            from . import learning
+            added = 0
+            if learning.capture_allowed(c["objective"], text):
+                added = learning.propose(db, scope, "close", learning.methods(c["objective"]+" "+text), now)
+            return dict(message="已结束此项跟进，任务验收和业务效果仍单独记录。" +
+                        ("新增 %d 条待确认的工作经验。" % added if added else ""))
         raise ValueError("当前跟进方式不允许该操作。")

@@ -48,6 +48,8 @@ class MiningFixture(unittest.TestCase):
         self.home.mkdir()
         (self.home / 'config.json').write_text(
             json.dumps({'target_open_id': OWNER}), encoding='utf-8')
+        from bridge import teach
+        teach.write_config(self.home, teach.default_channel(CHAT_P2P, 1))
         self.db_path = self.home / 'state.sqlite3'
         self.repo = root / 'repo'
         self.repo.mkdir()

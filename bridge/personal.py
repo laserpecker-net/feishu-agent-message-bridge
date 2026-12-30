@@ -113,8 +113,13 @@ def check(service):
                 checked=time.strftime('%Y-%m-%d %H:%M'))
 
 
-def settings(service):
+def settings(service, *, mining=None):
+    from . import experience
     cfg = current(service)
+    if mining is None:
+        mining = knowledge_mining.status(service.home)
+    chat = teach.enabled_chat(service.home)
+    scope = experience.scope_key(cfg['target_open_id'], chat) if chat else None
     block = cfg.get(KEY, {})
     consumers = consumerctl.status(service.home)
     roles = {r['role'] for r in consumers['live_consumers']
@@ -174,9 +179,10 @@ def settings(service):
                 groupCount=len(groups), readable=sum(r.get('access_ok') == 1 for r in groups),
                 bots=service.config.get('reply_to_bots') is not False,
                 pendingReports=len(knowledge_sync.read_outbox(service.home)),
-                pendingMining=len(knowledge_mining.read_outbox(service.home)),
+                pendingMining=mining['pending_uploads'],
                 pendingDesk=service.store.connection.execute(
-                    "SELECT count(*) FROM desk_km WHERE state IN ('queued','retry')").fetchone()[0],
+                    """SELECT count(*) FROM desk_km k JOIN desk_method m ON k.method=m.id
+                       WHERE m.scope=? AND k.state IN ('queued','retry')""", (scope,)).fetchone()[0],
                 uploadPaused=bool(km.get('upload_paused')), syncPaused=paused, km=status,
                 canConnect=bool(connectable(cfg)), syncMode=(
                     'off' if not (active or paused) else 'personal' if console.get('personal_pull') else 'existing'), managedModel=desk_models.managed(cfg),

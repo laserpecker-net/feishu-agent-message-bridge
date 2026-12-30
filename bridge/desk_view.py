@@ -1,6 +1,6 @@
 """Bundled, offline UI of the private workspace."""
 
-from . import case_view
+from . import case_view, growth_view
 
 HTML = r'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>飞书助理工作台</title><link rel="stylesheet" href="/style.css"><script defer src="/ui.js"></script></head>
@@ -400,7 +400,7 @@ function connections(){
  const card=s.templates[s.role]
  const kmNote={off:'未连接，请联系管理员分配本人设备。',paused:'同步已暂停，暂不使用远端知识。',error:'同步失败，请检查公司网络与设备准入。',pending:'等待首次同步。',stale:'超过 15 分钟未核实，请检查同步服务和网络。',ok:'最近同步成功。'}
  const syncInfo=s.syncMode==='existing'?(s.uploadPaused?'上传已暂停。':'双向同步，可上传本机教材和处理采集任务。'):s.syncMode==='personal'?'仅下载，逐条提交个人经验需另行授权。':''
- const controls=s.syncMode==='off'?'':`<p class="dim">本机待处理 · 同步 ${s.pendingReports}　采集 ${s.pendingMining}　经验 ${s.pendingDesk}</p>
+ const controls=s.syncMode==='off'?'':`<p class="dim">本机待处理 · 同步 ${s.pendingReports}　采集 ${s.pendingMining??'数量未知，请核对本机队列'}　经验 ${s.pendingDesk}</p>
  <div class="tools">${s.syncMode==='existing'&&!s.syncPaused?b(s.uploadPaused?'恢复上传':'仅暂停上传','change:upload:'+(s.uploadPaused?'on':'off')):''}
  ${b(s.syncPaused?'恢复同步':'暂停全部同步','change:sync:'+(s.syncPaused?'on':'off'),'link')}</div>`
  const results=health?`<div class="checkline">${esc(health.checked)} 核对通过 · 飞书本人及必要授权<br>${health.current?'当前版本与安装记录一致':'请核对当前版本'} · ${health.credential?'找到本机模型凭据来源':'未确认凭据来源，请核对受管通道'}<br>${health.backup?'最近备份清单 '+esc(health.backup)+'，恢复前须校验':'未检测到本机备份清单'}</div>`:''
@@ -424,7 +424,7 @@ function change(key,val){
  const connect=key==='connect'
  const sync=syncActions[key],keep=val==='on'&&s.permissions[key]
  const label=sync?(val==='on'?'恢复':'暂停')+sync[0]:keep?'确认沿用「'+permissions[key][0]+'」':connect?'连接个人 KM':role?'使用「'+s.templates[val][0]+'」模板':(val==='on'?'开启':'关闭')+'「'+permissions[key][0]+'」'
- const note=sync?sync[1]+' 待核对的同步、采集及经验共 '+(s.pendingReports+s.pendingMining+s.pendingDesk)+' 条。已发出的请求无法撤回。':key==='send'&&!keep&&val==='on'?'以本人身份发送回复、提醒和交付摘要。原发件箱待发 '+s.unsent+' 条，恢复时将转交人工核对，不自动补发。尚未处理的来信和到期提醒仍可能触发新回复。':connect?'会向管理员指定的服务核对身份和设备。连接后仅下载本人可见的知识，不上传本地记录、不领取远程采集任务。提交个人经验需要另行授权。':role?'仅更新本人的草稿模板，不会提交任务。':permissions[key][1]+' '+permissions[key][2]
+ const note=sync?sync[1]+(s.pendingMining===null?' 本机采集队列无法读取，待处理总数未知。':' 待核对的同步、采集及经验共 '+(s.pendingReports+s.pendingMining+s.pendingDesk)+' 条。')+'已发出的请求无法撤回。':key==='send'&&!keep&&val==='on'?'以本人身份发送回复、提醒和交付摘要。原发件箱待发 '+s.unsent+' 条，恢复时将转交人工核对，不自动补发。尚未处理的来信和到期提醒仍可能触发新回复。':connect?'会向管理员指定的服务核对身份和设备。连接后仅下载本人可见的知识，不上传本地记录、不领取远程采集任务。提交个人经验需要另行授权。':role?'仅更新本人的草稿模板，不会提交任务。':permissions[key][1]+' '+permissions[key][2]
  popup={op:'permission',key,val,version:s.version}
  $('#overlay').innerHTML='<div class="shade"><div class="modal pane" role="dialog" aria-modal="true"><h2>'+esc(label)+'？</h2><p>'+esc(note)+'</p><div class="tools">'+b('取消','close')+b('本人确认','savePermission','main')+'</div></div></div>'
  $('#overlay button').focus()
@@ -639,17 +639,20 @@ function inbox(){
 }
 function methods(){
  const km={queued:'等待提交',submitted:'KM 已接收，请到控制台核对',retry:'等待重试',rejected:'未被接收',cancelled:'已取消'}
- return `<div class="methods">${heading('工作经验','先留在本机，确认后才作为参考。提交 KM 需要单独选择。',b('记录做法','ask:method','main','plus'))}
+ return `<div class="methods">${heading('知识与成长','工作经验先留在本机，确认后才可参考。投稿 KM 由你选择。',b('记录做法','ask:method','main','plus'))}
+ ${growthPanel()}
+ <div class="row"><h2>工作经验</h2>${methodFilter==='all'?'':b('显示全部','learn:all','link')}</div>
  ${state.suggestions.map(x=>`<div class="note">${esc(x)}</div>`).join('')}
- ${[...state.tips,...state.methods].map(t=>{
+ ${filteredMethods().map(t=>{
  const a=(label,op,cls='ghost')=>b(label,'ask:'+op+':'+t.key,cls)
  const active=t.state==='active'
- const tag=t.reason||({active:'已生效',draft:'待确认',retired:'已停用'})[t.state]
+ const tag=active&&t.revisit?'已暂停参考 · 待复核':t.reason||({active:'已生效',draft:'待确认',retired:'已停用'})[t.state]
  let actions=t.reason?a('编辑成草稿','save','main')+a('忽略','ignore'):t.state==='draft'?a('确认使用','确认经验','main'):''
- if(active)actions+=b('照这个方法派活','reuse:'+t.key,'main')+a('有用','useful')+a('不适用','negative')+a('纠正做法','纠正经验')+((t.km&&t.km!=='cancelled')||!state.kmEnabled?'':a('提交 KM 待确认','km','link'))
+ if(t.state==='draft')actions+=a('编辑','纠正经验')+(state.kmEnabled&&state.settings.permissions.submit?a('确认使用并提交 KM','confirmKM'):'')
+ if(active)actions+=(t.revisit?a('复核后恢复参考','useful'):b('照这个方法派活','reuse:'+t.key,'main')+a('有用','useful')+a('不适用','negative'))+a('纠正做法','纠正经验')+((t.km&&t.km!=='cancelled')||!state.kmEnabled||t.revisit?'':a('提交 KM 待确认','km','link'))
  if(!t.reason&&t.state!=='retired')actions+=a('停用','停用经验','link')
- return `<div class="pane method"><div class="row"><span class="pill">${esc(tag)}${t.revisit?' · 待复核':''}</span>${t.card?b('查看来源','open:T'+t.card,'link','sheet'):''}</div><h2>${esc(t.topic)}</h2><p>${esc(t.body)}</p><div class="small">${t.reason?'助手自动提炼，尚未生效':esc(t.time)+'　提供参考 '+t.refs+' 次　有用 '+t.positive+' / '+t.votes+' 次反馈'}${t.km?'　'+km[t.km]:''}</div>${t.feedback?`<p>最近反馈　${esc(t.feedback)}</p>`:''}<div class="tools">${actions}</div></div>`
- }).join('')||'<div class="empty pane">验收文件或退回修改后，助理会尝试提炼可复用的做法。</div>'}</div>`
+ return `<div class="pane method"><div class="row"><span class="pill">${esc(tag)}${t.previous?' · 修订版':''}</span>${t.card?b('查看来源','open:T'+t.card,'link','sheet'):''}</div><h2>${esc(t.topic)}</h2><p>${esc(t.body)}</p><div class="small">${t.reason?'助手自动提炼，尚未生效':esc(t.origin)+' · '+esc(t.time)+'　提供参考 '+t.refs+' 次　有用 '+t.positive+' / '+t.votes+' 次反馈'}${t.km?'　'+km[t.km]:''}</div>${t.feedback?`<p>最近反馈　${esc(t.feedback)}</p>`:''}<div class="tools">${actions}</div></div>`
+ }).join('')||'<div class="empty pane">暂无符合条件的经验。完成任务、办结协助或退回修改时，助理会尝试提炼步骤。</div>'}</div>`
 }
 function km(){
  const pager=`<div class="tools"><small>${lib.matched} 条 · ${lib.page} / ${lib.pages} 页</small>${lib.page>1?b('上一页','page:-1'):''}${lib.page<lib.pages?b('下一页','page:1'):''}</div>`
@@ -684,7 +687,7 @@ function evidence(t){
 }
 function render(){
  $('#error').textContent=alertText||(state.held?'已挂起或暂不可写，可以查看记录。':'')
- $('#top').innerHTML=`<div class="brand"><span class="logo">${ic('spark',22)}</span><b>我的助理</b></div><nav>${[['inbox','收件箱','tray'],['board','看板','chart'],['methods','工作经验','book'],['km','KM 知识库','sheet'],['settings','设置与连接','settings']].map(([id,n,icon])=>b(n+(id==='methods'&&state.tips.length?' '+state.tips.length:''),'view:'+id,view===id?'on':'',icon)).join('')}</nav><div class="demo">${state.held?'只读':'本机个人空间'}</div>${b('','refresh','icon dim','reset','刷新记录')}`
+ $('#top').innerHTML=`<div class="brand"><span class="logo">${ic('spark',22)}</span><b>我的助理</b></div><nav>${[['inbox','收件箱','tray'],['board','看板','chart'],['methods','工作经验','book'],['km','KM 知识库','sheet'],['settings','设置与连接','settings']].map(([id,n,icon])=>b(n+(id==='methods'&&state.growth.drafts+state.growth.revisit?' '+(state.growth.drafts+state.growth.revisit):''),'view:'+id,view===id?'on':'',icon)).join('')}</nav><div class="demo">${state.held?'只读':'本机个人空间'}</div>${b('','refresh','icon dim','reset','刷新记录')}`
  $('#app').innerHTML=view==='settings'?connections():view==='km'?km():view==='methods'?methods():inbox()
 }
 
@@ -720,14 +723,15 @@ const dialogs={
  确认经验:['确认使用？','仅在本人私聊和本机任务中，命中时提交给当前模型。'],
  停用经验:['停用做法？','后续不再引用此版本。已提交给 KM 的记录需要在控制台单独处理。'],
  纠正经验:['纠正做法','旧版立即停用，新版待确认。','修改后的做法'],
- useful:['这条做法有用？','记录正向反馈。'],
- negative:['哪里不适用？','这条经验会标为待复核。如不希望继续使用，请停用或纠正。','原因'],
+ confirmKM:['确认使用并提交个人 KM？','允许本机按主题参考下方做法，并将该主题和做法提交个人 KM 待确认。不提交原会话或附件，不共享给团队。'],
+ useful:['确认这条做法有用？','记录正向反馈。待复核的版本将恢复自动参考。'],
+ negative:['哪里不适用？','将暂停自动参考并取消尚未发出的投稿。已提交 KM 的版本请另行复核。','原因'],
  km:['提交到个人 KM 待确认？','仅提交下方主题和做法，不包含任务全文或附件。不会自动共享给团队。']
 }
 function hide(){popup=null;$('#overlay').innerHTML=''}
 function ask(op,key,material){
  const p=state.settings.permissions
- if((op==='new'||op==='revise'||op==='assist')&&!p.execute||op==='km'&&!p.submit){
+ if((op==='new'||op==='revise'||op==='assist')&&!p.execute||['km','confirmKM'].includes(op)&&!p.submit){
   view='settings';render();toast('请先核对并开启对应权限。');return false
  }
  const [title,explain,hint]=dialogs[op]
@@ -793,6 +797,7 @@ async function file(index,preview){
 }
 async function run(action){
  const [op,v,k]=action.split(':')
+ if(op==='learn')return learn(v)
  if(op==='case')return caseRun(v,k)
  if(op==='suggestSource'){
   const d=popup.d,s=d.sources[v]
@@ -971,18 +976,18 @@ document.addEventListener('submit',e=>{
   if(input.value===form.get('text'))input.value=''
  })
 })
-''' + case_view.JS + r'''
+''' + case_view.JS + growth_view.JS + r'''
 refresh(true)
 setInterval(async()=>{
  if(document.hidden||busy)return
  return refresh()
 },8000)
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden){if(['case','excerpt','excerptJob','browse','lookupSources','connections'].includes(popup?.op))hide();clearSources();paintSources()}
+ if(document.hidden){if(['case','learning','excerpt','excerptJob','browse','lookupSources','connections'].includes(popup?.op))hide();clearSources();paintSources()}
  else if(!busy)refresh()
 })
-window.addEventListener('pagehide',()=>{if(popup?.op==='case')hide();clearSources();paintSources()})
+window.addEventListener('pagehide',()=>{if(['case','learning'].includes(popup?.op))hide();clearSources();paintSources()})
 
 '''
 
-CSS += case_view.CSS
+CSS += case_view.CSS + growth_view.CSS

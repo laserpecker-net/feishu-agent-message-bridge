@@ -19,6 +19,7 @@
 - 只上报 `value_score >= min_score` 的候选（默认 0.7，即 recommended）；值留在本地
   `var/candidates/`，以后可调低。
 """
+import functools
 import hashlib
 import json
 import math
@@ -107,22 +108,16 @@ def _write_state(home, state):
 
 def read_outbox(home):
     path = outbox_path(home)
-    if not path.exists():
-        return []
-    rows = []
     try:
-        for line in path.read_text(encoding='utf-8').splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict) and row.get('client_ref'):
-                rows.append(row)
-    except OSError:
+        rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()
+                if line.strip()]
+    except FileNotFoundError:
         return []
+    if any(not isinstance(row, dict) or not isinstance(row.get('client_ref'), str)
+           or not row['client_ref'] for row in rows):
+        raise ValueError("待传记录不完整。")
+    if len({row['client_ref'] for row in rows}) != len(rows):
+        raise ValueError("待传记录编号冲突。")
     return rows
 
 
@@ -131,7 +126,7 @@ def write_outbox(home, rows):
     if not rows:
         try:
             path.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
         return
     text = ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows)
@@ -148,6 +143,10 @@ def candidate_report_item(candidate, min_score=DEFAULT_MIN_SCORE):
         return None
     if not isinstance(name, str) or not name.strip():
         return None
+    if (candidate.get('status', 'pending') != 'pending'
+            or candidate.get('bucket') in ('blocked', 'duplicate')
+            or knowledge_miner.filter_hits(name + '\n' + text)):
+        return None
     # 控制台单条硬上限：name ≤16 字、text ≤500 字；上游 miner 已卡，这里再兜一次。
     if len(name) > 16 or len(text) > 500:
         return None
@@ -158,7 +157,7 @@ def candidate_report_item(candidate, min_score=DEFAULT_MIN_SCORE):
         numeric = None
     if numeric is not None and not math.isfinite(numeric):
         numeric = None
-    if numeric is not None and numeric < float(min_score):
+    if min_score is not None and (numeric is None or numeric < float(min_score)):
         return None
     kind = candidate.get('kind') if candidate.get('kind') in VALID_KINDS else 'fact'
     cid = str(candidate.get('id') or '')
@@ -181,11 +180,57 @@ def candidate_report_item(candidate, min_score=DEFAULT_MIN_SCORE):
     }
 
 
-def enqueue(home, candidates, *, min_score=None):
+def receipts(body, wanted):
+    """Only a unique terminal state for a requested ref is actionable."""
+    if not isinstance(body, dict):
+        return set(), set()
+    seen, accepted, terminal = set(), set(), set()
+    for bucket in ('accepted', 'rejected'):
+        rows = body.get(bucket, [])
+        if not isinstance(rows, list):
+            return set(), set()
+        for row in rows:
+            ref = row.get('client_ref') if isinstance(row, dict) else None
+            if not isinstance(ref, str) or ref not in wanted:
+                continue
+            if ref in seen:
+                accepted.discard(ref)
+                terminal.discard(ref)
+                continue
+            seen.add(ref)
+            if bucket == 'accepted':
+                if isinstance(row.get('id'), str) and row['id'].strip():
+                    accepted.add(ref)
+            elif row.get('retryable') is False:
+                terminal.add(ref)
+    return accepted, terminal
+
+
+def binding(config):
+    scope = [config.get(k) for k in ('open_id','label','host','port')]
+    return hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+
+
+def _serial(fn):
+    """Serialize CLI, manual refresh and heartbeat read/modify/write across processes."""
+    @functools.wraps(fn)
+    def locked(home, *args, **kwargs):
+        import fcntl
+        with (Path(home) / "knowledge-mine-upload.lock").open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            return fn(home, *args, **kwargs)
+    return locked
+
+
+@_serial
+def enqueue(home, candidates, *, min_score=None, expected=None, active=None):
     """把候选追加到 pending 上传队列（按 client_ref 去重，返回计数）。
 
     未授权（mining）时拒绝新增：不写 outbox，返回 ``denied=mining`` 供调用方诊断。
     """
+    profile = knowledge_sync.read_config(home)
+    if expected is not None and profile != expected:
+        raise ValueError("本人连接已更改。")
     existing = {row['client_ref']: row for row in read_outbox(home)}
     if not knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE):
         return {'enqueued': 0, 'queued': len(existing), 'skipped_score': 0,
@@ -212,19 +257,26 @@ def enqueue(home, candidates, *, min_score=None):
             continue
         if item['client_ref'] in existing:
             continue
+        item['_binding'] = binding(profile)
         existing[item['client_ref']] = item
         added += 1
     if added:
+        if (active and not active()) or not knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE):
+            raise ValueError("当前已暂停，未加入待传队列。")
         write_outbox(home, list(existing.values()))
     return {'enqueued': added, 'queued': len(existing),
             'skipped_score': skipped_score, 'invalid': invalid}
 
 
-def flush(home, *, now_ms=None, force=False):
+@_serial
+def flush(home, *, now_ms=None, force=False, active=None):
     """把 pending 队列送到控制台；成功/被拒的都出队，临时失败保留并退避 60 秒。"""
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     config = knowledge_sync.read_config(home)
-    pending = read_outbox(home)
+    try:
+        pending = read_outbox(home)
+    except (OSError, ValueError):
+        return dict(ok=False, sent=0, rejected=0, remaining=None, error='queue_unreadable')
     report = {'ok': True, 'sent': 0, 'rejected': 0, 'remaining': len(pending),
               'skipped': None, 'error': None}
     if not pending:
@@ -249,33 +301,39 @@ def flush(home, *, now_ms=None, force=False):
     queue = list(pending)
     rejected_total = 0
     while queue:
-        if (not knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE)
+        if ((active and not active()) or not knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE)
                 or config != knowledge_sync.read_config(home)):
             write_outbox(home, queue)
             report.update(skipped='disabled', authorized=False, remaining=len(queue))
             return report
-        chunk = [dict(item, expose='know') for item in queue[:MAX_BATCH]]
+        chunk = [dict(item, expose='know') for item in queue
+                 if item.get('_binding') == binding(config)][:MAX_BATCH]
+        if not chunk:
+            write_outbox(home, queue)
+            state.update(last_error='binding_changed', last_attempt_ms=now)
+            _write_state(home, state)
+            report.update(ok=False, error='binding_changed', remaining=len(queue))
+            return report
+        for item in chunk:
+            item.pop('_binding')
         result = knowledge_sync._request(config, 'POST', '/v1/report', {'items': chunk})
-        if not result.get('ok'):
-            error = result.get('error') or 'report_failed'
+        body = result.get('body') if result.get('ok') else {}
+        wanted = {item['client_ref'] for item in chunk}
+        accepted, rejected = receipts(body, wanted)
+        delivered = accepted | rejected
+        report['sent'] += len(accepted)
+        rejected_total += len(rejected)
+        queue = [row for row in queue if row.get('client_ref') not in delivered]
+        if delivered != wanted:
+            # Retain unknown and transient failures. Never retry in a tight loop.
+            report['rejected'] = rejected_total
+            error = result.get('error') or 'missing_receipt'
             write_outbox(home, queue)
             state.update({'last_error': error, 'last_attempt_ms': now,
                           'last_flush_ms': now, 'pending_uploads': len(queue)})
             _write_state(home, state)
             report.update({'ok': False, 'error': error, 'remaining': len(queue)})
             return report
-        body = result.get('body') or {}
-        accepted = {row.get('client_ref') for row in (body.get('accepted') or [])
-                    if isinstance(row, dict)}
-        rejected = {row.get('client_ref') for row in (body.get('rejected') or [])
-                    if isinstance(row, dict)}
-        delivered = accepted | rejected
-        if not delivered:
-            break  # 服务端没给任何回执：保留队列，下一轮重试
-        sent_chunk = [row for row in chunk if row.get('client_ref') in delivered]
-        report['sent'] += len(sent_chunk)
-        rejected_total += len(rejected)
-        queue = [row for row in queue if row.get('client_ref') not in delivered]
     write_outbox(home, queue)
     state.update({'last_error': None, 'last_attempt_ms': now, 'last_flush_ms': now,
                   'last_sent': report['sent'], 'last_rejected': rejected_total,
@@ -285,15 +343,33 @@ def flush(home, *, now_ms=None, force=False):
     return report
 
 
-def tick(home, *, notify=None, now=None, background=True, force=False):
+def service_tick(service, **options):
+    """Keep the original service identity and pause switch through background work."""
+    from . import personal
+    owner = service.config.get('target_open_id')
+
+    def active():
+        return (not service.stop.is_set() and not service.held() and service.authenticated.is_set()
+                and owner and personal.permits(service.home, 'receive', owner)
+                and personal.current(service)['target_open_id'] == owner)
+
+    return tick(service.home, active=active, **options)
+
+
+def tick(home, *, notify=None, now=None, background=True, force=False, active=None):
     """service 心跳入口：先 flush 队列；到 24h 再后台挖一轮并自动上报 pending。"""
     now_ms = int((time.time() if now is None else now) * 1000)
     config = read_config(home)
     sync_config = knowledge_sync.read_config(home)
     result = {'flushed': None, 'mining': 'disabled', 'error': None}
-    if not sync_config['enabled'] or sync_config.get('personal_pull'):
+    def in_scope():
+        return ((not active or active()) and sync_config == knowledge_sync.read_config(home)
+                and config == read_config(home))
+
+    if not sync_config['enabled'] or sync_config.get('personal_pull') or not in_scope():
         return result
-    result['flushed'] = flush(home, now_ms=now_ms)
+    if not force:
+        result['flushed'] = flush(home, now_ms=now_ms, active=in_scope)
     if not config['enabled']:
         # 用户自己关掉的开关保持 disabled：即便授权也关着，也不报 unauthorized。
         result['mining'] = 'disabled'
@@ -304,12 +380,20 @@ def tick(home, *, notify=None, now=None, background=True, force=False):
         result['authorized'] = False
         return result
 
+    def prepare(candidates, stats):
+        if not in_scope():
+            raise ValueError("提炼期间连接或范围已改变，未提交。")
+        outcome = enqueue(home, candidates, min_score=config['min_score'], expected=sync_config, active=in_scope)
+        if outcome.get('denied'):
+            raise ValueError("知识提炼授权已变化。")
+        stats['upload_enqueued'] = outcome
+
     def on_candidates(candidates, stats):
-        outcome = enqueue(home, candidates, min_score=config['min_score'])
-        sent = flush(home, now_ms=int(time.time() * 1000))
-        if notify is not None and outcome['enqueued']:
+        outcome = stats['upload_enqueued']
+        sent = flush(home, now_ms=int(time.time() * 1000), active=in_scope)
+        if notify is not None and outcome['enqueued'] and sent.get('ok') and sent.get('sent') and not sent.get('remaining') and not sent.get('rejected'):
             try:
-                notify('知识自动挖掘：新增 %d 条候选，已进控制台「待确认」'
+                notify('知识自动提炼新增 %d 条候选，KM 已接收，请核对待确认记录。'
                        % outcome['enqueued'])
             except Exception:  # noqa: BLE001 - 通知失败不影响队列
                 pass
@@ -318,7 +402,7 @@ def tick(home, *, notify=None, now=None, background=True, force=False):
     knowledge_miner.tick(
         home, notify=None, now=now, background=background, force=force,
         include_group=config['include_group'], max_questions=config['max_questions'],
-        on_candidates=on_candidates)
+        on_candidates=on_candidates, before_advance=prepare, active=in_scope)
     result['mining'] = 'scheduled'
     return result
 
@@ -326,14 +410,22 @@ def tick(home, *, notify=None, now=None, background=True, force=False):
 def status(home):
     config = read_config(home)
     state = read_state(home)
-    queued = read_outbox(home)
+    try:
+        rows = read_outbox(home)
+        device = binding(knowledge_sync.read_config(home))
+        queued = sum(row.get('_binding') == device for row in rows)
+        if queued != len(rows):
+            state['last_error'] = 'binding_changed'
+    except (OSError, ValueError):
+        queued = None
+        state['last_error'] = 'queue_unreadable'
     return {
         'enabled': config['enabled'],
         'authorized': knowledge_miner.permitted(home, knowledge_miner.MINING_PURPOSE),
         'include_group': config['include_group'],
         'min_score': config['min_score'],
         'max_questions': config['max_questions'],
-        'pending_uploads': len(queued),
+        'pending_uploads': queued,
         'last_error': state.get('last_error'),
         'last_attempt_ms': state.get('last_attempt_ms'),
         'last_flush_ms': state.get('last_flush_ms'),

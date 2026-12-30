@@ -45,6 +45,12 @@ def reference(store, payload, stage, ref, now):
         return _reference(db, scope, text, stage, ref, now)
 
 
+def needs_review(db, method):
+    vote = db.execute("""SELECT useful FROM desk_feedback WHERE method=?
+                       ORDER BY created DESC,rowid DESC LIMIT 1""", (method,)).fetchone()
+    return bool(vote and not vote[0])
+
+
 def _reference(db, scope, text, stage, ref, now):
     rows = db.execute(
         """SELECT id,topic,topic_key,body FROM desk_method
@@ -54,7 +60,7 @@ def _reference(db, scope, text, stage, ref, now):
     )
     picked = []
     for row in rows:
-        if related(row["topic_key"], text):
+        if related(row["topic_key"], text) and not needs_review(db, row["id"]):
             picked.append({"经验": "E%d" % row["id"], "主题": row["topic"], "做法": row["body"]})
             db.execute(
                 "INSERT OR IGNORE INTO desk_reference(method,stage,ref,created) VALUES(?,?,?,?)",
@@ -167,7 +173,10 @@ def draft(db, scope, source, now, arg, **origin):
 def _details(db, item):
     no = item["id"]
     state = {"draft": "待确认", "active": "已生效", "retired": "已停用"}[item["state"]]
-    origin = "任务 #%d 第 %d 轮" % (item["card_no"], item["attempt"]) if item["card_no"] else "本人私聊"
+    from . import learning
+    origin = "任务 #%d 第 %d 轮" % (item["card_no"], item["attempt"]) if item["card_no"] else learning.origin(item["source"])
+    if item["state"] == "active" and needs_review(db, no):
+        state = "待复核，已暂停自动参考"
     if item["previous"]:
         origin += " · 修订自 E%d" % item["previous"]
     counts = dict(
@@ -248,8 +257,10 @@ def handle(db, scope, action, arg, mid, now):
         db.execute(
             "INSERT INTO desk_feedback VALUES(?,?,?,?,?)", (mid, no, int(vote == "有用"), note, now)
         )
+        if vote == "无用":
+            cancel_upload(db, no, now)
         return "已记录 E%d 的反馈。" % no + (
-            "可发「纠正经验 E%d 新做法」更新。" % no if vote == "无用" else ""
+            "已暂停自动参考。可发「纠正经验 E%d 新做法」更新。" % no if vote == "无用" else ""
         )
     if action not in ("停用经验", "纠正经验"):
         raise ValueError("请发「经验」查看用法。")
@@ -258,6 +269,7 @@ def handle(db, scope, action, arg, mid, now):
         if body == item["body"]:
             return "做法没有变化，保留 E%d。" % no
     db.execute("UPDATE desk_method SET state='retired',retired=? WHERE id=?", (now, no))
+    cancel_upload(db, no, now)
     result = "E%d 已停用。" % no
     if action == "纠正经验":
         result += _new(
@@ -272,6 +284,11 @@ def handle(db, scope, action, arg, mid, now):
             attempt=item["attempt"],
         )
     return result
+
+
+def cancel_upload(db, no, now):
+    db.execute("""UPDATE desk_km SET state='cancelled',changed=?
+                  WHERE method=? AND state IN ('queued','retry')""", (now, no))
 
 
 # Only broaden known business expressions. Subject and operation must occur together.
@@ -298,6 +315,12 @@ def related(topic, text):
         text,
     ):
         return False
+    if re.search(r"不要参考|别参考|不参考|不沿用|不用上次|这次例外", text):
+        return False
+    if topic in ("pixel 事件核查","结账故障","广告归因","留资核查","投放复盘"):
+        from .learning import methods
+        if any(normalize(key) == topic for key, _ in methods(text)):
+            return True
     if _matches(topic, text):
         return not (_SITE.match(topic) and len(set(_SITE.findall(text))) > 1)
     site = _SITE.match(topic)

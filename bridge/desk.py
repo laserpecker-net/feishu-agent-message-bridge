@@ -59,7 +59,7 @@ def lookup(store, db, home, scope, chat, arg, owner, mid, now):
                          ORDER BY confirmed DESC""",
         (scope,),
     ):
-        if key in r["topic_key"] or key in experience.normalize(r["body"]):
+        if not experience.needs_review(db, r["id"]) and (key in r["topic_key"] or key in experience.normalize(r["body"])):
             hit("经验 E%d · %s" % (r["id"], r["topic"]), r["confirmed"], r["body"])
             if len(lines) >= 7:
                 break

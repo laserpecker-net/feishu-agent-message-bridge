@@ -76,7 +76,12 @@ class Handler(BaseHTTPRequestHandler):
             if scope != self.server.scope:
                 raise ValueError("本人会话已变化，请重新启动工作台。")
             op = data["action"]
-            if op == "case":
+            if op == "learning":
+                from . import learning
+                result = learning.handle(service, data)
+                if desk_flow.identity(service)[2] != scope:
+                    raise ValueError("本人账号已变化。")
+            elif op == "case":
                 from . import casework
                 result = casework.handle(service, data)
                 if (owner,chat,scope) != desk_flow.identity(service):

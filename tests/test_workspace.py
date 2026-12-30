@@ -219,7 +219,7 @@ class WorkspaceCase(unittest.TestCase):
             sent.append(r["client_ref"])
             self.assertEqual((r["state"], r["expose"]), ("pending", "know"))
             self.assertNotIn("chat", str(data))
-            return {"ok": len(sent) > 1, "body": {"accepted": [dict(client_ref=r["client_ref"])]}}
+            return {"ok": len(sent) > 1, "body": {"accepted": [dict(client_ref=r["client_ref"], id="example")]}}
 
         with patch("bridge.knowledge_sync._request", side_effect=request):
             for offset in (1, 2, 70, 150):

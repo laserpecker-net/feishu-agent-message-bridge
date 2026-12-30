@@ -30,10 +30,12 @@ import teach_tokens  # noqa: E402  (仓库根的规范分词/归一化实现)
 #: 过滤器（KS-MINING §3 的逐字实现）。命中任一 → 整条 Q&A 丢弃并计数。
 HARD_SECRET = re.compile(r'(sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}|'
                          r'-----BEGIN [A-Z ]*PRIVATE KEY|password\s*[:=]|passwd\s*[:=]|'
-                         r'secret\s*[:=]|token\s*[:=]|/secrets?/|\.env\b)')
-PII = re.compile(r'(\b1[3-9]\d{9}\b|[\w.+-]+@[\w-]+\.[\w.]+|\b\d{17}[\dXx]\b|\b\d{16,19}\b)')
+                         r'secret\s*[:=]|token\s*[:=]|/secrets?/|\.env\b|api[_ -]?key\s*[:=]|'
+                         r'\bbearer\s+\S+|(?:密码|密钥|口令)\s*[:：=]|https?://[^\s]+[?&](?:sig|auth|key)=)', re.I)
+PII = re.compile(r'((?:ou|oc|om)_[a-fA-F0-9]{24,}|session-[a-fA-F0-9-]{36}|\b1[3-9]\d{9}\b|[\w.+-]+@[\w-]+\.[\w.]+|\b\d{17}[\dXx]\b|\b\d{16,19}\b)')
 SENSITIVE_BIZ = re.compile(r'(报价|底价|折扣|成本价|毛利|薪酬|工资|年终奖|客户名单|联系方式|未发布|未上市)')
-CONFIDENTIAL = re.compile(r'(机密|保密|不可外传|内部资料)')
+CONFIDENTIAL = re.compile(r'(机密|保密|不可外传|内部资料|仅本次|只限这次|这次例外|仅这一次|'
+                          r'(?:不要|(?<![分识特类个区鉴])别|禁止|不许)(?:再|自动)?(?:记录|记住|沉淀|保存|学习|提炼|入库))')
 
 #: 名称 → 正则。统计键用它；候选落盘前也会用同一张表再扫一遍（§8.2）。
 FILTERS = (
@@ -103,21 +105,65 @@ def load_owner(home):
     return value if isinstance(value, str) and value else None
 
 
-def load_events(db_path, days, now=None, since_ms=None):
-    """窗口内的 `done`+已 ack 的 message 事件，按时间倒序。
+def _normalise_cursor(value):
+    """``[acked_at, id]`` → ``(float, int)``；坏形状一律当没有游标。
 
-    ``since_ms``（增量水位）优先于 ``days``：只取 ``created_at*1000 > since_ms`` 的事件，
-    窗口只是兜底上限。
+    游标按 **ack 顺序**：先 ``acked_at`` 再 ``id``。ack 时间必须保留浮点精度，
+    不能截成毫秒——同一毫秒里先 ack 的事件可能 id 更大（迟到的 ack），截断会把
+    "ack 稍晚但 id 更小" 的事件永久跳过。
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    acked_at, event_id = value
+    if isinstance(acked_at, bool) or not isinstance(acked_at, (int, float)):
+        return None
+    if not math.isfinite(float(acked_at)) or float(acked_at) < 0:
+        return None
+    if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id < 0:
+        return None
+    return (float(acked_at), int(event_id))
+
+
+def _latest_ack_cursor(db_path):
+    """库内最新 ack 边界 ``[acked_at, id]``（迁移首轮无新事件时用来钉住游标）。
+
+    不按 ``days`` 过滤：要取的是**整库**最新 ack，否则窗口外的旧事件会让游标
+    落在更早的位置，下一轮把窗口内"本来已经处理过"的旧数据当成新 ack 重放。
+    """
+    with _connect(db_path) as connection:
+        row = connection.execute(
+                """SELECT acked_at, id FROM events
+                   WHERE kind='message' AND state='done' AND acked_at IS NOT NULL
+                   ORDER BY acked_at DESC, id DESC LIMIT 1""").fetchone()
+    if row is None:
+        return None
+    return _normalise_cursor([row['acked_at'], row['id']])
+
+
+def load_events(db_path, days, now=None, since_ms=None, after=None, order='desc'):
+    """窗口内的 `done`+已 ack 的 message 事件。
+
+    - ``after``：增量 ack 游标 ``[acked_at, id]``，只取严格排在它后面的事件，并强制
+      按 ack 顺序**正序**返回（逐条消费，不丢不重）。有游标时不再用 ``since_ms``。
+    - ``since_ms``：旧版 created_at 水位，仅用于从旧水位迁移的**首轮**边界；
+      比较时把 ``created_at*1000`` 取整，避免 ``int()`` 截断后同一事件反复命中。
+    - 默认仍按 ack 时间倒序（人工 CLI 的"最近优先"口径）。
     """
     since = (time.time() if now is None else now) - max(1, int(days)) * 86400
+    cursor = _normalise_cursor(after)
     sql = ("""SELECT id, payload, acked_at, created_at FROM events
               WHERE kind='message' AND state='done' AND acked_at IS NOT NULL
                 AND acked_at >= ?""")
     params = [since]
-    if isinstance(since_ms, int) and since_ms > 0:
-        sql += ' AND created_at * 1000 > ?'
+    if cursor is not None:
+        sql += ' AND (acked_at > ? OR (acked_at = ? AND id > ?))'
+        params.extend([cursor[0], cursor[0], cursor[1]])
+    elif isinstance(since_ms, int) and not isinstance(since_ms, bool) and since_ms > 0:
+        sql += ' AND CAST(created_at * 1000 AS INTEGER) > ?'
         params.append(since_ms)
-    sql += ' ORDER BY acked_at DESC, id DESC'
+    ascending = cursor is not None or str(order).lower() == 'asc'
+    direction = 'ASC' if ascending else 'DESC'
+    sql += ' ORDER BY acked_at %s, id %s' % (direction, direction)
     with _connect(db_path) as connection:
         rows = connection.execute(sql, params).fetchall()
     events = []
@@ -185,11 +231,15 @@ def _truncate_answer(question, answer):
 
 
 def build_pairs(events, answers, owner, *, days=60, include_group=False,
-                max_questions=None):
+                max_questions=None, progress=None, self_chat=None):
     """事件 → `(pairs, skipped, owner_questions)`；过滤/跳过都计数，不静默。
 
     分类顺序即优先级：先判"是不是主人的提问"，再判"有没有答案"，再判长度/寒暄，
     最后才是机密过滤器（机密命中的是"本来可用"的问答，要单独看见它有多少）。
+
+    ``progress``（可选 dict）：回填本轮**真正消费到的事件边界**。``max_questions``
+    截断时只消费到"第一条被截掉的 pair 的前一个事件"，剩余 pair 留给下一轮增量，
+    不能像旧实现那样把水位直接推到全窗最大事件（那会永久跳过 overflow）。
     """
     skipped = {'no_text': 0, 'group_other': 0, 'sender_not_owner': 0,
                'group_not_allowed': 0, 'no_reply': 0, 'greeting': 0, 'too_short': 0,
@@ -197,9 +247,10 @@ def build_pairs(events, answers, owner, *, days=60, include_group=False,
     for name, _pattern in FILTERS:
         skipped[name] = 0
     pairs = []
+    pair_events = []
     seen_questions = set()
     owner_questions = 0
-    for event in events:
+    for position, event in enumerate(events):
         payload = event['payload']
         text = payload.get('text')
         if not isinstance(text, str) or not text.strip():
@@ -213,6 +264,10 @@ def build_pairs(events, answers, owner, *, days=60, include_group=False,
                 skipped['group_other'] += 1
             else:
                 skipped['sender_not_owner'] += 1
+            continue
+        if (payload.get('sender_type') != 'user' or chat_type not in ('p2p', 'group')
+                or (chat_type == 'p2p' and (not self_chat or payload.get('chat_id') != self_chat))):
+            skipped['outside_scope'] = skipped.get('outside_scope', 0) + 1
             continue
         owner_questions += 1
         if chat_type == 'group' and not include_group:
@@ -247,8 +302,17 @@ def build_pairs(events, answers, owner, *, days=60, include_group=False,
         pairs.append({'event_id': event['id'], 'message_id': payload.get('message_id'),
                       'chat_id': payload.get('chat_id'), 'question': text,
                       'answer': packed_answer, 'acked_at': event['acked_at']})
-    if isinstance(max_questions, int) and max_questions > 0:
+        pair_events.append(position)
+    consumed_end = len(events) - 1
+    truncated = False
+    if isinstance(max_questions, int) and max_questions > 0 and len(pairs) > max_questions:
+        # 第一条被截掉的 pair 所在事件之前的都已消费；这条及其后留给下一轮。
+        consumed_end = pair_events[max_questions] - 1
+        truncated = True
         pairs = pairs[:max_questions]
+    if isinstance(progress, dict):
+        progress.update({'scanned': len(events), 'consumed_end': consumed_end,
+                         'truncated': truncated})
     return pairs, skipped, owner_questions
 
 
@@ -310,13 +374,18 @@ def call_llm(home, pairs, timeout=DEFAULT_TIMEOUT_SECONDS):
     """Q&A 批次 → 候选列表（只走 company.complete 的 mining 用途）。"""
     body = build_request(pairs)
     content = complete(home, MINING_PURPOSE, body['messages'], timeout=timeout)
-    return parse_candidates_json(content)
+    return parse_candidates_json(content, strict=True)
 
 
-def parse_candidates_json(content):
+def parse_candidates_json(content, *, strict=False):
     """从模型输出里取 JSON 数组；容忍 ```json 围栏与前后废话，取不到就返回 []。"""
-    if not isinstance(content, str):
+    def invalid():
+        if strict:
+            raise ValueError("提炼结果格式异常，本轮未推进进度。")
         return []
+
+    if not isinstance(content, str):
+        return invalid()
     text = content.strip()
     if text.startswith('```'):
         text = text.split('```')[1] if text.count('```') >= 2 else text.strip('`')
@@ -324,12 +393,12 @@ def parse_candidates_json(content):
             text = text.lstrip()[4:]
     start, end = text.find('['), text.rfind(']')
     if start < 0 or end <= start:
-        return []
+        return invalid()
     try:
         value = json.loads(text[start:end + 1])
     except ValueError:
-        return []
-    return value if isinstance(value, list) else []
+        return invalid()
+    return value if isinstance(value, list) else invalid()
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +434,8 @@ def _clean_candidate(raw, allowed_event_ids):
     if filter_hits(name + '\n' + text):
         return None  # 候选层再扫一遍：模型可能把机密写进了提炼结果（§8.2）
     reason = raw.get('reason') if isinstance(raw.get('reason'), str) else ''
+    if filter_hits(reason):
+        reason = ''
     return {'name': name, 'text': text, 'kind': kind, 'expose': expose,
             'confidence': confidence, 'evidence_event_ids': evidence,
             'reason': reason[:200]}
@@ -409,15 +480,32 @@ def _merge_candidate_status(new_rows, old_rows):
     return new_rows
 
 
-def _write_candidates(path, rows):
+def _write_candidates(path, rows, *, mining_day=None):
     path.parent.mkdir(parents=True, exist_ok=True)
-    # 写前把旧文件读出来做合并（见 `_merge_candidate_status`）；坏文件就当没有。
+    # 不能把读取失败当空文件再覆盖。增量问答按日保留其他批次，整表导入沿用快照语义。
     try:
         old_rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()
                     if line.strip()]
-    except (OSError, ValueError):
+    except FileNotFoundError:
         old_rows = []
+    if not all(isinstance(row, dict) for row in old_rows):
+        raise ValueError('本机候选文件异常，请先核查。')
     rows = _merge_candidate_status(rows, old_rows)
+    if mining_day:
+        previous = {_candidate_identity(row): row for row in old_rows}
+        used = {row.get('id') for row in old_rows}
+        index = 1
+        for row in rows:
+            old = previous.get(_candidate_identity(row))
+            if old and old.get('id'):
+                row['id'] = old['id']
+            else:
+                while _candidate_id(mining_day, index) in used:
+                    index += 1
+                row['id'] = _candidate_id(mining_day, index)
+                used.add(row['id'])
+            previous[_candidate_identity(row)] = row
+        rows = list(previous.values())
     temp = path.with_name('.%s.%s.tmp' % (path.name, os.getpid()))
     body = '\n'.join(json.dumps(row, ensure_ascii=False) for row in rows) + '\n'
     try:
@@ -438,26 +526,37 @@ def candidate_output_path(repo, day=None):
 
 
 def mine(db_path, home, *, days=DEFAULT_DAYS, include_group=False, max_questions=None,
-         dry_run=False, repo=REPO, now=None, since_ms=None):
+         dry_run=False, repo=REPO, now=None, since_ms=None, after=None, order='desc', active=None):
     """核心流程：事件 → pairs → （非 dry-run 时）company.complete → 候选。
 
     返回 ``(stats, candidates)``。**先判权限再扫库**：未授权时 ``state=unauthorized``，
     ``scanned`` 保持 0，不读事件、不调模型、不写文件。
     ``dry_run=True`` 时同样要授权，但不调模型、不写文件。
+
+    ``after`` 是增量 ack 游标（见 :func:`load_events`）；``since_ms`` 是旧版
+    created_at 水位，只用于迁移首轮。stats 里的 ``ack_cursor`` / ``max_consumed_ms``
+    只覆盖**本轮真正消费**的事件，``max_event_ms`` 仍是扫描窗最大值（诊断用）。
     """
     stats = {'state': 'ok', 'dry_run': bool(dry_run), 'days': int(days), 'db': str(db_path),
-             'since_ms': since_ms, 'max_event_ms': 0,
+             'since_ms': since_ms, 'after': list(after) if _normalise_cursor(after) else None,
+             'max_event_ms': 0, 'max_consumed_ms': 0, 'consumed_events': 0,
+             'truncated': False, 'ack_cursor': None,
              'owner_known': False, 'scanned': 0, 'owner_questions': 0,
              'skipped': {}, 'eligible_pairs': 0, 'batches': 0, 'llm_calls': 0,
              'raw_candidates': 0, 'dropped_candidates': {'invalid': 0, 'filtered': 0,
                                                          'duplicate': 0, 'over_limit': 0},
              'candidates': 0, 'output': None, 'include_group': bool(include_group)}
-    if not permitted(home, MINING_PURPOSE):
+    if (active and not active()) or not permitted(home, MINING_PURPOSE):
         stats['state'] = 'unauthorized'
         stats['error'] = 'mining 未授权（company.permitted=false）：不扫库、不调模型'
         return stats, []
     owner = load_owner(home)
-    events = load_events(db_path, days, now=now, since_ms=since_ms)
+    # 只读一次事件表。旧实现先读一遍再原样读第二遍，增量水位参数在第二次调用里
+    # 曾经被漏掉（2026-12-01 圆桌 A2）；这里保留单一 load_events 调用。
+    # 增量边界（after / since_ms）下按 ack 正序消费；只给旧调用方的默认口径保持倒序。
+    effective_order = 'asc' if (after is not None or since_ms is not None) else order
+    events = load_events(db_path, days, now=now, since_ms=since_ms, after=after,
+                         order=effective_order)
     stats.update({
         'max_event_ms': max((int(event['created_at'] * 1000) for event in events), default=0),
         'owner_known': bool(owner)})
@@ -465,17 +564,26 @@ def mine(db_path, home, *, days=DEFAULT_DAYS, include_group=False, max_questions
         stats['state'] = 'error'
         stats['error'] = 'config.json 里没有 target_open_id：不知道"主人"是谁，拒绝挖矿'
         return stats, []
-    # 必须带 since_ms：以前这里重新 `load_events(...)` 时丢掉了水位参数，
-    # 增量水位推进了但扫描范围没变 → 每轮全窗重挖、重复候选全靠下游去重兜底
-    # （2026-12-01 圆桌 A2）。
-    events = load_events(db_path, days, now=now, since_ms=since_ms)
     stats['scanned'] = len(events)
     answers = resolve_answers(db_path, [((event['payload'].get('reply') or {}).get('uuid')
                                         if isinstance(event['payload'].get('reply'), dict) else None)
                                        for event in events])
+    from bridge import teach
+    progress = {}
     pairs, skipped, owner_questions = build_pairs(
         events, answers, owner, days=days, include_group=include_group,
-        max_questions=max_questions)
+        max_questions=max_questions, progress=progress, self_chat=teach.enabled_chat(home))
+    consumed_end = progress.get('consumed_end', len(events) - 1)
+    consumed = events[:consumed_end + 1] if consumed_end >= 0 else []
+    stats.update({
+        'consumed_events': len(consumed),
+        'truncated': bool(progress.get('truncated')),
+        'max_consumed_ms': max((int(event['created_at'] * 1000) for event in consumed),
+                               default=0),
+        'ack_cursor': ([consumed[-1]['acked_at'], consumed[-1]['id']]
+                       if consumed else None)})
+    if progress['truncated']:
+        skipped['over_limit'] = len(events) - len(consumed)
     stats['skipped'] = skipped
     stats['owner_questions'] = owner_questions
     stats['eligible_pairs'] = len(pairs)
@@ -491,6 +599,9 @@ def mine(db_path, home, *, days=DEFAULT_DAYS, include_group=False, max_questions
     for start in range(0, len(pairs), MAX_QUESTIONS_PER_CALL):
         batch = pairs[start:start + MAX_QUESTIONS_PER_CALL]
         allowed = {pair['event_id'] for pair in batch}
+        if (active and not active()) or not permitted(home, MINING_PURPOSE) or load_owner(home) != owner:
+            stats.update(state='unauthorized', error='提炼授权或本人账号已变化。')
+            return stats, []
         stats['llm_calls'] += 1
         try:
             raw_items = call_llm(home, batch)
@@ -540,7 +651,10 @@ def mine(db_path, home, *, days=DEFAULT_DAYS, include_group=False, max_questions
         stats['value_tiers'] = {key: value[key] for key in
                                 ('recommended', 'backlog', 'blocked', 'duplicate', 'near_duplicate')}
         output = candidate_output_path(repo, day)
-        _write_candidates(output, candidates)
+        if (active and not active()) or not permitted(home, MINING_PURPOSE) or load_owner(home) != owner:
+            stats.update(state='unauthorized', error='提炼授权或本人账号已变化。')
+            return stats, []
+        _write_candidates(output, candidates, mining_day=day)
         stats['output'] = str(output)
     else:
         stats['dropped_candidates']['over_limit'] += 0
@@ -1052,8 +1166,46 @@ def batch_entries(repo, batch_id):
 MINER_INTERVAL_MS = 24 * 3600 * 1000
 WATERMARK_KEY = 'miner_watermark_ms'
 LAST_RUN_KEY = 'miner_last_run_ms'
+#: 增量消费游标：``[acked_at, id]``（ack 顺序，保留浮点秒精度）。旧水位只按
+#: created_at 推进，既会把同一条事件重复挖（int 截断），也会漏掉 created_at 旧、
+#: ack 晚的事件；游标按 ack 顺序消费，事件只处理一次。
+CURSOR_KEY = 'miner_ack_cursor'
+#: 最近一次**非 dry-run 增量**的脱敏统计；键集合固定，不含路径/正文/id/错误。
+SUMMARY_KEY = 'miner_summary'
 DEFAULT_MAX_QUESTIONS = 60
 INCREMENTAL_DAYS = 3650
+
+
+def _count(value):
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def _summary_skipped(value):
+    """只收 ``{reason: count}``，丢弃任何非计数/非字符串键（摘要绝不带原始数据）。"""
+    if not isinstance(value, dict):
+        return {}
+    skipped = {}
+    for name, count in value.items():
+        if isinstance(name, str) and name and isinstance(count, int) \
+                and not isinstance(count, bool):
+            skipped[name] = max(0, count)
+    return skipped
+
+
+def _write_summary(store, at_ms, state, values):
+    """写 ``miner_summary``：**只**有这六个键，state 只有 ok/error。"""
+    summary = {
+        'at_ms': _count(at_ms),
+        'state': 'ok' if state == 'ok' else 'error',
+        'scanned': _count(values.get('scanned')),
+        'eligible_pairs': _count(values.get('eligible_pairs')),
+        'candidates': _count(values.get('candidates')),
+        'skipped': _summary_skipped(values.get('skipped')),
+    }
+    store.set_meta(SUMMARY_KEY, summary)
+    return summary
 
 
 def candidates_dir(home):
@@ -1109,19 +1261,27 @@ def should_run(home, *, store=None, now_ms=None, force=False):
 
 
 def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=False,
-                     max_questions=DEFAULT_MAX_QUESTIONS, include_group=False):
-    """增量挖一轮：先判 mining 授权，再只扫水位之后的事件；成功才推进水位。
+                     max_questions=DEFAULT_MAX_QUESTIONS, include_group=False, before_advance=None, active=None):
+    """增量挖一轮：先判 mining 授权，再只消费 ack 游标之后的事件；成功才推进游标。
 
-    未授权：不扫库、不调模型、不改水位/节流；返回 ``state=unauthorized``。
+    - 有游标：只取 ``(acked_at, id)`` 之后的事件，因此 created_at 旧、ack 晚的事件
+      不会漏；也不会因为 created_at*1000 被 int 截断而反复重挖最后一条。
+    - 没有游标、只有旧 ``miner_watermark_ms``：把旧水位当作 created_at 边界跑首轮
+      （迁移不重放历史），成功后落下 ack 游标。
+    - ``max_questions`` 截断时只推进到真正消费的事件，overflow 留给下一轮，
+      不会被水位永久跳过。
+    - 未授权：不扫库、不调模型、不改水位/游标/节流/摘要；返回 ``state=unauthorized``。
+    - 失败：保留水位与游标，仅记 LAST_RUN 和脱敏 ``miner_summary``（state=error）。
     返回 ``(stats, candidates)``；``stats['notify']`` 是要发给主人的一句话（可为 None）。
     """
     home = Path(home)
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     stats = {'state': 'skipped', 'dry_run': bool(dry_run), 'home': str(home),
-             'watermark_before': None, 'watermark_after': None, 'scanned': 0,
-             'eligible_pairs': 0, 'candidates': 0, 'recommend': 0, 'notify': None,
-             'error': None}
-    if not permitted(home, MINING_PURPOSE):
+             'watermark_before': None, 'watermark_after': None,
+             'cursor_before': None, 'cursor_after': None,
+             'scanned': 0, 'eligible_pairs': 0, 'candidates': 0, 'recommend': 0,
+             'skipped': {}, 'notify': None, 'error': None}
+    if (active and not active()) or not permitted(home, MINING_PURPOSE):
         stats['state'] = 'unauthorized'
         stats['error'] = 'mining 未授权（company.permitted=false）：不扫库、不改水位'
         return stats, []
@@ -1133,44 +1293,71 @@ def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=Fals
         if not isinstance(watermark, int) or isinstance(watermark, bool):
             watermark = 0
         stats['watermark_before'] = watermark
+        cursor = _normalise_cursor(store.meta(CURSOR_KEY))
+        # Freeze the legacy boundary before scanning, never after a slow model call.
+        migration = None
+        if cursor is None and watermark > 0 and db_path.is_file():
+            migration = _latest_ack_cursor(db_path) or (now_ms / 1000.0, 0)
+        stats['cursor_before'] = list(cursor) if cursor is not None else None
+        options = {'days': INCREMENTAL_DAYS, 'max_questions': max_questions,
+                   'include_group': include_group, 'repo': home,
+                   'now': now_ms / 1000.0}
+        if active is not None:
+            options['active'] = active
+        if cursor is not None:
+            options.update({'after': cursor, 'since_ms': None})
+        else:
+            # 迁移首轮：旧水位是 created_at 边界，必须保留，否则会把历史全部重放。
+            options['since_ms'] = watermark
+        candidate_stats, candidates = mine(db_path, home, dry_run=dry_run, **options)
+        if not isinstance(candidate_stats, dict):
+            candidate_stats = {}
+        stats['scanned'] = _count(candidate_stats.get('scanned'))
+        stats['eligible_pairs'] = _count(candidate_stats.get('eligible_pairs'))
+        skipped = candidate_stats.get('skipped')
+        stats['skipped'] = skipped if isinstance(skipped, dict) else {}
         if dry_run:
-            candidate_stats, _candidates = mine(
-                db_path, home, days=INCREMENTAL_DAYS, max_questions=max_questions,
-                include_group=include_group, dry_run=True,
-                repo=home, now=now_ms / 1000.0, since_ms=watermark)
             if candidate_stats.get('error'):
                 stats['state'] = candidate_stats.get('state') or 'error'
                 stats['error'] = candidate_stats['error']
                 return stats, []
-            stats.update({key: candidate_stats.get(key) for key in
-                          ('scanned', 'eligible_pairs', 'candidates')})
+            stats['candidates'] = _count(candidate_stats.get('candidates'))
             stats['state'] = 'dry_run'
             return stats, []
-        candidate_stats, candidates = mine(
-            db_path, home, days=INCREMENTAL_DAYS, max_questions=max_questions,
-            include_group=include_group, dry_run=False,
-            repo=home, now=now_ms / 1000.0, since_ms=watermark)
         if candidate_stats.get('state') == 'unauthorized':
-            # 运行中被撤权：不记 LAST_RUN、不推进水位，授权恢复后立即可补跑。
+            # 运行中被撤权：不记 LAST_RUN、不推进游标/水位，授权恢复后立即可补跑。
             stats['state'] = 'unauthorized'
             stats['error'] = candidate_stats.get('error')
             return stats, []
-        if candidate_stats.get('error'):
-            store.set_meta(LAST_RUN_KEY, now_ms)  # 失败不推进水位：下轮重挖
+        if candidate_stats.get('error') or candidate_stats.get('state') == 'error':
+            store.set_meta(LAST_RUN_KEY, now_ms)  # 失败不推进游标/水位：下轮重挖
             stats['state'] = 'error'
-            stats['error'] = candidate_stats['error']
+            stats['error'] = candidate_stats.get('error') or '挖掘失败'
+            stats['candidates'] = _count(candidate_stats.get('candidates'))
+            _write_summary(store, now_ms, 'error', stats)
             return stats, []
-        stats.update({key: candidate_stats.get(key) for key in
-                      ('scanned', 'eligible_pairs')})
         stats['candidates'] = len(candidates)
         recommend = sum(1 for row in candidates
                         if isinstance(row.get('value_score'), (int, float))
                         and row['value_score'] >= 0.7)
         stats['recommend'] = recommend
-        max_event_ms = candidate_stats.get('max_event_ms') or 0
-        new_watermark = max(watermark, int(max_event_ms))
-        store.set_meta(WATERMARK_KEY, new_watermark)
-        store.set_meta(LAST_RUN_KEY, now_ms)
+        if (active and not active()) or not permitted(home, MINING_PURPOSE):
+            stats['state'] = 'unauthorized'
+            return stats, []
+        if before_advance and candidates:
+            # Pending items must survive a crash before this batch can be acknowledged.
+            before_advance(candidates, stats)
+        new_watermark = max(watermark, _count(candidate_stats.get('max_consumed_ms')))
+        new_cursor = _normalise_cursor(candidate_stats.get('ack_cursor')) or cursor
+        if migration and not candidate_stats.get('truncated'):
+            new_cursor = max(migration, new_cursor or migration)
+        with store._transaction():
+            if new_cursor:
+                store.set_meta(CURSOR_KEY, list(new_cursor))
+                stats['cursor_after'] = list(new_cursor)
+            store.set_meta(WATERMARK_KEY, new_watermark)
+            store.set_meta(LAST_RUN_KEY, now_ms)
+            _write_summary(store, now_ms, 'ok', stats)
         stats['watermark_after'] = new_watermark
         stats['state'] = 'ok'
         if candidates:
@@ -1183,17 +1370,21 @@ def mine_incremental(home, *, store=None, now_ms=None, dry_run=False, force=Fals
         stats['error'] = '%s: %s' % (type(error).__name__, str(error)[:200])
         if not dry_run:
             try:
-                store.set_meta(LAST_RUN_KEY, now_ms)
-            except Exception:  # noqa: BLE001
-                pass
+                with store._transaction():
+                    store.set_meta(LAST_RUN_KEY, now_ms)
+                    _write_summary(store, now_ms, 'error', stats)
+            except Exception:
+                import logging
+                logging.error("知识提炼状态写入失败，请核对本机数据库。")
         return stats, []
     finally:
-        if owned:
+        if owned and store is not None:
             store.close()
 
 
 def tick(home, *, store=None, notify=None, now=None, background=True, force=False,
-         include_group=False, max_questions=DEFAULT_MAX_QUESTIONS, on_candidates=None):
+         include_group=False, max_questions=DEFAULT_MAX_QUESTIONS, on_candidates=None,
+         before_advance=None, active=None):
     """service 心跳入口：到点才跑；默认后台线程，不阻塞心跳。
 
     ``on_candidates(candidates, stats)`` 给上层把候选送到控制台「待确认」
@@ -1202,7 +1393,7 @@ def tick(home, *, store=None, notify=None, now=None, background=True, force=Fals
     """
     home = Path(home)
     now_ms = int((time.time() if now is None else now) * 1000)
-    if not permitted(home, MINING_PURPOSE):
+    if (active and not active()) or not permitted(home, MINING_PURPOSE):
         return {'state': 'unauthorized', 'notify': None,
                 'error': 'mining 未授权（company.permitted=false）：不触发挖掘'}
     if not should_run(home, store=store, now_ms=now_ms, force=force):
@@ -1224,7 +1415,7 @@ def tick(home, *, store=None, notify=None, now=None, background=True, force=Fals
     if not background:
         stats, candidates = mine_incremental(
             home, store=store, now_ms=now_ms, force=force,
-            include_group=include_group, max_questions=max_questions)
+            include_group=include_group, max_questions=max_questions, before_advance=before_advance, active=active)
         deliver(stats, candidates)
         return stats
     import threading
@@ -1243,7 +1434,7 @@ def tick(home, *, store=None, notify=None, now=None, background=True, force=Fals
                 return
             stats, candidates = mine_incremental(
                 home, now_ms=now_ms, force=force,
-                include_group=include_group, max_questions=max_questions)
+                include_group=include_group, max_questions=max_questions, before_advance=before_advance, active=active)
             deliver(stats, candidates)
         finally:
             try:

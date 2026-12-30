@@ -1643,3 +1643,5 @@ python3 install.py --identity-mode bot \
 只报 `identity_channel=ws` 不够，单元没起来那条行仍是 ok（2026-11-20 真机教训：装了不启动）。
 
 工作台资料授权只对本人本机有效。目录授权、逐层浏览、打开预览、向任务提供片段分别判断，旧的本层授权不得随升级扩大。Mac 与 WSL2 的根目录范围和 Windows 数据盘验收条件以[资料区说明](docs/personal-pilot.md#每天怎么用)为准。
+
+个人工作方法、知识提炼和复用边界见[知识与成长](docs/knowledge-growth.md)。

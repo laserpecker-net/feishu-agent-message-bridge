@@ -19,7 +19,7 @@ def snapshot(service, now=None):
     owner, chat, scope = desk_flow.identity(service)
     store = service.store
     db = store.connection
-    from . import casework
+    from . import casework, learning, knowledge_mining
     entries = []
     topics = Counter()
     catalog_by_id = {r["id"]: r for r in knowledge.catalog(service.home, owner)[0]}
@@ -259,6 +259,7 @@ def snapshot(service, now=None):
             dict(
                 key="E" + str(r["id"]),
                 topic=r["topic"],
+                origin=learning.origin(r["source"]),
                 body=r["body"],
                 state=r["state"],
                 km=r["km"],
@@ -288,14 +289,16 @@ def snapshot(service, now=None):
     ]
     if sum(t.get("returned", False) for t in entries) >= 2:
         suggestions.append("有多份退回记录待处理，请复查共同缺项、规则是否清楚以及系统支持是否足够。")
+    mining = knowledge_mining.status(service.home)
     return dict(
         entries=entries,
         cases=casework.snapshot(db,scope,now),
+        growth=learning.summary(service, owner, methods, tips, catalog_by_id, mining),
         methods=methods,
         tips=tips,
         suggestions=suggestions,
         held=service.held(),
-        settings=personal.settings(service),
+        settings=personal.settings(service, mining=mining),
         datasets=desk_inputs.catalog(db,scope),
         discovery=discovery.grants(db,scope),
         sync=desk_flow.stamp((ks.get("last_ok_ms") or 0) / 1000),
@@ -640,6 +643,11 @@ def _apply(service, db, body, owner, chat, scope, mid, now):
             db.execute("""INSERT OR REPLACE INTO desk_effect VALUES(?,?,?,?,?,?,?)""",
                        (task["id"], task["attempts"], scope, "verified" if op=="效果已核实" else "pending",
                         prior["objective"] if prior else val, val if prior else "", now))
+            if op == "效果已核实":
+                from . import learning
+                if learning.capture_allowed(prior["objective"], val, task["title"], task.get("card")):
+                    learning.propose(db, scope, "effect", learning.methods(prior["objective"]+" "+val),
+                                     now, card=no, attempt=task["attempts"])
             return reply("已记录本人复验结论。" if op=="效果已核实" else "效果待验证，保留在收件箱。")
         if op == "revise":
             if item.get("input") and item["input"]["kind"] != "limit":
@@ -672,6 +680,11 @@ def _apply(service, db, body, owner, chat, scope, mid, now):
             raise ValueError(result)
         return reply(result)
     if key[0] == "E":
+        if op == "confirmKM":
+            if item["state"] != "draft":
+                raise ValueError("请重新核对当前版本。")
+            command("确认经验", key)
+            return reply(desk_flow.queue_method(db, scope, no, service.home, now))
         if op == "km":
             return reply(desk_flow.queue_method(db, scope, no, service.home, now))
         if op in ("确认经验", "停用经验", "纠正经验", "经验反馈"):

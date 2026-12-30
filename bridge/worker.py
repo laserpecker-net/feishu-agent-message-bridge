@@ -758,6 +758,8 @@ class Worker:
             self.store.connection.execute(
                 'INSERT INTO desk_result VALUES(?,?,?,?)',
                 (task_id, record['attempt'], (record.get('answer') or record.get('message') or '').strip(), self.now()))
+            from . import learning
+            learning.work_result(self.store.connection, task, record, self.now())
             return {'dm_sent': False, 'local': True}
         state, kind = record.get('state'), record.get('kind')
         handoff = self._handoff(record)

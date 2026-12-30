@@ -200,6 +200,13 @@ def wake(service, now):
 
 
 def suggest(db, scope, task, card, verdict, note, now):
+    from . import learning
+    prompt = task.get("card") or task["title"]
+    if not learning.capture_allowed(prompt, task["title"], note):
+        return
+    if verdict == "accepted":
+        learning.propose(db, scope, "accept", learning.methods(prompt), now,
+                         card=card, attempt=task["attempts"])
     topic = experience.infer_topic(task.get("card") or task["title"])
     if not topic:
         topic = desk.short_text(task["title"], 36)
@@ -220,6 +227,9 @@ def suggest(db, scope, task, card, verdict, note, now):
             if any(str(x.get("path", "")).lower().endswith((".csv", ".xlsx")) for x in task["artifacts"])
             else "产物名称、内容和交付清单。"
         )
+    elif topic and experience.infer_topic(prompt):
+        reason = "本人已验收的文字交付"
+        body = "交付前逐项核对时间范围、数据来源和统计口径。把已核实的结论与待验证项分开，列明复验条件。"
     else:
         return
     if db.execute(
@@ -246,12 +256,21 @@ def queue_method(db, scope, number, home, now):
     row = db.execute(
         "SELECT * FROM desk_method WHERE id=? AND scope=? AND state='active'", (number, scope)
     ).fetchone()
-    if not row:
-        raise ValueError("只可提交本人生效中的经验。")
-    db.execute(
+    if not row or experience.needs_review(db, number):
+        raise ValueError("只可提交本人生效且无需复核的经验。")
+    from .knowledge_miner import filter_hits
+    if filter_hits(row["topic"] + "\n" + row["body"]):
+        raise ValueError("可能含敏感信息，请先纠正做法并脱敏。")
+    changed = db.execute(
         """INSERT INTO desk_km VALUES(?,'queued',?,?) ON CONFLICT(method) DO UPDATE
-        SET state='queued',changed=excluded.changed WHERE desk_km.state='cancelled'""", (number, "desk:" + uuid.uuid4().hex, now)
-    )
+        SET state='queued',changed=excluded.changed WHERE desk_km.state='cancelled'""",
+        (number, "desk:" + uuid.uuid4().hex, now)
+    ).rowcount
+    if changed:
+        db.execute(
+            """INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            ("desk_km_binding:%d" % number, json.dumps(knowledge_mining.binding(cfg)))
+        )
     return "请在工作经验中查看 KM 处理状态。审核前不会作为 KM 条目使用。"
 
 
@@ -274,7 +293,8 @@ def sync_one(service, now):
         ).fetchone()
         if not row:
             return
-        if row["state"] != "active":
+        if (row["state"] != "active" or experience.needs_review(db, row["id"])
+                or service.store.meta("desk_km_binding:%d" % row["id"]) != knowledge_mining.binding(cfg)):
             db.execute(
                 "UPDATE desk_km SET state='cancelled', changed=? WHERE method=?", (now, row["id"])
             )
@@ -288,25 +308,30 @@ def sync_one(service, now):
             kind="lesson",
             expose="know",
             created_ms=int(now * 1000),
-        )
+        ),
+        min_score=None,  # The owner reviewed this exact method. Automated scoring is separate.
     )
+    if not item:
+        with service.store._transaction() as db:
+            experience.cancel_upload(db, row["id"], now)
+        return
     item.update(client_ref=row["ref"], source={"origin": "personal_desk", "created_ms": int(now * 1000)})
-    if not personal.permits(service.home, "submit", owner):
+    if (service.held() or identity(service)[2] != scope or knowledge_sync.read_config(service.home) != cfg
+            or not personal.permits(service.home, "submit", owner)
+            or not db.execute("SELECT 1 FROM desk_km WHERE method=? AND state='retry' AND ref=?",
+                              (row["id"],row["ref"])).fetchone()):
         return
     result = knowledge_sync._request(cfg, "POST", "/v1/report", {"items": [item]})
     if not result.get("ok"):
         return result
-    body = result.get("body") or {}
-    for bucket, state in (("rejected", "rejected"), ("accepted", "submitted")):
-        if any(
-            isinstance(r, dict) and r.get("client_ref") == row["ref"] for r in body.get(bucket) or []
-        ):
-            with service.store._transaction() as db:
-                db.execute(
-                    "UPDATE desk_km SET state=?,changed=? WHERE method=?", (state, now, row["id"])
-                )
-            return
-    return {"ok": False, "error": "KM 暂无对应回执"}
+    accepted, rejected = knowledge_mining.receipts(result.get("body"), {row["ref"]})
+    if not accepted and not rejected:
+        return {"ok": False, "error": "KM 暂无对应回执"}
+    with service.store._transaction() as db:
+        db.execute(
+            "UPDATE desk_km SET state=?,changed=? WHERE method=? AND ref=?",
+            ("submitted" if accepted else "rejected", now, row["id"], row["ref"])
+        )
 
 
 def check_table(raw):

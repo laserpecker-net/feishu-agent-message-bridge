@@ -123,7 +123,9 @@ def test_tick_runs_miner_and_uploads_candidates(tmp_path, console, monkeypatch):
     def fake_tick(home_arg, **kwargs):
         calls['home'] = home_arg
         calls['kwargs'] = kwargs
-        kwargs['on_candidates']([candidate()], {'state': 'ok', 'candidates': 1})
+        stats = {'state': 'ok', 'candidates': 1}
+        kwargs['before_advance']([candidate()], stats)
+        kwargs['on_candidates']([candidate()], stats)
 
     monkeypatch.setattr(knowledge_mining.knowledge_miner, 'tick', fake_tick)
     notes = []

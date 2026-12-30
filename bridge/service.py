@@ -1414,7 +1414,7 @@ class Service:
         """独立单线程串行处理同步、链接和挖掘。慢请求期间不累积下一轮，也不占用采集线程。"""
         from . import knowledge_sync, knowledge_tasks, knowledge_mining, desk_flow
         stages = (('knowledge_sync', knowledge_sync.sync_once), ('knowledge_tasks', knowledge_tasks.run_once),
-                  ('knowledge_mining', knowledge_mining.tick),
+                  ('knowledge_mining', lambda home: knowledge_mining.service_tick(self)),
                   ('desk_km', lambda home: desk_flow.sync_one(self, time.time())))
         while not self.stop.is_set():
             if not self.authenticated.is_set() or self.held():

@@ -97,7 +97,7 @@ async function caseRun(op,key){
    ${review}${i.draftState==='failed'?'<p>拟答结果未核实，请核对授权和原消息，重试可能再次计费。</p>'+(d.calls<caseData().limit?b('确认重新拟答','case:retry'):''):''}
    ${i.mode==='draft'?'<p><small>已申请拟答 '+d.calls+' / '+caseData().limit+' 次，达到上限后仅提醒。附件需要本人查看。</small></p>':''}
    ${i.count||i.due?b('本轮已看过','case:seen'):''}
-   <div class="caseRow">${i.mode!=='external'?b('交给本机 DSH 执行','case:work','main'):''}${b('安排复验','case:schedule')}${b('暂停','case:pause')}${b('结束跟进','case:close')}</div>`:
+   <div class="caseRow">${i.mode!=='external'?b('交给本机 DSH 执行','case:work','main'):b('从 DSH 会话提炼','learn:dsh')}${b('安排复验','case:schedule')}${b('暂停','case:pause')}${b('结束跟进','case:close')}</div>`:
    i.state!=='closed'?b('确认从现在重新跟进 7 天（不重置次数）','case:resume'):''}
    ${b('解除关联','case:remove','link')}`)
  }
