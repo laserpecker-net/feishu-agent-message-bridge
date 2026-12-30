@@ -27,7 +27,7 @@ DM_LIMIT = help_module.MAX_CHARS
 ROLE_OFFLOAD_LINE = '这件事得派给干活端，我这就派／要我发卡给你批吗？'
 
 BLOCKED_KINDS = frozenset(('lock_conflict', 'credential_missing', 'cli_unavailable',
-                          'workdir', 'policy_violation', 'stalled', 'incomplete'))
+                          'workdir', 'policy_violation', 'tool_unverified', 'stalled', 'incomplete'))
 
 #: 每种结局**一句话**：主语是"这件活"，不是"系统"。键与 ``WorkResult.kind`` 一致。
 KIND_LINES = {
@@ -42,6 +42,7 @@ KIND_LINES = {
     'credential_missing': '我这边的登录好像过期了',
     'cli_unavailable': '我这边工具起不来',
     'workdir': '这个活的工作目录开不出来',
+    'tool_unverified': '工具调用记录不完整，已停止，执行结果待核对',
     'policy_violation': '有个动作被沙箱规则拦了，活没干下去',
     'error': '干到一半出错了',
 }
@@ -54,8 +55,8 @@ QUESTIONS = {
     'cli_unavailable': '把工具修好之后，回我「重试」，我再试一次。',
     'workdir': '把挡着的东西挪开之后，回我「重试」，我再试一次。',
     'stalled': '这多半是它自己卡住了（不是活太大）；回我「重试」，我再试一次。',
-    'policy_violation': '要我做的那件事里有一步被沙箱规矩拦住了；'
-                        '你确认要我放行这一步的话，回我「重试」，我按新的做法再试一次。',
+    'tool_unverified': '请先核对是否已有部分产物。可把长内容拆成小段，或要求只给文字结论后重试。无需增加权限。',
+    'policy_violation': '请改用允许的操作后重试。重试仍受原有权限限制。',
 }
 
 

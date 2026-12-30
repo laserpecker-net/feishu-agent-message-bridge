@@ -1,5 +1,7 @@
 """Bundled, offline UI of the private workspace."""
 
+from . import case_view
+
 HTML = r'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>飞书助理工作台</title><link rel="stylesheet" href="/style.css"><script defer src="/ui.js"></script></head>
 <body><header id="top"></header><div role="alert" id="error"></div><main id="app">正在连接本机助理…</main><div id="overlay"></div><div id="msg" role="status"></div></body></html>'''
@@ -628,8 +630,8 @@ function detail(t){
 }
 function inbox(){
  const n=groups.map((_,j)=>state.entries.filter(t=>t.group===j).length)
- const buttons=b('记跟进','ask:follow','ghost','time')+b('交代新任务','ask:new','main','plus')
- const top=heading(n[0]?`有 ${n[0]} 件事等你处理`:'目前没有需要你处理的事',`${n[1]} 件跟进中　·　${n[2]} 件已完成　·　${n[3]} 件已取消${n[4]?'　·　'+n[4]+' 件已处理':''}`,buttons)
+ const buttons=b('跟进飞书','case:new','ghost','tray')+b('记跟进','ask:follow','ghost','time')+b('交代新任务','ask:new','main','plus')
+ const top=heading(n[0]?`有 ${n[0]} 件事等你处理`:'目前没有需要你处理的事',`${n[1]} 件跟进中　·　${n[2]} 件已完成　·　${n[3]} 件已取消${n[4]?'　·　'+n[4]+' 件已处理':''}`,buttons)+casePanel()
  if(!state.entries.length)return top+'<div class="pane empty">从「交代新任务」开始，或在飞书本人私聊中交代一件事。</div>'
  if(view==='board'&&!opened)return top+`<div class="board">${groups.map((g,n)=>n===4&&!group(n).length?'':`<section class="lane"><div class="row"><b>${g}</b><span class="badge s${n}">${group(n).length}</span></div>${group(n).map(t=>`<button data-do="open:${t.key}" class="ticket pane"><div class="flex">${ico(t)}<strong>${esc(titleOf(t))}</strong></div><small>${esc(sourceOf(t))}</small><p>${esc(t.handled?'已收起，可恢复跟进':t.summary.slice(0,62))}</p><div class="row">${badge(t)}<small>${esc(t.time)}</small></div></button>`).join('')||'<div class="empty">暂无事项</div>'}</section>`).join('')}</div>`
  if(view==='board')return top+`<div class="pane">${b('返回看板','back','link','left')+detail(current())}</div>`
@@ -746,6 +748,10 @@ async function submit(op,item,request,form,skipLookup=false){
  if(op==='draft')return
  const fields=item?{key:item.key,version:item.version}:{}
  let text=form.get('text')||''
+ if(!skipLookup&&(op==='talk'||op==='new')&&text.trim()){
+  const {intentPattern,cancelPattern}=caseData()
+  if(intentPattern&&new RegExp(intentPattern).test(text)&&!new RegExp(cancelPattern).test(text))return startCase(text)
+ }
  if(op==='new'&&!skipLookup&&text.trim()){
   const previous=popup,d=await api('places',{op:'info'}),keys=d.sources.filter(s=>s.suggest).map(s=>s.key)
   if(popup!==previous||document.hidden)return
@@ -787,6 +793,7 @@ async function file(index,preview){
 }
 async function run(action){
  const [op,v,k]=action.split(':')
+ if(op==='case')return caseRun(v,k)
  if(op==='suggestSource'){
   const d=popup.d,s=d.sources[v]
   popup={op:'placeConfirm',d,kind:'add',changes:{op:'suggest',key:s.key,enable:s.suggest?'no':'yes'}}
@@ -964,15 +971,18 @@ document.addEventListener('submit',e=>{
   if(input.value===form.get('text'))input.value=''
  })
 })
+''' + case_view.JS + r'''
 refresh(true)
 setInterval(async()=>{
  if(document.hidden||busy)return
  return refresh()
 },8000)
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden){if(['excerpt','excerptJob','browse','lookupSources','connections'].includes(popup?.op))hide();clearSources();paintSources()}
+ if(document.hidden){if(['case','excerpt','excerptJob','browse','lookupSources','connections'].includes(popup?.op))hide();clearSources();paintSources()}
  else if(!busy)refresh()
 })
-window.addEventListener('pagehide',()=>{clearSources();paintSources()})
+window.addEventListener('pagehide',()=>{if(popup?.op==='case')hide();clearSources();paintSources()})
 
 '''
+
+CSS += case_view.CSS

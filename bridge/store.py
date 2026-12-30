@@ -598,6 +598,34 @@ class Store:
                     card_no INTEGER NOT NULL UNIQUE
                 );
                 -- 本机私聊工作记录。只附加独立的表，旧版可继续使用原账本。
+                CREATE TABLE IF NOT EXISTS desk_case_intent (
+                    scope TEXT PRIMARY KEY, words TEXT NOT NULL, expires REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS desk_case (
+                    id TEXT PRIMARY KEY, scope TEXT NOT NULL, chat TEXT NOT NULL,
+                    peer TEXT NOT NULL, anchor TEXT NOT NULL,
+                    objective TEXT NOT NULL, keyword TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('watch','external','draft')),
+                    binding TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('active','paused','expired','closed')),
+                    created REAL NOT NULL,
+                    expires REAL NOT NULL, cursor_ms INTEGER NOT NULL, next_scan REAL NOT NULL,
+                    last_ok REAL, problem TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1,
+                    draft TEXT NOT NULL DEFAULT '', draft_state TEXT NOT NULL DEFAULT '',
+                    outcome TEXT NOT NULL DEFAULT '', due REAL, calls INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(scope,chat,anchor)
+                );
+                CREATE INDEX IF NOT EXISTS desk_case_due ON desk_case(scope,state,next_scan);
+                CREATE TABLE IF NOT EXISTS desk_case_event (
+                    scope TEXT NOT NULL, chat TEXT NOT NULL, mid TEXT NOT NULL,
+                    related TEXT REFERENCES desk_case(id) ON DELETE CASCADE,
+                    at_ms INTEGER NOT NULL, fingerprint TEXT NOT NULL, kind TEXT NOT NULL,
+                    status TEXT NOT NULL, PRIMARY KEY(scope,chat,mid)
+                );
+                CREATE INDEX IF NOT EXISTS desk_case_events ON desk_case_event(related,at_ms);
+                CREATE TABLE IF NOT EXISTS desk_case_work (
+                    task TEXT PRIMARY KEY REFERENCES desk_local(task_id),
+                    related TEXT NOT NULL REFERENCES desk_case(id) ON DELETE CASCADE,
+                    revision INTEGER NOT NULL, UNIQUE(related,revision)
+                );
                 CREATE TABLE IF NOT EXISTS desk_follow (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
                     title TEXT NOT NULL, due TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',

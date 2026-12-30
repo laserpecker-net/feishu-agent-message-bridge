@@ -293,6 +293,10 @@ def save(service, request):
                 policy[key] = on
                 if key == 'receive' and not on:
                     cfg['sending_enabled'] = False
+                if key in ('receive', 'execute') and not on:
+                    with service.store._transaction() as db:
+                        db.execute("""UPDATE desk_case SET state='paused',revision=revision+1,draft='',draft_state=''
+                                      WHERE scope=? AND state='active' AND (?='receive' OR mode='draft')""", (scope,key))
                 if key == 'submit' and not on:
                     with service.store._transaction() as db:
                         db.execute("""UPDATE desk_km SET state='cancelled' WHERE state IN ('queued','retry')

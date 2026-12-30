@@ -104,6 +104,19 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIn('pytest -q > /tmp/x.log', result.text, '要能看出是哪次调用被拦')
         self.assertIsNotNone(result.handoff)
 
+    def test_unverifiable_event_stops_without_inviting_more_access(self):
+        from bridge import report
+        self.fake_cli(self.session() + self.emit(
+            {'type':'tool_call','callId':'c1','tool':'write','input':{'text':'untrusted'},'truncated':True}))
+        result = self.run_work()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.kind, 'tool_unverified')
+        self.assertIn(result.kind,report.BLOCKED_KINDS)
+        self.assertIn('记录不完整',result.text)
+        self.assertNotIn('untrusted',result.text)
+        self.assertIn('无需增加权限',report.QUESTIONS[result.kind])
+        self.assertNotIn('放行',report.QUESTIONS['policy_violation'])
+
     def test_the_worker_may_redirect_output_but_still_not_delete(self):
         # 干活端放行的只有"截断型重定向"这一条规则；破坏性命令照旧拦。
         self.fake_cli(self.session() + self.emit(
@@ -573,7 +586,8 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(module.AGENT_TIMEOUT_SECONDS, workbench.CONSUMER_TIMEOUT_SECONDS)
         self.assertEqual(module.MAX_OUTPUT_BYTES, workbench.DEFAULT_MAX_OUTPUT_BYTES)
         self.assertIn('incomplete', workbench.RESULT_KINDS)
-        self.assertEqual(len(set(workbench.RESULT_KINDS)), 11)
+        self.assertIn('tool_unverified', workbench.RESULT_KINDS)
+        self.assertEqual(len(set(workbench.RESULT_KINDS)), len(workbench.RESULT_KINDS))
 
     # -- 15 产物清单 --------------------------------------------------------
     def test_artifacts_are_reported_relative_to_the_space_with_sizes(self):

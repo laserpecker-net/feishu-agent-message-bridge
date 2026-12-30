@@ -19,6 +19,7 @@ def snapshot(service, now=None):
     owner, chat, scope = desk_flow.identity(service)
     store = service.store
     db = store.connection
+    from . import casework
     entries = []
     topics = Counter()
     catalog_by_id = {r["id"]: r for r in knowledge.catalog(service.home, owner)[0]}
@@ -289,6 +290,7 @@ def snapshot(service, now=None):
         suggestions.append("有多份退回记录待处理，请复查共同缺项、规则是否清楚以及系统支持是否足够。")
     return dict(
         entries=entries,
+        cases=casework.snapshot(db,scope,now),
         methods=methods,
         tips=tips,
         suggestions=suggestions,

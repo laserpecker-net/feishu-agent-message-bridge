@@ -316,7 +316,7 @@ class UserIdentity(Identity):
     def p2p_chats(self):
         """列当前账号的一对一会话（`--types p2p`）。
 
-        只有一个用途：认出"自己跟自己"那个会话（`p2p_target_id` 等于本人 open_id）。
+        供自聊识别和本人工作台选择内部同事。读取正文必须另外指定单个已选会话。
         别拿它当入参去搜消息——搜索只接受明确给出的 `chat_id`，私聊不会被批量卷进来。
         """
         rows, token, seen = [], None, set()

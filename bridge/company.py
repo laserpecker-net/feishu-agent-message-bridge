@@ -147,6 +147,21 @@ def _call(channel, endpoint, payload, timeout):
         conn.close()
 
 
+def text_reply(channel, messages, timeout):
+    """Validated, text-only response. Callers own their purpose-specific authorization."""
+    data = _call(channel, '/chat/completions', dict(model=channel.model, messages=messages,
+                                                  stream=False, temperature=0), timeout)
+    try:
+        if 'model' in data and data['model'] not in channel.models:
+            raise ValueError('模型响应与公司批准目录不一致，已停用本次结果。')
+        answer = data['choices'][0]['message']['content']
+        if not isinstance(answer, str) or not answer.strip():
+            raise KeyError
+    except (KeyError, IndexError, TypeError):
+        raise ValueError('公司模型未返回有效内容。') from None
+    return answer
+
+
 def complete(home, purpose, messages, timeout=60):
     cfg = personal.config(home)
     channel = ready(cfg)
@@ -154,16 +169,7 @@ def complete(home, purpose, messages, timeout=60):
         raise ValueError('知识提炼尚未授权或同步已暂停。')
     ok = False
     try:
-        data = _call(channel, '/chat/completions', dict(model=channel.model, messages=messages,
-                                                      stream=False, temperature=0), timeout)
-        try:
-            if 'model' in data and data['model'] not in channel.models:
-                raise ValueError('模型响应与公司批准目录不一致，已停用本次结果。')
-            answer = data['choices'][0]['message']['content']
-            if not isinstance(answer, str) or not answer.strip():
-                raise KeyError
-        except (KeyError, IndexError, TypeError):
-            raise ValueError('公司模型未返回有效内容。') from None
+        answer = text_reply(channel, messages, timeout)
         if not permitted(home, purpose) or cfg != personal.config(home):
             raise ValueError('提炼权限已变化，已放弃本次结果。')
         ok = True

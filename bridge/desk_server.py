@@ -76,7 +76,12 @@ class Handler(BaseHTTPRequestHandler):
             if scope != self.server.scope:
                 raise ValueError("本人会话已变化，请重新启动工作台。")
             op = data["action"]
-            if op == "sources":
+            if op == "case":
+                from . import casework
+                result = casework.handle(service, data)
+                if (owner,chat,scope) != desk_flow.identity(service):
+                    raise ValueError("账号已改变，请重新打开。")
+            elif op == "sources":
                 result = desk_origin.read(service, data.get("keys", "").split(","))
             elif op == "places":
                 from . import places
@@ -209,4 +214,8 @@ def start(service):
     thread = threading.Thread(target=serve, name="personal-workspace", daemon=True)
     service.threads.append(thread)
     thread.start()
+    from . import casework
+    watcher = threading.Thread(target=casework.run, args=(service,), name="private-casework", daemon=True)
+    service.threads.append(watcher)
+    watcher.start()
     return srv

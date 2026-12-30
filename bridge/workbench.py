@@ -193,7 +193,7 @@ WORKBENCH_KINDS = ('dsh-web', 'dsh-desktop')
 LAUNCH_MODES = ('direct', 'cmd-interop')
 
 #: done 之外都必须带交接包。
-RESULT_KINDS = ('done', 'incomplete', 'lock_conflict', 'timeout', 'stalled', 'no_final', 'policy_violation',
+RESULT_KINDS = ('done', 'incomplete', 'lock_conflict', 'timeout', 'stalled', 'no_final', 'policy_violation', 'tool_unverified',
                 'workdir',
                 'credential_missing', 'cli_unavailable', 'error')
 
@@ -1611,6 +1611,8 @@ class Workbench:
         evidence = self._error_evidence(events, work_dir)
         tail = self._stderr_tail(work_dir) + ' ' + evidence
         if isinstance(error, PolicyViolation):
+            if error.reason == 'TruncatedToolCall':
+                return 'tool_unverified'
             return 'policy_violation'
         if LOCK_CONFLICT_MARKER in tail or LOCK_CONFLICT_MARKER in message:
             return 'lock_conflict'
@@ -1676,6 +1678,9 @@ class Workbench:
             # 退出码是"机器睡过去"和"代码崩了"的唯一切口，有就带上。
             code = getattr(self, '_last_exit_code', None)
             return texts['no_final'] + (('（进程退出码 %s）' % code) if code else '')
+        if kind == 'tool_unverified':
+            from . import report
+            return report.line_for(kind)
         if kind == 'policy_violation':
             violation = error if isinstance(error, PolicyViolation) else None
             if violation is not None:

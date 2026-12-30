@@ -267,18 +267,19 @@ def build_prompt(requirement, hints, *, space):
     requirement 必须是**卡片正文**（主人批准的那张卡），不是群里的来源消息——
     来源消息可能是几分钟前毫不相干的一句话，2026-11-19 真机就因此让模型去干了另一件活。
     """
-    lines = ['你在一件独立的工作目录里干活：产物写在这个目录里，做完就结束。', '',
+    lines = ['你在独立工作目录里完成任务。按要求给出文字结论或交付文件产物。', '',
              '## 要干的事', requirement.strip() or '（没有留下原话，按标题理解）']
     extras = [str(item).strip() for item in (hints or []) if str(item).strip()]
     if extras:
         lines += ['', '## 主人批这件活时补充的话'] + ['- %s' % item for item in extras]
     lines += ['', '## 干活的地方',
               '- 工作目录（就是你当前所在的目录）：`%s`' % space,
-              '- 要交付的东西都写在这个目录里；外面不要碰', '',
+              '- 只有任务明确要求文件时才写进这个目录。不要访问目录外的文件。', '',
               '## 边界（这几条比「做得漂亮」更重要）']
     lines += ['- %s' % item for item in PROMPT_CONSTRAINTS]
     lines += ['', '## 收尾要求',
-              '- 纯文本和 CSV 文件直接用文件工具写入并回读核对，避免运行无关命令。附件由系统负责排队，不能声称对方已收到。',
+              '- 分析、步骤、建议等优先直接用文字回答。已有足够信息时不要调用工具。',
+              '- 要求文件时，小段写入，单次工具输入控制在两千字符内，完成后回读核对。不能声称对方已收到。',
               '- 只输出给用户的简短结论、业务数字和核对结果。用相对文件名，省去本机路径、命令和日志。',
               '- 需要交付文件时，每个必需文件在结论前单列一行「[交付文件] 相对路径」，不加引号或反引号。',
               '- 缺资料、受阻或未完成时，首行必须以「[未完成]」开头，接着说明缺什么和下一步。']
@@ -846,6 +847,8 @@ class Worker:
                             places.material(self.store.connection,scope,self.home,task_id)
                             if record.get('dataset'):
                                 desk_inputs.read_grant(self.store.connection,scope,record['dataset'])
+                            from . import casework
+                            casework.review_task(self.store.connection,task,record,self.now())
                         except ValueError as exc:
                             record.update(state='blocked', kind='permission',answer='',artifacts=[],
                                           message=str(exc),question='请先核对本人和数据授权。')

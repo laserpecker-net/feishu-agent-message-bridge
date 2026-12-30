@@ -38,11 +38,17 @@ def lookup_term(text):
         return term
 
 
+CASE_INTENT = r"(?:盯着|关注|跟进|盯一下|留意).{0,36}(?:的消息|的回复|飞书私聊|飞书消息|的来信)"
+CASE_CANCEL = r"不必|不要|无需|暂停|停止|别再|取消|不用|不再|别盯"
+
+
 def classify(text):
     text = text.strip()
     if not text or len(text) > 500:
         return
     s = text.rstrip("。.！!？? ").strip()
+    if re.search(CASE_INTENT, s) and not re.search(CASE_CANCEL, s):
+        return ["飞书跟进", s]
     if re.fullmatch(
         r"(?:今天|现在|我|还有|今天我|目前|帮我看看今天|今天还有|目前还有)?(?:有什么|有哪些|哪些|有什么事|哪些事|什么事|什么|有啥|有哪几件事|有啥事)?(?:事情|事|任务)?(?:等我决定|需要我(?:处理|确认|关注|决定|跟进|做)|待办|要处理|要我处理|要我做|要跟进)(?:的事|的事情|的任务|吗|呢)?",
         s,
@@ -265,6 +271,9 @@ def execute(
         return desk.respond(store, db, home, owner, chat, (op, arg), mid, now, created)
 
     action = plan[0]
+    if action == "飞书跟进":
+        db.execute("INSERT OR REPLACE INTO desk_case_intent VALUES(?,?,?)", (scope,plan[1][:320],now+86400))
+        return "已在本机收件箱准备跟进。请点「跟进飞书」选中同事和原始需求，确认前不会读取对方消息或派活。"
     pending = db.execute(
         "SELECT plan FROM desk_dialog WHERE scope=? AND expires>?", (scope, now)
     ).fetchone()
