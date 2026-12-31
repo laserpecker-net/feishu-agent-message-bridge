@@ -87,6 +87,15 @@ def read(service, keys):
             if current.get(key) == row:
                 item = _view(row, by_id.get(row["origin_mid"]))
                 if item:
+                    evidence = service.store.connection.execute("""
+                        SELECT kind,evidence FROM task_evidence WHERE task_id=? AND attempt=?""",
+                        (row["id"],row["attempts"])).fetchone()
+                    if evidence and not item["edited"]:
+                        item["result"] = evidence["evidence"][:6000]
+                        if evidence["kind"] != "manual":
+                            current_task = service.store.get_task(row["id"])
+                            item["files"] = [str(x.get("path") or "")[:160]
+                                             for x in current_task["artifacts"] if isinstance(x,dict)]
                     answer[key] = item
         return answer
     except Exception:

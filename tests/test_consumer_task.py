@@ -294,7 +294,8 @@ class CardDraftTests(unittest.TestCase):
 
     def test_a_drafted_card_is_announced_in_the_receipt(self):
         self.run_process(json.dumps({'answer': '这活得你点头。', 'task_card': self.CARD}))
-        self.assertIn('任务卡已发你私聊', self.receipt)
+        self.assertIn('已登记', self.receipt)
+        self.assertNotIn('私聊', self.receipt)
 
     def test_a_failed_draft_does_not_lose_the_answer(self):
         bridge = FakeBridge()

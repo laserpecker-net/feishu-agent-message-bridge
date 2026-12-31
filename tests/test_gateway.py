@@ -74,6 +74,18 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(body['pending_approval'], 1)
         self.assertEqual(body['tasks'][0]['title'], '第二件事')
 
+    def test_revocation_prevents_dispatch_even_with_owner_message(self):
+        from bridge import personal
+        task = self.draft()
+        self.owner_message('om_win')
+        (self.home / 'config.json').write_text(json.dumps(dict(
+            target_open_id='ou_owner', **{personal.KEY:dict(owner="ou_owner",execute=False)})))
+        status, _ = self.call('POST', '/v1/tasks/%s/approve' % task['id'],
+                              {'mid':'om_win','kind':'quoted','body':'做'})
+        self.assertEqual(status,403)
+        self.assertEqual(self.store.get_task(task['id'])['state'],'open')
+        self.assertIsNone(self.store.connection.execute("SELECT 1 FROM events WHERE kind='work'").fetchone())
+
     def test_gateway_approve_matches_the_cli_state_machine(self):
         """G1：网关与 CLI 调同一个 store 方法——同一份账、同一组前置条件、同一个结果。"""
         task = self.draft()

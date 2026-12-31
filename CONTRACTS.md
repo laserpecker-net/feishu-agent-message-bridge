@@ -270,7 +270,7 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 
 **唯一原则**：不能谁提的活都直接做，做不做由本人拍板。所以账本里 `state=open` 的意思是"**卡在等批**"，不是"等着做"。
 
-起草（模型 → 桥）：答复 JSON 里给 `task_card`，键固定 `{"summary","needs","why_me","steps","touches","done_when"}`（`needs` 可空数组；五段正文缺一段就不成立；`steps` ≤5、`touches` ≤3）。`needs` 只写这活需要的能力（`local-files/tests/docs/report/code` 或边界外标签），**必须原样穿过 `consumer_safety` 到达账本**——2026-12-17 走查发现 `normalize_task_card` 曾把它整段丢掉，导致所有任务卡都落成 `owner`（worker 永远领不到自动活），同时 `direct_work` 的 `production/browser` 等边界外标签被丢掉后反而派给 worker。模型把 `needs` 写在对象外层（`{"task_card":{…},"needs":[…]}`）也容忍并入。运行时先 `consumer_safety.normalize_task_card()` 校验形状（坏形状记进 `dropped`，回执里明说"卡片没起草"，绝不静默丢），再 `feishu-bridge task draft --chat … --origin-mid … --question-event …` 由 `bridge/approval.render_card()` 渲染成私聊卡片（六段人话结构、三处标签与「👉 回做/不做」那句由代码写死、禁用系统词出现即退回重写；≤800 字，逐行截断标 `（已截断）`，步骤编号 ①②③ 由代码加）——格式与词表的唯一定义在 `bridge/approval.py`。台账里已有 open 卡时不再起草；同一条来源消息重放时 `task draft` 返回 `duplicate`，不再叠第二张卡。
+起草（模型 → 桥）：答复 JSON 里给 `task_card`，键固定 `{"summary","needs","why_me","steps","touches","done_when"}`（`needs` 可空数组；五段正文缺一段就不成立；`steps` ≤5、`touches` ≤3）。`needs` 只写这活需要的能力（`local-files/tests/docs/report/code` 或边界外标签），**必须原样穿过 `consumer_safety` 到达账本**——2026-12-17 走查发现 `normalize_task_card` 曾把它整段丢掉，导致所有任务卡都落成 `owner`（worker 永远领不到自动活），同时 `direct_work` 的 `production/browser` 等边界外标签被丢掉后反而派给 worker。模型把 `needs` 写在对象外层（`{"task_card":{…},"needs":[…]}`）也容忍并入。运行时先 `consumer_safety.normalize_task_card()` 校验形状（坏形状记进 `dropped`，回执里明说"卡片没起草"，绝不静默丢），再 `feishu-bridge task draft --chat … --origin-mid … --question-event …` 由 `bridge/approval.render_card()` 渲染成私聊卡片（六段人话结构、三处标签与「👉 回做/不做」那句由代码写死、禁用系统词出现即退回重写；≤800 字，逐行截断标 `（已截断）`，步骤编号 ①②③ 由代码加）——格式与词表的唯一定义在 `bridge/approval.py`。台账里已有 open 卡时不再起草；同一条来源消息重放时 `task draft` 返回 `duplicate`，不再叠第二张卡。通知被限额或发送未确认时保留待批，审批卡不重复登记为补问。
 
 批准（三态，唯一实现在 `bridge/approval.py`）：
 - **判**：`judge(text, sender_id, owner_id, chat_type, quoted_mid, card_mid, pending_count, sender_is_app)`。必须是**本人**、必须在**私聊**、机器人自己发的回复永远不算批准；空/读不懂 → `ask_again`（rc 4，回一句"要批就说做"）。
@@ -293,12 +293,12 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 - **三态**：拒绝词优先于批准词、按**第一次出现**判定（「做，但不要动生产」= 批准）。决定词里的单字（做/干/批/准/行/办/好）只在**词边界**上算，所以「再运行测试」不是「行」；否定形式（不批/不可以/不行/驳回）进拒绝词表。
 
 - **追问**：空答复 → "这条我没读出内容…"；含字但无决定词 → "这句我没看出你要不要做…回『做』或『不做』"。两种都**不改状态、不写 hints**。含糊答复的追问**同一张卡十分钟内只发一次**（`approval.ASK_AGAIN_THROTTLE_SECONDS`）：窗口内第二次含糊答复交回正常分流，不连追两条。
-- **落账**：`approve_task` → `running`，把主人原话整段追加进 `hints`（`{text,at,mid}`），同一条 `approval_mid` 重放幂等；`reject_task` → `cancelled`。改完 `announce()` 回群一句（挂在 `origin_mid` 下）：`bridge-task-<id>-approve|reject|expired` 做幂等键。**批准回执按 `needs` 分两档**（2026-12-21）：worker 组说“我按卡上的步骤去办”；owner 组说“这活超出自动干活端，留给你本人/DSH 面板接手”，不再承诺自动执行——`external-system/production/...` 卡即使正确批准也不会进 `dsh-worker`。
-- **过期**：`CARD_TTL_SECONDS=1800`，心跳每拍 `approval.expire_cards()` → `cancelled` + note `card_expired：…` + 群里说一句"作废了"。被 `recover_tasks` 重开的卡（`attempts>0` 且无 `approval_mid`）从重开时刻（`updated_at`）起算等待期，不按最初 `created_at` 立刻过期；作废时一并关掉遗留 work 事件。`blocked→running` 仍然允许（那是"回答完问题接着做"，不是审批）。
+- **落账**：`approve_task` → `running`，把主人原话整段追加进 `hints`（`{text,at,mid}`），同一条 `approval_mid` 重放幂等；`reject_task` → `cancelled`。群请求的审批记录和结果仅供本人核对，详见[统一任务与提醒](docs/统一任务与提醒.md)。
+- **过期**：`CARD_TTL_SECONDS=1800`，心跳每拍 `approval.expire_cards()` → `cancelled` + note `card_expired：…`。被 `recover_tasks` 重开的卡（`attempts>0` 且无 `approval_mid`）从重开时刻（`updated_at`）起算等待期，不按最初 `created_at` 立刻过期；作废时一并关掉遗留 work 事件。`blocked→running` 仍然允许（那是"回答完问题接着做"，不是审批）。
 
 可见性：`status.json` 的 `pending_approval={count,oldest_seconds}`；`task list` 的 `waiting` 字段给出"等了多久"。
 
-三个调用方，一个状态机：私聊答复（`Service.try_task_approval`，details 里先于教材分流）、CLI（`task approve/reject/note`）、HTTP 网关（`POST /v1/tasks/{id}/approve|reject|note`、`GET /v1/tasks[/{id}]`）。它们都只调 `Store.approve_task`/`reject_task`/`note_task`，不各自实现判据。
+同一状态机的调用方包括工作台与精简面板（`routing.decide`）、私聊答复（`Service.try_task_approval`，details 里先于教材分流）、CLI（`task approve/reject/note`）、HTTP 网关（`POST /v1/tasks/{id}/approve|reject|note`、`GET /v1/tasks[/{id}]`）。它们都只调 `Store.approve_task`/`reject_task`/`note_task`，不各自实现判据。
 
 判据（可复跑）：`tests/test_task_approval.py`（三态/判据/账本/CLI 渲染）、`tests/test_service.py::TaskApprovalFlowTests`（引用批准、唯一待批批准、多张不批、随口话不批、机器人不批、过期作废，全走真 details 管道）、`tests/test_gateway.py`（网关与 CLI 同一结果、未知任务 404）、`tests/test_consumer_task.py::CardDraftTests`（`task_card` → `task draft`，坏卡片进回执）。
 
@@ -346,14 +346,14 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
   **所有批准/重派入口共用同一份清单**：CLI、service 命令、HTTP 网关、`redispatch_blocked` 都必须传
   `capabilities`，不能退回默认五标签（2026-12-17 修）。
 - `task release <id> --reason … --needs … --no-actions-taken`：干活端**超纲退回**——要求先自证
-  没动任何东西；一条事务里把事件退回 `pending`（scope 改 owner）、任务转 `blocked`、回一句
-  "这活超出我能力，等你来"，并把原因/标签写进 `<home>/worker-boundary.jsonl`（边界记忆）。
+  没动任何东西；一条事务里把事件退回 `pending`（scope 改 owner）、任务转 `blocked`，仅在本人工作台提示。
+  把原因/标签写进 `<home>/worker-boundary.jsonl`（边界记忆）。
 - 边界记忆喂回起草：`bridge.boundary.render_boundary_notes()` 只喂**类别枚举**（不喂原因原文，
   避免提示词注入），拼进群消息的起草提示词；文件缺失/坏行一律跳过，起草不因记忆损坏而失败；
   未知标签不进边界记忆（只保留 `Store.KNOWN_NEEDS`）。
 - **owner 组不是"停滞"**：`recover_tasks` 会跳过 owner 组（留给人做的活没人开工是预期状态），
   只回收 worker 组的停滞任务；**worker 组事件还 pending（没人领）也不归 recover**——它由服务心跳
-  `escalate_stale_work` 在超过宽限（默认 30 分钟）后改成 owner 并回群里说一句"机器没接上，留给我本人"。
+  `escalate_stale_work` 在超过宽限（默认 30 分钟）后改成 owner，更新本人待办，不向原群表态。
   仍 running 的 worker 任务才会被 recover（事件 leased/已收口）；两条路径互斥，避免同一拍
   recover→escalate→expire 把已批准任务误判成"没人批的过期卡"。终态任务遗留的 pending 事件由
   `escalate_stale_work` 直接收口，不升级、不发群消息。
@@ -386,10 +386,7 @@ CLI：`feishu-bridge task list [--state] [--limit]`、`task show <id>`、`task c
 - **`events claim --event <id>`**：只领指定事件（不受"面板在线时干活端让路"的宽限约束）；
   已被别人领走/不存在 → 返回空数组，不改任何状态。用途：面板"复制任务信息"后，人在自己的
   DSH 会话里精确领走**这一条**（`--lease 14400` 给足干活时间），不会误领队列里的别的活。
-- **`task decline <task_id>`**：拒绝执行的**唯一入口**，一条事务里做完三件事——
-  ① 任务 `state=cancelled`（拒绝原因进 `steps`）；② 关掉该任务**所有** pending/leased `work` 事件
-  （避免下一轮又被领走，也清理恢复/重派遗留的旧事件）；③ 回一句"现在不太方便，晚点我再看。"
-  （走 outbox，同群 `--quiet-seconds` 默认 600 秒节流；`--no-notify` 只取消不回话）。重复调用幂等（不再发第二条）。
+- **`task decline <task_id>`** 原子取消并关闭待领与已领的 work 事件，保留原因，重复调用幂等，不发群通知。
 - **`task finish` / `task cancel`**：终态任务不挂 pending/leased work 事件。`task finish` 接受
   `running`/`blocked`（人工接手后能结案），默认关事件；`--keep-event` 只给面板 `report` 用
   （它随后还要 `events ack`，顺序仍是 say → finish → ack）。`task cancel` 只接受未终态任务，

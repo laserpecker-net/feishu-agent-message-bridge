@@ -7,7 +7,7 @@ import re
 import time
 from collections import Counter
 
-from . import discovery, desk_inputs, personal, desk, desk_flow, desk_origin, desk_intent, desk_language, experience, knowledge_sync, teach, km as knowledge
+from . import routing, discovery, desk_inputs, personal, desk, desk_flow, desk_origin, desk_intent, desk_language, experience, knowledge_sync, teach, km as knowledge
 
 
 def version(data):
@@ -151,8 +151,14 @@ def snapshot(service, now=None):
             logs.append((effect["changed"], "本人记录 · " + (effect["evidence"] or effect["objective"])))
         if t.get("human_work"):
             logs.append((t["human_work"]["accepted_at"], "本轮人工接手"))
+        route = routing.describe(db, t, p, now, label, group, summary)
+        label, group, summary = route.pop('label'), route.pop('group'), route.pop('summary')
         if not same and t["state"] in ("cancelled","done"):
             logs.append((t["updated_at"], "已取消" if group == 3 else "执行结束 · " + label))
+        if label in ("本人已验收", "本人已办结", "待本人核对"):
+            issue = ""
+        if route["notice"]:
+            logs.append((t["created_at"], route["notice"]))
         # Do not let a private rename, reminder, or temporary loss of source access
         # invalidate a dismissal. A new round, result or decision must surface.
         revision = version([t["id"], t["chat_id"], t["origin_mid"], t["attempts"], t["state"],
@@ -171,7 +177,7 @@ def snapshot(service, now=None):
         entries.append(
             dict(
                 discovery=discovery.option(db,t,scope,support) if support and support["kind"]=="leads" else None,
-                input=support, handled=is_handled, revision=revision,
+                **route, input=support, handled=is_handled, revision=revision,
                 handledAt=desk_flow.stamp(mark["changed"]) if is_handled else "",
                 supplied=supplied, km_issue=problem, effect=dict(effect) if effect else None,
                 accepted=bool(review and review["verdict"]=="accepted"),
@@ -292,6 +298,7 @@ def snapshot(service, now=None):
     mining = knowledge_mining.status(service.home)
     return dict(
         entries=entries,
+        routing=routing.diagnostics(db) if sources else dict(attention=0, alerts=[], recent=[]),
         cases=casework.snapshot(db,scope,now),
         growth=learning.summary(service, owner, methods, tips, catalog_by_id, mining),
         methods=methods,
@@ -350,9 +357,9 @@ def resolve(service, body, now):
     return row
 
 
-def _confirm_origin(service, item):
+def _confirm_origin(service, item, *, unchanged=False):
     view = desk_origin.read(service, [item["key"]]).get(item["key"])
-    if not view or view["binding"] != item["binding"]:
+    if not view or view["binding"] != item["binding"] or (unchanged and view.get("edited")):
         raise ValueError("请先重新核对原消息，未处理。")
 
 
@@ -393,6 +400,18 @@ def action(service, body):
         return dict(proof=desk_inputs.proof(scope,item,prepared,sheet),
                     preview=prepared.get("result") or prepared["text"],
                     keep=desk_inputs.describe(sheet) if sheet else "")
+    if body.get("action") in routing.ACTIONS.values():
+        result = prior_result(store.connection)
+        if result is not None:
+            return result
+        target = resolve(service, body, now)
+        if not target.get('decision') or target.get("handled"):
+            raise ValueError("当前状态无法操作。")
+        if not target["context"]:
+            view = desk_origin.read(service, [target["key"]]).get(target["key"])
+            if not view or view["binding"] != target["binding"] or view.get("edited"):
+                raise ValueError("原消息已修改或无法核对，本次未处理。")
+        now = time.time()
     if body.get("action") == "assist":
         # Replay a committed local receipt even if access has since changed. No
         # group data is stored here. Check again in the transaction after the read.
@@ -523,6 +542,8 @@ def _apply(service, db, body, owner, chat, scope, mid, now):
     item = resolve(service, body, now)
     key = item["key"]
     no = int(key[1:])
+    if op in routing.ACTIONS.values():
+        return reply(routing.decide(service, item, op, val, mid, now), key)
     if op in ("grantDiscovery", "resumeDiscovery"):
         if not item.get("discovery"):
             raise ValueError("请重新核对本人任务和来源。")
@@ -567,6 +588,10 @@ def _apply(service, db, body, owner, chat, scope, mid, now):
                     val if op == "note" else item["note"], now))
         return reply("已更新，仅保存在本机个人工作台。")
     if op == "assist" and item.get("context") is False and item["group"] != 3:
+        if db.execute("""SELECT 1 FROM desk_local d JOIN tasks t ON t.id=d.task_id
+                WHERE d.parent=? AND d.scope=? AND t.card=? AND t.state IN ('open','running','blocked')""",
+                (store.task_by_card_no(no)["id"], scope, val)).fetchone():
+            raise ValueError("相同要求已有本人任务，请先核对进展。")
         child = desk_flow.dispatch(service, db, scope, chat, mid, val, now,
                                    linked_id=store.task_by_card_no(no)["id"])
         return reply("已建立本人任务，结果只在工作台交付。原群任务保持不变。", "T%d" % child)

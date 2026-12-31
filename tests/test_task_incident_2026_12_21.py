@@ -53,13 +53,13 @@ class IncidentCases(unittest.TestCase):
             'dsh-main', event['id'], now, text, 'u' * 40,
             claim_token=event['claim_token'], task=task)
 
-    def service(self, stub_announce=True):
+    def service(self):
         service = object.__new__(Service)
         service.store = self.store
         service.config = {'target_open_id': 'ou_owner', 'worker': {}}
+        service.home = Path(self.temp.name)
+        (service.home / "config.json").write_text(json.dumps(service.config))
         service.transport = SimpleNamespace(owner_open_ids=lambda: ['ou_owner'])
-        if stub_announce:
-            service._announce_card = lambda *args, **kwargs: None
         service._teach_reply = lambda *args, **kwargs: None
         return service
 
@@ -156,20 +156,17 @@ class IncidentCases(unittest.TestCase):
         self.assertEqual(ledger['state'], 'running')
         self.assertEqual(ledger['steps'][0]['note'], '第一步')
 
-    def test_approval_announcement_distinguishes_worker_from_owner_scope(self):
-        now = self.now
-        service = self.service(stub_announce=False)
-        worker_task = self.store.draft_task('oc_group', '边界内活', now, needs=['local-files'])
-        owner_task = self.store.draft_task('oc_group', '边界外活', now,
-                                           needs=['external-system', 'production'])
-        service._announce_card(worker_task, 'approve', '做')
-        service._announce_card(owner_task, 'approve', '做')
-        bodies = [row[0] for row in self.store.connection.execute(
-            'SELECT body FROM outbox ORDER BY row_id')]
-        self.assertEqual(len(bodies), 2)
-        self.assertIn('我按卡上的步骤去办', bodies[0])
-        self.assertIn('留给你本人/DSH 面板接手', bodies[1])
-        self.assertNotIn('我按卡上的步骤去办', bodies[1])
+    def test_private_decisions_do_not_announce_or_echo(self):
+        for n, (decision, quote) in enumerate([('做',True),('不做',True),('做',False),('不做',False)]):
+            mid = 'om_card_' + str(n)
+            now = self.now + n
+            task = self.store.draft_task('oc_group','验收模拟',now,message_id=mid,needs=['browser'])
+            message = self.approval_message(decision + '，私人备注 XYZ')
+            message.update(parent_id=mid if quote else None, message_id='om_do%d' % n)
+            self.assertTrue(self.service().try_task_approval(message, now+1, 'oc_self'))
+            self.assertEqual(self.store.get_task(task['id'])['state'],
+                             'running' if decision == '做' else 'cancelled')
+        self.assertEqual(self.store.connection.execute('SELECT count(*) FROM outbox').fetchone()[0], 0)
 
 
 if __name__ == '__main__':

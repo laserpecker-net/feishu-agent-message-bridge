@@ -16,6 +16,7 @@ main{max-width:1250px;margin:auto;padding:30px 32px 104px}.heading{margin-bottom
 @media(max-width:900px){header{gap:15px;padding:0 20px}main{padding:23px 18px 92px}.inbox{grid-template-columns:36% minmax(0,1fr)}.detail{padding:23px 22px}.entry time{display:none}.board{gap:10px}.lane{padding:8px}.ticket{padding:14px}.entry{gap:7px}.demo{font-size:11px}}
 @media(max-width:700px){header{padding:0 14px;gap:12px;height:58px}.brand{font-size:16px}.brand b,nav svg,.demo:before{display:none}.logo{width:30px;height:30px}nav{gap:0}nav button{padding:0 8px;font-size:13px}.demo{font-size:11px}.demo span{display:none}header>.flex{gap:3px}main{padding:21px 12px 87px}.heading{gap:8px;margin:0 5px 16px}.heading h1,.chat h1{font-size:21px}.heading .main{font-size:13px;padding:9px 12px}.heading .dim{font-size:12px}.inbox,.board{display:block}.inbox{min-height:0}aside{border:0;padding:14px 11px 18px}.entry{padding:14px 11px}.entry time{display:block}.detail{padding:18px;gap:18px}.detail h2{font-size:20px}.inbox:not(.opened) .detail,.inbox.opened aside{display:none}.back{display:flex;justify-content:flex-start;font-size:13px;padding:0;color:var(--v);width:max-content}.note{padding:15px}.tools button{font-size:13px}.lane{min-height:0;margin-bottom:16px;padding:12px}.ticket p{min-height:0}.bar{bottom:12px;gap:2px}.bar button{padding:7px 9px}.bar .arrow{padding:6px}.bubble{padding:17px}.composer input{font-size:14px}.meta{gap:8px}.sheet>.row{padding:12px 17px}.method{padding:17px}.note p{font-size:14px}.modal{padding:18px}}
 
+.route-log{padding:12px 18px;margin:0 0 16px}.route-log summary{cursor:pointer;color:var(--accent);font-weight:600}.route-log .row{gap:12px;flex-wrap:wrap;padding:7px 0;border-top:1px solid var(--line)}
 #error:not(:empty){padding:13px;text-align:center;background:#fff0dd}
 .library .method p{white-space:pre-wrap}.library .method .row,.library>.row{flex-wrap:wrap;gap:8px}.library .method h3{margin:16px 0 8px}details.pane summary{cursor:pointer;font-weight:600}.detail>.pane{margin:12px 0}
 .method,.modal,.note,.ticket,.entry{overflow-wrap:anywhere}
@@ -100,7 +101,7 @@ const current=()=>array().find(x=>x.key===selected)
 let locked=false, origins={}, generation=0, checkedAt=0, loading=false, expiry, health=null
 const origin=t=>t?.binding&&origins[t.key]?.binding===t.binding?origins[t.key]:null
 const titleOf=t=>t.alias||origin(t)?.title||t.title
-const sourceOf=t=>origin(t)?.group||t.source
+const sourceOf=t=>(/^T[0-9]+$/.test(t.key)?'#'+t.key.slice(1)+' · ':'')+(origin(t)?.group||t.source)
 function paintDialogTitle(){
  const node=$('#card-title'),item=popup?.item
  if(node&&item)node.textContent=titleOf(item)+' · '+item.time
@@ -143,7 +144,7 @@ async function verifySources(force=false){
   }
  }
 }
-const group=n=>state.entries.filter(x=>x.group===n&&(titleOf(x)+x.summary+sourceOf(x)+(origin(x)?.title||'')+(x.note||'')+x.label).toLowerCase().includes(search.toLowerCase()))
+const group=n=>state.entries.filter(x=>x.group===n&&(/^#\d+$/.test(search.trim())?x.key==='T'+search.trim().slice(1):(titleOf(x)+x.summary+sourceOf(x)+(origin(x)?.title||'')+(x.note||'')+x.label).toLowerCase().includes(search.toLowerCase())))
 const badge=t=>`<span class="badge s${t.group}">${esc(t.handled?'已处理':t.label)}</span>`
 const ico=t=>`<span class="ico ${['amber','violet','green','archived','green'][t.group]}">${ic(t.group===2||t.handled?'check':t.key.startsWith('F')?'time':'sheet')}</span>`
 function toast(msg){clearTimeout(timer);$('#msg').textContent=msg;$('#msg').className='toast';timer=setTimeout(()=>{$('#msg').textContent='';$('#msg').className=''},5000)}
@@ -484,12 +485,28 @@ function list(){
  return `<div class="group"><i></i>${g}<span>${rows.length}</span></div>`+items
  }).join('')||'<div class="empty">暂无匹配记录</div>'
 }
+function taskActions(t){
+ if(t.handled||(!t.context&&(!origin(t)||origin(t).edited)))return ''
+ const buttons={approve:b('批准派发','ask:routeApprove','main')+b('不批准','ask:routeReject'),
+  take:b('我来接手','ask:routeTake','main'),finish:b('记录办结依据','ask:routeFinish','main'),
+  accept:b('我已核对结果','ask:routeAccept','main')}
+ return buttons[t.decision]?'<div class="tools">'+buttons[t.decision]+'</div>':''
+}
+function routeLog(){
+ const r=state.routing
+ if(!r||!r.recent.length&&!r.attention)return ''
+ return `<details class="pane route-log"><summary>消息处理记录 · ${r.attention?'有 '+r.attention+' 件异常待核对':'最近的群消息如何处理'}</summary>
+ <p class="dim">仅展示处理依据，不显示消息正文。回复核验和实际办结分别记录。</p>
+ ${r.alerts.map(a=>`<p class="limited">${esc(a.time)}　${esc(a.reason)}</p>`).join('')}
+ ${r.recent.map(a=>`<div class="row"><small>${esc(a.time)}</small><span class="flex">${esc(a.reason)}</span><small>${esc(a.delivery)}</small>${a.key&&array().some(t=>t.key===a.key)?b('看任务','open:'+a.key,'link'):''}</div>`).join('')}</details>`
+}
 function contextFor(t){
  const r=origin(t)
  if(t.context)return t.linked?b('回到关联任务','open:'+t.linked,'link','left'):''
  if(!r)return `<div class="limited">${t.binding?(checkedAt?'原消息暂未通过核验，已隐藏来源。':'正在用本人身份核对原消息…'):'当前无法核验来源。可给任务起简称或写私人备注。'} ${t.binding?b('重新核对','verify','link'):''}</div>`
  return `<div class="origin"><div class="tools"><a href="${esc(r.link)}" target="_blank" rel="noopener noreferrer">回飞书看原消息 ↗</a><small>${esc(r.time)} · 本人可读${r.edited?' · 原文有编辑，请核对变更':''}</small></div>
- ${r.brief?`<details><summary>查看任务书 · 以审批与后续修订为准</summary><p>${esc(r.brief)}</p></details>`:''}</div>`
+ ${r.result?`<p class="note">${esc(r.result)}</p>${(r.files||[]).map((name,i)=>b('查看 '+name,'preview:'+i,'link')).join('')}`:''}
+ ${taskActions(t)}${r.brief?`<details><summary>查看任务书 · 以审批与后续修订为准</summary><p>${esc(r.brief)}</p></details>`:''}</div>`
 }
 function inputGuide(t){
  const q=t.input
@@ -600,11 +617,12 @@ function detail(t){
  let buttons='',quick='',shortcuts=''
  const tool=(label,action,help)=>`<button type="button" data-do="${action}"><b>${label}</b><small>${help}</small></button>`
  if(t.key[0]==='T'){
+ if(t.context)buttons+=taskActions(t)
  if(t.handled)quick=b('恢复跟进','ask:reopen','main','reset')+'<small>移回收件箱。之前的私人提醒不会重启。</small>'
- else if(t.group<2)quick=b('已处理','ask:handled',t.canReview?'ghost':'main','check')+'<small>我已自行处理，收起这张卡并停止私人提醒。原任务和验收不变。</small>'
+ else if(t.group<2&&t.decision!=='approve')quick=b('已处理','ask:handled',t.canReview?'ghost':'main','check')+'<small>只收起这轮提醒。任务仍保留原状态，未对外发言。</small>'
  if(t.watch)buttons+=b((t.watch.due?'复查已到期 · ':'查看提醒 · ')+t.watch.time,'open:'+t.watch.key,'ghost','time')
  else if(t.canWatch)buttons+=b('定时提醒我复查','ask:watch','ghost','time')
- if(t.context&&!t.handled){
+ if(t.context&&!t.handled&&!t.decision){
  if(t.canReview)buttons+=b('验收通过','ask:验收','main','check')+b('退回修改','ask:退回')
  if(t.returned)buttons+=b('办结退回','ask:办结退回')
  if(t.group!==3&&(!t.input||t.input.kind==='limit'))buttons+=b('补充要求再做一版','ask:revise','ghost','plus')
@@ -612,13 +630,13 @@ function detail(t){
  }
  shortcuts=tool(t.alias?'修改任务简称':'给任务起简称','ask:alias','仅自己可见，方便识别和搜索')+
  tool(t.note?'修改私人备注':'写私人备注','ask:note','记进度或约定，只保存在本机')
- if(!t.context&&origin(t)&&t.group<3)shortcuts+=tool('起草回复','draftReply','按当前状态生成草稿，不发送')+tool('新建分析任务','ask:assist','确认后另开任务，不附群聊原文')
+ if(!t.context&&origin(t)&&t.group<3)shortcuts+=tool('起草回复','draftReply','按当前状态生成草稿，不发送')+tool('新建分析任务','ask:assist','独立分析，不接手原任务，不附群聊原文')
  }else if(t.context&&t.group!==2){
  quick=b('已处理','ask:完成跟进','main','check')+'<small>办结这条跟进并停止提醒，记录移至已完成。</small>'
  buttons=b('更新跟进进展','ask:更新跟进')+b('调整提醒时间','ask:postpone')
  }
  return `<section class="detail">${b('所有任务','back','back','left')}<div><div class="meta">${badge(t)}<span class="flex">${ic('time',14)}${esc(t.time)}</span><span>${esc(sourceOf(t))}</span>${t.attempt?`<span>第 ${t.attempt} 轮</span>`:''}${t.parent?b(t.related?'回到群任务':'查看上版','open:'+t.parent,'link'):''}</div><h2>${esc(titleOf(t))}</h2>${t.alias&&(t.context||origin(t))?`<small>原主题 · ${esc(origin(t)?.title||t.title)}</small>`:''}${contextFor(t)}</div>${inputGuide(t)}
- <div class="note"><h3>${ic('spark',18)}${esc(t.handled?'已处理 · '+t.handledAt:t.label)}</h3>${t.handled||t.input?.kind==='leads'&&!t.discovery?`<details><summary>原任务状态 · ${esc(t.label)}</summary><p>${esc(t.summary)}</p></details>`:`<p>${esc(t.summary)}</p>`}${t.files.map((f,i)=>`<div class="tools">${b('查看 '+f.name,'preview:'+i,'ghost','sheet')+b('下载','download:'+i,'link')}<small>${esc(f.bytes)} B</small></div>`).join('')}<div class="tools">${buttons}</div>${quick?`<div class="quick">${quick}</div>`:''}</div>
+ <div class="note"><h3>${ic('spark',18)}${esc(t.handled?'已处理 · '+t.handledAt:t.label)}</h3>${t.handled||t.input?.kind==='leads'&&!t.discovery?`<details><summary>原任务状态 · ${esc(t.label)}</summary><p>${esc(t.summary)}</p></details>`:`<p>${esc(t.summary)}</p>`}${t.stage?`<p class="dim">${esc(t.stage)}</p>`:''}${t.files.map((f,i)=>`<div class="tools">${b('查看 '+f.name,'preview:'+i,'ghost','sheet')+b('下载','download:'+i,'link')}<small>${esc(f.bytes)} B</small></div>`).join('')}<div class="tools">${buttons}</div>${quick?`<div class="quick">${quick}</div>`:''}</div>
  ${shortcuts?`<div class="shortcuts">${shortcuts}</div>`:''}
  ${t.children?.length?`<div class="tools">关联的本人任务 ${t.children.map(c=>b((array().find(x=>x.key===c.key)?.title||'任务')+' · '+c.label,'open:'+c.key,'link')).join('')}</div>`:''}
  ${t.refs?.length?`<div class="small">提供给执行端的参考　${esc(t.refs.join('、'))}</div>`:''}
@@ -631,11 +649,11 @@ function detail(t){
 function inbox(){
  const n=groups.map((_,j)=>state.entries.filter(t=>t.group===j).length)
  const buttons=b('跟进飞书','case:new','ghost','tray')+b('记跟进','ask:follow','ghost','time')+b('交代新任务','ask:new','main','plus')
- const top=heading(n[0]?`有 ${n[0]} 件事等你处理`:'目前没有需要你处理的事',`${n[1]} 件跟进中　·　${n[2]} 件已完成　·　${n[3]} 件已取消${n[4]?'　·　'+n[4]+' 件已处理':''}`,buttons)+casePanel()
+ const top=heading(n[0]?`有 ${n[0]} 件事等你处理`:'目前没有需要你处理的事',`${n[1]} 件跟进中　·　${n[2]} 件已完成　·　${n[3]} 件已取消${n[4]?'　·　'+n[4]+' 件已处理':''}`,buttons)+routeLog()+casePanel()
  if(!state.entries.length)return top+'<div class="pane empty">从「交代新任务」开始，或在飞书本人私聊中交代一件事。</div>'
  if(view==='board'&&!opened)return top+`<div class="board">${groups.map((g,n)=>n===4&&!group(n).length?'':`<section class="lane"><div class="row"><b>${g}</b><span class="badge s${n}">${group(n).length}</span></div>${group(n).map(t=>`<button data-do="open:${t.key}" class="ticket pane"><div class="flex">${ico(t)}<strong>${esc(titleOf(t))}</strong></div><small>${esc(sourceOf(t))}</small><p>${esc(t.handled?'已收起，可恢复跟进':t.summary.slice(0,62))}</p><div class="row">${badge(t)}<small>${esc(t.time)}</small></div></button>`).join('')||'<div class="empty">暂无事项</div>'}</section>`).join('')}</div>`
  if(view==='board')return top+`<div class="pane">${b('返回看板','back','link','left')+detail(current())}</div>`
- return top+`<div class="inbox pane ${opened?'opened':''}"><aside><label class="search">${ic('search')}<input id="filter" value="${esc(search)}" placeholder="搜索任务、简称或备注"></label><div id="list">${list()}</div></aside>${detail(current())}</div>`
+ return top+`<div class="inbox pane ${opened?'opened':''}"><aside><label class="search">${ic('search')}<input id="filter" value="${esc(search)}" placeholder="搜索任务、#卡号、简称或备注"></label><div id="list">${list()}</div></aside>${detail(current())}</div>`
 }
 function methods(){
  const km={queued:'等待提交',submitted:'KM 已接收，请到控制台核对',retry:'等待重试',rejected:'未被接收',cancelled:'已取消'}
@@ -693,6 +711,11 @@ function render(){
 
 
 const dialogs={
+ routeApprove:['确认这轮任务书并派发？','只批准执行。涉及外部系统或权限不明时将等待人工接手，结果由本人核对。'],
+ routeReject:['不批准这项任务？','关闭本次审批，不向群里发言。'],
+ routeTake:['确认由我接手？','会停止本轮待领提醒。需要你实际处理，不会自动打开 DSH 或替你回复。'],
+ routeFinish:['记录我已办结','请记录真实结果和依据，仅本人可查。不向对方发送，不会标记为对方已验收。','办结结果与核对依据'],
+ routeAccept:['核对本轮结果？','确认你已检查本机结果和附件。未向原群发送，不代表业务问题已解决。'],
  assist:['新建关联的本人任务','仅下方文字作为新要求交给已配置的模型，允许参考时也会检索本人知识。请勿填写未授权资料。群消息、任务书和备注不自动带入。结果只在工作台交付。','请写明目标和允许使用的事实，例如，帮我整理直接购买入口的复验清单'],
  暂停参考:['暂停此版本的参考？','保留本人查阅。后续个人查证、问答和任务不再用此版本，待发交付将暂停。不会修改 KM 原文、团队共享或独立的工作经验。'],
  恢复参考:['恢复此版本的参考？','之后符合条件的问答和执行可再次参考。不会自动重发原交付。'],
@@ -785,7 +808,8 @@ async function submit(op,item,request,form,skipLookup=false){
  toast(ans.message)
 }
 async function file(index,preview){
- const t=current(),f=t.files[index]
+ const t=current(),f=t.files[index]||{name:origin(t)?.files?.[index]}
+ if(!f.name)throw Error('请重新核验原消息')
  const blob=await api('file',{key:t.key,version:t.version,index})
  if(preview){
  const text=/\.(csv|tsv|md|txt|json|log)$/i.test(f.name)?await blob.slice(0,48000).text():'此格式请下载后打开。'

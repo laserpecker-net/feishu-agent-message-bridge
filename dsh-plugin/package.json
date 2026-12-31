@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-feishu-bridge",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Feishu Bridge inbox panel: claim work tasks delivered by the local feishu-bridge, work on them in a DSH session, and report back.",

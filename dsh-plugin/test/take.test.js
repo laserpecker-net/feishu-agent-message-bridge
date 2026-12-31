@@ -1,53 +1,43 @@
-/**
- * 「接手」的纯函数测试（lite 模式点「复制」= 把派发事件收口）。
- *
- * 为什么值钱：2026-12-16 真机，批卡后 bridge 派了一条 `scope=owner` 的 work 事件；
- * 面板「复制」只复制文本、没有动账本，于是同一个任务在**每个会话**的输入框上方一直提示。
- * 这条路径只在"还能接"的时候才该动账本（claim → note → ack），已经 done/dead 的不能抢。
- */
-import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, writeFileSync, rmSync, chmodSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createServer } from 'node:http'
+import { panelProjection } from '../index.js'
 
-import { takeableEvent } from '../index.js'
-
-const SNAPSHOT = {
-  ok: true,
-  events: [
-    { id: 531, state: 'pending', payload: '{"task_id":"tsk_demo1","chat_id":"oc_demo1"}' },
-    { id: 532, state: 'leased', payload: '{"task_id":"tsk_demo2","chat_id":"oc_demo1"}' },
-    { id: 533, state: 'done', payload: '{"task_id":"tsk_demo3"}' },
-    { id: 534, state: 'dead', payload: 'not-json' },
-  ],
-}
-
-test('takeableEvent: pending 的活能接，并带回 task_id / chat_id', () => {
-  const plan = takeableEvent(SNAPSHOT, 531)
-  assert.equal(plan.ok, true)
-  assert.equal(plan.taskId, 'tsk_demo1')
-  assert.equal(plan.chatId, 'oc_demo1')
-})
-
-test('takeableEvent: 已被别人领走（leased）仍然能精确接手', () => {
-  // 人工精确领取不受 scope 宽限限制，这是 bridge 的既定语义（store.py:1692）。
-  const plan = takeableEvent(SNAPSHOT, 532)
-  assert.equal(plan.ok, true)
-  assert.equal(plan.taskId, 'tsk_demo2')
-})
-
-test('takeableEvent: 已经 done / dead 的不再接手（否则等于抢别人的收口）', () => {
-  for (const eventId of [533, 534]) {
-    const plan = takeableEvent(SNAPSHOT, eventId)
-    assert.equal(plan.ok, false)
-    assert.equal(plan.error, 'not-pending')
+test('本机工作台统一受理审批和接手，插件不能指定地址、代发或透传会话', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'desk-panel-'))
+  const secret = 'a'.repeat(48)
+  const calls = []
+  const srv = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const data = JSON.parse(raw)
+    assert.equal(req.url, '/api')
+    assert.equal(req.headers.authorization, 'Bearer ' + secret)
+    assert.equal(req.headers.origin, 'http://127.0.0.1:' + srv.address().port)
+    calls.push(data)
+    res.end(JSON.stringify({ ok: true, message: '已受理', approvals: [], tasks: [], counts: {},
+      private: secret }))
+  })
+  t.after(() => { srv.close(); rmSync(home, { recursive: true, force: true }) })
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+  const file = join(home, 'workspace.html')
+  assert.equal((await panelProjection(home)).ok, false)
+  writeFileSync(file, '<a href="http://127.0.0.1:' + srv.address().port + '/#' + secret + '">', {mode: 0o600})
+  const view = await panelProjection(home)
+  assert.equal(view.ok, true)
+  assert(!JSON.stringify(view).includes(secret))
+  const revision = 'b'.repeat(24)
+  const request = { taskId: 'T2', revision, action: 'take', text: '不透传' }
+  assert.equal((await panelProjection(home, request)).ok, true)
+  for (const bad of [{ action:'send' }, { taskId: 'T-1' }, { revision:'old' }]) {
+    assert.equal((await panelProjection(home, { ...request, ...bad })).ok, false)
   }
-})
-
-test('takeableEvent: 不在队列里 / 参数不对 / 读不到账本都给可读原因，不抛', () => {
-  assert.equal(takeableEvent(SNAPSHOT, 9999).error, 'not-pending')
-  assert.equal(takeableEvent(SNAPSHOT, Number.NaN).error, 'eventId-required')
-  const missing = takeableEvent({ ok: false, reason: 'db-missing' }, 531)
-  assert.equal(missing.ok, false)
-  assert.equal(missing.error, 'bridge-unavailable')
-  assert.match(missing.message, /db-missing/)
-  assert.equal(takeableEvent(null, 531).error, 'bridge-unavailable')
+  if (process.platform !== 'win32') {
+    chmodSync(file, 0o644)
+    assert.equal((await panelProjection(home)).ok, false)
+  }
+  assert.deepEqual(calls, [{ action:'panel' },{ action:'panel', decision:'take', taskId:'T2', revision }])
 })

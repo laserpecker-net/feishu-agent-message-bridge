@@ -315,36 +315,36 @@ def judge(*, text, sender_id, owner_id, chat_type, quoted_mid, card_mid, pending
     return {'verdict': verdict, 'kind': kind, 'reason': reason, 'hints': hints}
 
 
-def is_expired(task, now, ttl_seconds=CARD_TTL_SECONDS):
-    """这张卡是否过点了（还没批、且超过有效期）。
+def expires_at(task, ttl_seconds=CARD_TTL_SECONDS):
+    """只有仍在待批的任务有审批截止时间。
 
     被 `recover_tasks` 重新打开的卡（`attempts > 0` 且已清 `approval_mid`）等待时间从
     **重开那一刻**（`updated_at`）算，不是从最初 `created_at` 算：否则一张 30 分钟前
     建的卡刚被回收重开，下一拍就会被当成"没人批的过期卡"直接作废（2026-12-17 走查）。
     """
     if not task or task.get('state') != 'open' or task.get('approval_mid'):
-        return False
+        return None
     try:
         created = float(task.get('created_at') or 0)
         updated = float(task.get('updated_at') or 0)
     except (TypeError, ValueError):
-        return False
+        return None
     try:
         reopened = int(task.get('attempts') or 0) > 0
     except (TypeError, ValueError):
         reopened = False
     if reopened and updated > 0:
         created = max(created, updated)
-    return now - created >= max(0.0, float(ttl_seconds))
+    return created + max(0.0, float(ttl_seconds))
 
 
-def expire_cards(store, now, ttl_seconds=CARD_TTL_SECONDS, announce=None):
-    """把过点没批的卡作废（``open → cancelled``），返回作废的 task 列表。
+def is_expired(task, now, ttl_seconds=CARD_TTL_SECONDS):
+    deadline = expires_at(task, ttl_seconds)
+    return deadline is not None and now >= deadline
 
-    ``announce(task)`` 由调用方给：把"这张卡过点了"那句话发到群里（本模块不碰发送层）。
-    为什么过期要作废而不是留着：私聊里已经堆了 68 张没人处理的卡，留着的下一站就是
-    "以后每条新消息都被判成在答某张旧卡"（2026-11-05 事故的同款机制）。
-    """
+
+def expire_cards(store, now, ttl_seconds=CARD_TTL_SECONDS):
+    """只关闭过期待批，不推定本人授权向他人说明。"""
     expired = []
     for task in store.tasks('open', limit=500):
         if not is_expired(task, now, ttl_seconds):
@@ -354,6 +354,4 @@ def expire_cards(store, now, ttl_seconds=CARD_TTL_SECONDS, announce=None):
             continue
         record = dict(cancelled, expired=True)
         expired.append(record)
-        if announce is not None:
-            announce(record)
     return expired

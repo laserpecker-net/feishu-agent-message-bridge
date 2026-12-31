@@ -517,6 +517,10 @@ class Service:
         target_scope = dict(target_scope or {'inbox_id': mid})
         title = (target.get('title') or '')[:40]
         from .boundary import worker_capabilities
+        if not controls.permits(self.home, 'execute', self.config.get('target_open_id')):
+            self.store.announce(now, '执行权限已关闭，未派发。请先核对工作台设置。',
+                                **target_scope, uuid='cmd:%s:disabled:%d' % (mid, card_no))
+            return
         if scope == 'pending':
             result = self.store.approve_task(target['id'], approval_mid=mid, approval_kind='command',
                                              capabilities=worker_capabilities(self.config),
@@ -729,6 +733,17 @@ class Service:
             label = {'open': '等你批准', 'blocked': '需要补充信息', 'done': '已完成',
                      'cancelled': '已取消', 'failed': '执行失败'}.get(state, '待核实')
             progress = self.store.work_progress(task['id'], now)
+            if task.get('private_delivery') or (state == 'done' and self.store.connection.execute(
+                    "SELECT 1 FROM task_evidence WHERE task_id=? AND attempt=?",
+                    (task['id'],task['attempts'])).fetchone()):
+                from . import routing
+                if state == 'done':
+                    label = '待核实交付'
+                display = routing.describe(self.store.connection, task, progress, now, label, 0, '')
+                # Private progress does not quote result notes, acceptance evidence or hints.
+                lines.append('#%s [%s] %s · %s' % (number, display['label'], title,
+                    display['stage'] or display['summary'] or '请到本人工作台核对。'))
+                continue
             if state == 'running':
                 if task.get('human_work'):
                     label = '已由人工接手'
@@ -1029,14 +1044,17 @@ class Service:
                 % len(cards))
             return True
         if verdict == 'approve':
+            if not controls.permits(self.home, 'execute', self.config.get('target_open_id')):
+                self._teach_reply(message, '执行权限已关闭，未派发。请先核对工作台设置。')
+                return True
             from .boundary import worker_capabilities
             result = self.store.approve_task(
                 task['id'], approval_mid=mid, approval_kind=decision['kind'],
                 capabilities=worker_capabilities(self.config),
                 hints_text=decision['hints'], now=now)
             if result.get('ok'):
-                self._announce_card(task, 'approve', decision['hints'],
-                                    duplicate=result.get('duplicate'))
+                where = '等待人工接手' if result.get('work_scope') == 'owner' else '等待执行端领取'
+                self._teach_reply(message, '已批准，' + where + '。请在工作台跟进，未向原群发审批意见。')
                 logging.info('task approved id=%s kind=%s mid=%s', task['id'],
                              decision['kind'], mid)
             else:
@@ -1044,59 +1062,17 @@ class Service:
             return True
         result = self.store.reject_task(task['id'], approval_mid=mid, now=now)
         if result.get('ok'):
-            self._announce_card(task, 'reject', decision['hints'],
-                                duplicate=result.get('duplicate'))
+            self._teach_reply(message, '已拒绝，未通知原群。')
             logging.info('task rejected id=%s mid=%s', task['id'], mid)
         else:
             self._teach_reply(message, '这张卡现在不是"等批准"状态了，我没改账本。')
         return True
 
-    def _announce_card(self, task, verdict, hints, duplicate=False):
-        """把"批了/不批"说回群里（挂在提出这条活的原始消息下）。说错话比不说更糟，所以：
-        先 announce 进 outbox（sender 统一发），失败只记日志，回滚账本不是选项——
-        账本记录的是"主人批了"，那句话发不出去是通道问题，不是批准无效。"""
-        from .boundary import worker_capabilities
-        said = ' '.join((hints or '').split())[:120]
-        if verdict == 'approve':
-            # “批准”不等于“自动干活端会干”：needs 有 browser/feishu/external-system/credentials/
-            # external-send/production/judgment 的卡会派成 owner 组（留给人/面板）。以前这里一律
-            # 说“我按卡上的步骤去办”，2026-12-21 真机让主人以为已经在自动执行。
-            scope = self.store.scope_for_needs(
-                task.get('needs') or [], worker_capabilities(self.config))
-            if scope == 'owner':
-                body = ('主人批了这张卡：「%s」。这活超出自动干活端，留给你本人/DSH 面板接手；'
-                        '办完回这里。' % said)
-            else:
-                body = '主人批了这张卡：「%s」。我按卡上的步骤去办，办完回这里。' % said
-        else:
-            body = '主人说这张不办：「%s」。不做了。' % said
-        self._say_to_task(task, body, verdict)
-
-    def _say_to_task(self, task, body, scope):
-        try:
-            result = self.store.announce(
-                time.time(), body,
-                inbox_id=task.get('origin_mid') or None,
-                chat_id=None if task.get('origin_mid') else task.get('chat_id'),
-                uuid='bridge-task-%s-%s' % (task['id'], scope))
-            if not result.get('ok'):
-                logging.warning('task announce rejected id=%s reason=%s', task['id'],
-                                result.get('reason'))
-        except Exception:  # noqa: BLE001 - 说话失败不能让账本回滚
-            logging.exception('task announce failed id=%s', task['id'])
-
     def expire_task_cards(self, now):
-        """过点没批的卡作废，并在群里说一句（每拍调一次，幂等：作废后不再是 open）。"""
+        """过期只改变审批状态。不替本人向来源会话表态。"""
         from . import approval
-
-        def announce(task):
-            if task.get('desk_local'):
-                return
-            self._say_to_task(task, '这张卡过了 %d 分钟没人点头，我作废了。要办的话重新 @ 我说一遍。'
-                              % int(approval.CARD_TTL_SECONDS / 60), 'expired')
-
         try:
-            expired = approval.expire_cards(self.store, now, announce=announce)
+            expired = approval.expire_cards(self.store, now)
         except Exception:  # noqa: BLE001 - 清理失败不能让服务停
             logging.exception('task card expiry failed')
             return 0
@@ -1208,6 +1184,10 @@ class Service:
 
     def task_summary(self, task):
         """给消费者看的最小账本：够它判断"这活做到哪了"，又不会把 payload 撑大。"""
+        if task.get('private_delivery'):
+            # 群聊追问只能拿到公开的阶段，不能把本人批注、交付和受阻原因交给回复模型。
+            return dict(id=task["id"], title=task["title"], state=task["state"],
+                        steps=[], artifacts=[], open_question=None, updated_at=task["updated_at"])
         steps = task.get('steps') or []
         return {'id': task['id'], 'title': task['title'], 'state': task['state'],
                 'steps': [{'n': step.get('n'), 'outcome': step.get('outcome'),

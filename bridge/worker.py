@@ -106,7 +106,7 @@ class _ProgressNotice:
         self._thread = None
 
     def start(self):
-        if self.task.get('desk_local'):
+        if self.task.get('desk_local') or self.task.get('private_delivery'):
             return self
         self._thread = threading.Thread(target=self._run, name='work-progress', daemon=True)
         self._thread.start()
@@ -430,7 +430,7 @@ class Worker:
             return {'task_id': task_id, 'result': 'stale', 'kind': 'stale'}
 
         attempt = int(payload.get('attempt') or task.get('attempts') or 1)
-        if task.get('desk_local') and attempt != int(task.get('attempts') or 1):
+        if attempt != int(task.get('attempts') or 1):
             self.store.ack_event(self.consumer,event['id'],self.now(),claim_token=claim_token)
             return {'task_id':task_id,'result':'stale','kind':'stale'}
         self._lease = None
@@ -510,6 +510,8 @@ class Worker:
             return summary
 
         workbench = self.workbench_factory(space)
+        if task.get('private_delivery') and hasattr(workbench, "private_desk"):
+            workbench.private_desk = True
         prompt = self.prompt_builder(requirement, hints, space=space)
         if km.task_scope(self.home, self.store, task):
             if personal.permits(self.home, 'reuse', owner):
@@ -753,6 +755,12 @@ class Worker:
             # 闸门关：不排队、不私聊、不改账本状态（那已经不归这次结论管了），只把原因交回去。
             return {'dm_sent': False, 'dm_chat': None, 'gated': gap}
         task = self.store.get_task(task_id)
+        if task.get('private_delivery'):
+            # A decision authorizes work, not forwarding the resulting answer, files or failure.
+            self.store.connection.execute(
+                "INSERT INTO task_evidence VALUES(?,?,'prepared',?,?)",
+                (task_id, record['attempt'], (record.get('answer') or record.get('message') or '').strip(), self.now()))
+            return {'dm_sent': False, 'local': True}
         if task.get('desk_local'):
             # Only local desk jobs have this source. Never fall through to platform delivery.
             self.store.connection.execute(
@@ -856,6 +864,13 @@ class Worker:
                                           message=str(exc),question='请先核对本人和数据授权。')
                     self.store.connection.execute('DELETE FROM desk_input WHERE task_id=? AND attempt=?',
                                                   (task_id,attempt))
+                if task.get('private_delivery') and record['state'] == 'done':
+                    owner = self.raw_config.get('target_open_id')
+                    if not owner or not personal.permits(self.home, 'execute', owner):
+                        record.update(state='blocked', kind='permission', answer='', artifacts=[],
+                                      message='本人或执行权限已变化，未交付。', question='请核对授权。')
+                    elif recovered:
+                        desk_flow.check_record(self.home, task, record, self.store.connection)
                 delivery = self._report(task_id, record, group_uuid=uuids['group'],
                                         dm_uuid=uuids['dm'], dm_chat=dm_chat)
                 if self._work_stop.held():

@@ -63,8 +63,7 @@ const START_PATH = '/feishu-bridge/start'
 const REPORT_PATH = '/feishu-bridge/report'
 const DRAFT_PATH = '/feishu-bridge/draft'
 const APPROVE_PATH = '/feishu-bridge/approve'
-const DECLINE_PATH = '/feishu-bridge/decline'
-const TAKE_PATH = '/feishu-bridge/take'
+const DECISION_PATH = '/feishu-bridge/decision'
 
 // 必须与 bridge/store.py 的 Store.SCHEMA_VERSION 一致（tests/schema-constant.test.js 盯着）
 export const EXPECTED_BRIDGE_SCHEMA = 13
@@ -549,41 +548,6 @@ export function summarizeAttention(input, limit = ATTENTION_ROW_LIMIT) {
     entries: entries.length,
     rows: rows.slice(0, cap),
     truncated: rows.length > cap,
-  }
-}
-
-/**
- * 这条 work 事件能不能"接手"（**纯函数**，单测钉住）。
- *
- * lite 模式点「复制」的语义就是接手：派发事件在账本上收口，别让它在每个会话的面板上
- * 一直提示（2026-12-16 真机：批卡后派的 `scope=owner` 事件没人领，面板一直挂着）。
- * 只有 pending/leased 的活能接；已经 done/dead 的说明别人收过了，不能再抢。
- */
-export function takeableEvent(snapshot, eventId) {
-  if (!snapshot || snapshot.ok !== true) {
-    return {
-      ok: false,
-      error: 'bridge-unavailable',
-      message: '读不到 bridge 账本：' + String((snapshot && snapshot.reason) || 'unknown'),
-    }
-  }
-  if (!Number.isInteger(eventId)) {
-    return { ok: false, error: 'eventId-required', message: '缺少 eventId' }
-  }
-  const events = Array.isArray(snapshot.events) ? snapshot.events : []
-  const row = events.find(item => item && item.id === eventId)
-  if (!row) {
-    return { ok: false, error: 'not-pending', message: '这条活已经不在队列里（可能已被别人接走或已完成）' }
-  }
-  if (row.state !== 'pending' && row.state !== 'leased') {
-    return { ok: false, error: 'not-pending', message: '这条活的状态是 ' + String(row.state || '?') + '，不需要再领' }
-  }
-  const payload = payloadOf(row.payload)
-  return {
-    ok: true,
-    eventId,
-    taskId: typeof payload.task_id === 'string' ? payload.task_id : '',
-    chatId: typeof payload.chat_id === 'string' ? payload.chat_id : '',
   }
 }
 
@@ -1133,7 +1097,7 @@ export function createInbox(ctx, config, options = {}) {
       await sweep()
       if (!present) return
       if (holdActive(cfg.bridgeHome)) return
-      // lite 面板只读账本 + 人点「复制」时精确接手：**不再注册/心跳成 panel**。
+      // 精简面板依赖工作台，无需参与消费者心跳。
       // 否则只要面板开着，headless worker 就会为它让路 120s，而 lite 又根本不会 claim
       // 任何新活——白白慢两分钟（2026-12-17 走查）。take 前会按需注册。
       if (cfg.lite) return
@@ -1668,7 +1632,7 @@ export function createInbox(ctx, config, options = {}) {
 
   /** 事件驱动的快速领取：bridge 写库后几十毫秒内就尝试 claim（轮询仍是兜底）。 */
   async function quickClaim() {
-    // lite / sessionWork=false：面板不领活（三动作模式下领活由人点「复制」后在外部会话里做）。
+    // lite / sessionWork=false：面板不领活。
     if (cfg.lite || !cfg.sessionWork) return
     if (runtime.stopping || !presenceActive() || holdActive(cfg.bridgeHome)) return
     const capacity = cfg.reserveLimit
@@ -1739,97 +1703,6 @@ export function createInbox(ctx, config, options = {}) {
     }
   }
 
-  /** 拒绝执行：一条 CLI 命令里做完"取消 + 回话 + 关事件"（桥侧实现，不在面板里拼三步）。 */
-  /**
-   * lite「复制」= **接手**：把派发的 work 事件在账本上收口。
-   *
-   * 为什么必须动账本：`pending` 的 work 事件就是面板"待领"列表的全部来源；只复制文本
-   * 不动账本，同一件事就会在**每个会话**的输入框上方一直提示（2026-12-16 真机）。
-   * 顺序是合同（与 `report()` 一致）：**领取 → ack 同时留痕**；任何一步失败都如实回报，
-   * 不假装接成功（否则事件还在，人却以为收口了）。
-   */
-  async function take(eventId) {
-    const snapshot = await readBridgeSnapshot(cfg.bridgeHome, invoke)
-    const plan = takeableEvent(snapshot, eventId)
-    if (!plan.ok) return plan
-    // lite 不再做常驻心跳；take 是唯一需要 panel 身份的写动作，按需注册一次。
-    if (!(await ensureRegistered())) {
-      return {
-        ok: false,
-        error: 'register-failed',
-        message: '面板没能注册成消费者（bridge 太旧或 CLI 失败），无法接手：'
-          + String(runtime.lastError || ''),
-      }
-    }
-
-    // 租约只覆盖"claim 后马上 note/ack"这几步：正常情况下瞬间 ack 掉；进程若死在这一步，
-    // 事件最多 2 分钟就回队列，不会像 7200s 那样把活锁两小时（2026-12-17 走查）。
-    const lease = Math.max(60, Math.min(cfg.workLeaseSeconds, 120))
-    const claim = parseJsonOutput(await invoke([
-      'events', 'claim', '--consumer', cfg.consumer, '--event', String(eventId),
-      '--lease', String(lease),
-    ]))
-    if (!claim.ok) {
-      return { ok: false, error: 'claim-failed', message: '领取失败：' + String(claim.error || '') }
-    }
-    const row = (Array.isArray(claim.value.events) ? claim.value.events : [])
-      .find(item => item && item.id === eventId)
-    if (!row || !row.claim_token) {
-      // 领不到有两种：别人**已经**接走了（这时算接手成功，别让人以为失败了），
-      // 或者事件刚好被收口（done/dead）——后者才该报错。
-      const after = await readBridgeSnapshot(cfg.bridgeHome, invoke)
-      const latest = after.ok
-        ? (after.events || []).find(item => item && item.id === eventId)
-        : undefined
-      if (latest && latest.state === 'leased') {
-        return {
-          ok: true, eventId, taskId: plan.taskId, chatId: plan.chatId,
-          alreadyTaken: true, consumer: latest.consumer || '',
-        }
-      }
-      return { ok: false, error: 'not-claimable', message: '这条活已经不在队列里（可能已被别人接走或已完成）' }
-    }
-    const token = String(row.claim_token)
-
-    // 桥在 ack 事务内记录接手人、时间与下一步。领取失败不留下虚假接手记录。
-    const ack = parseJsonOutput(await invoke([
-      'events', 'ack',
-      '--consumer', cfg.consumer,
-      '--event', String(eventId),
-      '--claim-token', token,
-    ]))
-    if (!ack.ok) {
-      const live = await eventState(eventId)
-      if (live && live.state === 'done' && live.consumer === cfg.consumer) {
-        return { ok: true, eventId, taskId: plan.taskId, chatId: plan.chatId }
-      }
-      // 收口失败：把事件立刻退回队列，别让它以 panel 名义锁到短租约到期。
-      try {
-        await invoke(['events', 'fail', '--consumer', cfg.consumer,
-          '--event', String(eventId), '--claim-token', token,
-          '--error', 'panel take: ack failed', '--retry-delay', '0'])
-      } catch { /* 退不回就等短租约到期 */ }
-      return {
-        ok: false,
-        error: 'ack-failed',
-        message: '已领到，但收口失败（事件已尽量退回队列，可再点一次复制重试）：'
-          + String(ack.error || ''),
-        taskId: plan.taskId,
-        chatId: plan.chatId,
-      }
-    }
-    return { ok: true, eventId, taskId: plan.taskId, chatId: plan.chatId }
-  }
-
-  async function decline(taskId, reason) {
-    const args = ['task', 'decline', String(taskId)]
-    if (reason) args.push('--reason', String(reason).slice(0, 200))
-    const result = await invoke(args)
-    const parsed = parseJsonOutput(result)
-    if (!parsed.ok) return { ok: false, error: parsed.error || 'decline-failed' }
-    return { ok: true, result: parsed.value }
-  }
-
   return {
     cfg,
     bin,
@@ -1862,8 +1735,6 @@ export function createInbox(ctx, config, options = {}) {
     startWatcher,
     quickClaim,
     start,
-    take,
-    decline,
     report,
     draft,
     decideApproval,
@@ -1875,8 +1746,50 @@ export function createInbox(ctx, config, options = {}) {
 }
 
 /** 面板状态：bridge 快照 + 本进程持有的活 + 配置与错误。 */
+// The lite view uses the same authenticated loopback endpoint as the desktop.
+// Never proxy arbitrary URLs, caller-supplied actions, or the local session to the web client.
+async function ownerDesk(home, body) {
+  const page = join(home, 'workspace.html')
+  const stat = statSync(page)
+  if (!stat.isFile() || stat.size > 4096 || (process.platform !== 'win32' &&
+      ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid()))) throw new Error('workspace permissions')
+  const link = readFileSync(page, 'utf8').match(/href="http:\/\/127\.0\.0\.1:(\d{1,5})\/#([a-zA-Z0-9_-]{48})"/)
+  if (!link) throw new Error('workspace unavailable')
+  const origin = 'http://127.0.0.1:' + link[1]
+  const response = await fetch(origin + '/api', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(14000),
+    headers: { origin, authorization: 'Bearer ' + link[2], 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  const result = await response.json()
+  if (!response.ok || !result || !result.ok) throw new Error('decision unavailable')
+  return result
+}
+
+export async function panelProjection(home, body = null) {
+  const base = { pluginVersion: PLUGIN_VERSION, settings: { lite: true } }
+  try {
+    if (body !== null) {
+      const { taskId, revision, action } = body
+      if (typeof taskId !== 'string' || !/^T[1-9]\d{0,15}$/.test(taskId) ||
+          typeof revision !== 'string' || !/^[a-f0-9]{24}$/.test(revision) ||
+          !['approve','reject','take'].includes(action)) throw new Error('invalid decision')
+      const result = await ownerDesk(home, { action: 'panel', decision: action, taskId, revision })
+      return { ok: true, message: result.message }
+    }
+    const { approvals, tasks, counts, worker } = await ownerDesk(home, { action: 'panel' })
+    if (!Array.isArray(approvals) || !Array.isArray(tasks) || !counts) throw new Error('bad status')
+    return { ...base, ok: true, bridge: { ok: true, schema: EXPECTED_BRIDGE_SCHEMA },
+      health: { ok: true }, approvals, tasks, counts, worker }
+  } catch {
+    if (body !== null) return { ok: false, message: '操作未确认，请刷新并在工作台核对状态、原消息和权限。' }
+    return { ...base, ok: false, bridge: { ok: false, reason: 'workspace-unavailable' } }
+  }
+}
+
 async function buildStatus(inbox) {
   const { cfg, dshVersion } = inbox
+  if (cfg.lite) return panelProjection(cfg.bridgeHome)
   const bridge = await readBridgeSnapshot(cfg.bridgeHome, inbox.invoke)
   const view = inbox.describe()
   const health = inbox.health ? inbox.health() : { ok: true }
@@ -1927,8 +1840,6 @@ async function buildStatus(inbox) {
   if (bridge.ok) {
     const taskById = new Map(bridge.tasks.map(task => [task.id, task]))
     for (const event of bridge.events) {
-      // lite 模式只显示"留给人"的活：scope=worker 的由自动干活端处理（干不了会退回成 owner）。
-      if (cfg.lite && event.scope === 'worker') continue
       const payload = payloadOf(event.payload)
       const taskId = typeof payload.task_id === 'string' ? payload.task_id : ''
       const task = taskId ? taskById.get(taskId) : undefined
@@ -2051,6 +1962,12 @@ export function apply(ctx, config) {
   async function dispatch(route, req, res) {
     try {
       if (rejectedByConnection(req, res)) return
+      const peer = req.socket?.remoteAddress
+      if (inbox.cfg.lite && peer && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer)) {
+        res.statusCode = 403
+        res.end()
+        return
+      }
       inbox.touch()
       const allow = route.method === 'GET' ? 'GET, HEAD' : route.method
       const methodOk = route.method === 'GET'
@@ -2147,35 +2064,15 @@ export function apply(ctx, config) {
     },
     {
       method: 'POST',
-      path: TAKE_PATH,
-      // lite「复制」走这条：接手指的是"把派发事件收口"，不是"替人把活干了"。
+      path: DECISION_PATH,
       handler: async ({ res, body, inbox: target }) => {
-        const eventId = body && Number(body.eventId)
-        if (!Number.isInteger(eventId)) {
-          sendJson(res, 400, { ok: false, error: 'eventId is required' })
-          return
-        }
-        sendJson(res, 200, await target.take(eventId))
-      },
-    },
-    {
-      method: 'POST',
-      path: DECLINE_PATH,
-      // lite 模式「拒绝执行」：一条 CLI 命令闭环（取消 + 回话 + 关事件），面板不拼三步。
-      handler: async ({ res, body, inbox: target }) => {
-        const taskId = body && typeof body.taskId === 'string' ? body.taskId.trim() : ''
-        if (!taskId) {
-          sendJson(res, 400, { ok: false, error: 'taskId is required' })
-          return
-        }
-        const reason = body && typeof body.reason === 'string' ? body.reason : ''
-        const result = await target.decline(taskId, reason)
-        sendJson(res, 200, result)
+        sendJson(res, 200, await panelProjection(target.cfg.bridgeHome, body || {}))
       },
     },
   ]
 
   for (const route of routes) {
+    if (route.path !== STATUS_PATH && inbox.cfg.lite !== (route.path === DECISION_PATH)) continue
     try {
       ctx.effect(() => ctx.webServer.register({
         kind: 'exact',

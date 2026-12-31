@@ -76,7 +76,12 @@ class Handler(BaseHTTPRequestHandler):
             if scope != self.server.scope:
                 raise ValueError("本人会话已变化，请重新启动工作台。")
             op = data["action"]
-            if op == "learning":
+            if op == "panel":
+                from . import routing
+                result = routing.panel(service, data)
+                if (owner, chat, scope) != desk_flow.identity(service):
+                    raise ValueError("本人会话已变化。")
+            elif op == "learning":
                 from . import learning
                 result = learning.handle(service, data)
                 if desk_flow.identity(service)[2] != scope:
@@ -123,10 +128,13 @@ class Handler(BaseHTTPRequestHandler):
                                           store=service.store, chat=chat)
             elif op == "file":
                 item = desk_api.resolve(service, data, None)
-                if not item.get("context") or not item["key"].startswith("T"):
+                private_group = item.get("binding") and item.get("label") in ("待本人核对", "本人已验收")
+                if private_group:
+                    desk_api._confirm_origin(service, item, unchanged=True)
+                if not (item.get("context") or private_group) or not item["key"].startswith("T"):
                     raise ValueError("此处不可打开其他会话的文件。")
                 task = service.store.task_by_card_no(int(item["key"][1:]))
-                if task["attempts"] != item["attempt"] or task["chat_id"] != chat:
+                if task["attempts"] != item["attempt"] or (task["chat_id"] != chat and not private_group):
                     raise ValueError("任务已变化，请刷新。")
                 name, raw = desk_flow.artifact(service.home, task, int(data["index"]), service.store.connection)
                 return self.send_bytes(200, raw, "application/octet-stream", name)

@@ -399,7 +399,11 @@ def material_facts(requirement, value):
 
 
 def check_record(home, task, record, db=None, *, expected_total=None):
-    if not task.get("desk_local") or record["state"] != "done":
+    if not (task.get("desk_local") or task.get("private_delivery")) or record["state"] != "done":
+        return
+    if task.get("private_delivery") and not record.get("artifacts") and not (record.get("answer") or "").strip():
+        record.update(state="blocked", kind="verification", answer="", message="未取得可核对的结果。",
+                      question="请核对执行记录，不要直接重发。")
         return
     checks = []
     required=requested_csv(task)

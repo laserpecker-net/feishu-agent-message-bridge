@@ -3,6 +3,7 @@
  *
  * 数据全部来自 Host 半的同源路由（不发任何跨域请求）：
  *   GET  feishu-bridge/status            任务列表 + 面板保留状态 + 健康信息
+ *   POST feishu-bridge/decision          精简面板：批准派发 / 不批准 / 接手
  *   POST feishu-bridge/start             领取并开工（注入会话、切工作目录）
  *   POST feishu-bridge/release           退回给机器（交还 headless）
  *   POST feishu-bridge/draft             读会话里最后一条回复当草稿
@@ -69,6 +70,28 @@ window.__ModuleLoader__.load({
         gap: '4px',
         paddingTop: '6px',
         borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.18))',
+      },
+      sections: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+      },
+      section: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px',
+      },
+      sectionHead: {
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: '8px',
+      },
+      sectionTitle: {
+        fontSize: '12px',
+        lineHeight: '18px',
+        fontWeight: 600,
+        color: 'var(--dsw-alias-label-primary, #111827)',
       },
       firstRow: {
         display: 'flex',
@@ -187,6 +210,7 @@ window.__ModuleLoader__.load({
 
     function bridgeReason(reason) {
       switch (reason) {
+        case 'workspace-unavailable': return '请检查工作台连接、接收权限和本人身份'
         case 'db-missing': return 'bridge 状态库不存在'
         case 'schema-mismatch': return 'bridge 版本未适配'
         case 'sqlite-unavailable': return '当前 Node 不支持只读 sqlite'
@@ -360,29 +384,6 @@ window.__ModuleLoader__.load({
       const [draftBusy, setDraftBusy] = React.useState(false)
       const [sendBusy, setSendBusy] = React.useState(false)
       const [note, setNote] = React.useState(null)
-      // 「三动作」模式的本地状态：倒计时、已复制、已拒绝、已忽略。
-      const lite = props.lite === true
-      const [liteSeconds, setLiteSeconds] = React.useState(60)
-      const [liteState, setLiteState] = React.useState(null)   // copied | declined | ignored
-      const [liteError, setLiteError] = React.useState(null)
-      const [liteBusy, setLiteBusy] = React.useState(false)
-      const [liteElsewhere, setLiteElsewhere] = React.useState('')
-
-      // 60 秒不动作 = 默认不予处理（只在页面可见时计时；切走就暂停，避免人不在时自动跳掉）。
-      React.useEffect(() => {
-        if (!lite || liteState) return undefined
-        const timer = setInterval(() => {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-          setLiteSeconds(value => {
-            if (value <= 1) {
-              setLiteState(current => (current || 'ignored'))
-              return 0
-            }
-            return value - 1
-          })
-        }, 1000)
-        return () => clearInterval(timer)
-      }, [lite, liteState])
 
       const reserved = task.phase === 'reserved'
       const working = task.phase === 'working'
@@ -405,28 +406,6 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy(null)
         }
-      }
-
-      if (lite) {
-        return renderLiteRow({
-          task, liteState, liteSeconds, liteError, liteBusy, liteElsewhere,
-          onCopied: (alreadyTaken, consumer) => {
-            if (alreadyTaken) {
-              setLiteElsewhere(String(consumer || ''))
-              setLiteState('copied-elsewhere')
-            } else {
-              setLiteState('copied')
-            }
-          },
-          onError: message => setLiteError(message),
-          onIgnore: () => setLiteState('ignored'),
-          onDeclined: queued => setLiteState(queued ? 'declined' : 'declined-silent'),
-          onRefresh: props.onRefresh,
-          first: props.first,
-          setBusy: setLiteBusy,
-          busy: liteBusy,
-          setState: setLiteState,
-        })
       }
 
       const onStart = () => run('start', 'feishu-bridge/start', { eventId: task.eventId, sessionId }, '开工')
@@ -558,70 +537,31 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * lite 模式的任务文案：复制出去就能在新会话里闭环。
-     *
-     * `options.taken` = 面板已经替你接手（`/feishu-bridge/take` 把派发事件收口了）：
-     * 那时不该再让人跑一遍 claim/ack，否则等于让同一条活被领两次。
+     * 精简面板只使用精简 GET 的约定字段：
+     * pluginVersion / settings.lite / bridge / worker / health / counts / approvals / tasks。
+     * 写动作只有 decision；不读取会话，也不自动跳过。
      */
-    function liteTaskText(task, options) {
-      const taken = Boolean(options && options.taken)
-      const alreadyTaken = Boolean(options && options.alreadyTaken)
-      const lines = []
-      lines.push('【飞书任务 ' + String(task.taskId || task.eventId || '') + '】' + String(task.title || ''))
-      lines.push('来源会话：' + String(task.chatId || '（未知）'))
-      if (task.messageId) lines.push('原始消息：' + String(task.messageId))
-      lines.push('')
-      lines.push('任务要求：')
-      lines.push(String(task.requirement || task.originText || '（没有正文，去看来源消息）'))
-      lines.push('')
-      if (alreadyTaken) {
-        // 已被别的 consumer 持有租约：事件**没有**被面板收口，不能写成"已接手"，
-        // 否则会让人在对方正在干的时候并发 task finish（2026-12-17 审计）。
-        lines.push('（这条活已被别处接手：' + String((options && options.consumer) || '别的消费者')
-          + '；事件仍在租约中，面板没有收口、没有重复领取。）')
-        lines.push('请先确认对方是否还在干；不要重复领取，也不要重复回填/收尾。')
-        lines.push('如果确认对方已停下、要由你接手：等租约到期（或让对方释放）后再点一次「复制」。')
-        return lines.join('\n')
-      }
-      if (taken) {
-        // 面板已经在账本上接手了（事件 done）：只剩"干完回填"这一步。
-        lines.push('（面板已替你接手这条活，事件已收口；不用再 claim / ack。）')
-        lines.push('干完回填（dsh-manual 没注册过时先跑第一行，幂等）：')
-        lines.push('feishu-bridge events register --consumer dsh-manual --kind dsh --role worker')
-        lines.push('# 先回一句到群里：')
-        lines.push('feishu-bridge events say --consumer dsh-manual --chat '
-          + String(task.chatId || '') + ' --body-file -')
-        lines.push('# 再把账本收口（产物登记在 --artifacts-dir）：')
-        lines.push('feishu-bridge task finish ' + String(task.taskId || '')
-          + ' --body-file - --artifacts-dir <产物目录>')
-        return lines.join('\n')
-      }
-      lines.push('① 领走这条活（在你的会话里执行；第一次先注册消费者）：')
-      lines.push('feishu-bridge events register --consumer dsh-manual --kind dsh --role worker')
-      lines.push('feishu-bridge events claim --consumer dsh-manual --event '
-        + String(task.eventId) + ' --lease 14400')
-      lines.push('② 干完回填（按顺序执行；把 TOKEN 换成第①步返回的 claim_token）：')
-      lines.push('（第①步的输出里找 "claim_token"；前面若有一行日志属于 stderr，忽略它）')
-      lines.push('# 先回一句到群里：')
-      lines.push('feishu-bridge events say --consumer dsh-manual --chat '
-        + String(task.chatId || '') + ' --body-file -')
-      lines.push('# 再把账本收口（--keep-event：事件留给下一行 ack 收口）：')
-      lines.push('feishu-bridge task finish ' + String(task.taskId || '')
-        + ' --keep-event --body-file - --artifacts-dir <产物目录>')
-      lines.push('# 最后关掉这条事件：')
-      lines.push('feishu-bridge events ack --consumer dsh-manual --event '
-        + String(task.eventId) + ' --claim-token TOKEN')
-      return lines.join('\n')
+    function cardTitle(item) {
+      const title = String((item && item.title) || '').trim() || '未命名任务'
+      const cardNo = item && item.cardNo !== null && item.cardNo !== undefined
+        ? String(item.cardNo).trim()
+        : ''
+      return cardNo ? '#' + cardNo + ' ' + title : title
+    }
+
+    function taskSummary(task) {
+      return cardTitle(task) + '\n未经授权，不得执行或对外转发。'
     }
 
     async function copyText(text) {
       try {
-        if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
           await navigator.clipboard.writeText(text)
           return true
         }
       } catch { /* 落到下面的兜底 */ }
       try {
+        if (typeof document === 'undefined') return false
         const area = document.createElement('textarea')
         area.value = text
         area.style.position = 'fixed'
@@ -636,110 +576,255 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** lite 模式的一行：看信息 + 三个动作（复制 / 拒绝执行 / 不予处理），60 秒不动作就跳过。 */
-    function renderLiteRow(props) {
+    async function postDecision(body) {
+      const response = await fetch(new URL('feishu-bridge/decision', document.baseURI).toString(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      let payload = null
+      try { payload = await response.json() } catch { payload = null }
+      if (payload && typeof payload === 'object') return payload
+      throw new Error('HTTP ' + String(response.status))
+    }
+
+    function LiteTaskRow(props) {
       const task = props.task
-      const done = props.liteState
-      const runDecline = async () => {
-        if (props.busy) return
-        props.setBusy(true)
-        try {
-          const result = await postJson('feishu-bridge/decline', { taskId: task.taskId })
-          if (!result || result.ok !== true) {
-            throw new Error((result && (result.error || result.message)) || '拒绝失败')
-          }
-          const queued = Boolean(result.result && result.result.message_queued)
-          props.onDeclined(queued)
-          if (props.onRefresh) await props.onRefresh()
-        } catch (error) {
-          props.onError('拒绝失败：' + errorText(error, '未知错误'))
-        } finally {
-          props.setBusy(false)
-        }
-      }
-      const onCopy = async () => {
-        if (props.busy) return
-        props.setBusy(true)
-        // 「复制」= 接手：先把派发事件在账本上收口，再复制文案。只复制不动账本，
-        // 同一件事就会在每个会话的面板上一直提示（2026-12-16 真机就是这么卡住的）。
-        let taken = { ok: false }
-        try {
-          taken = await postJson('feishu-bridge/take', { eventId: task.eventId })
-        } catch (error) {
-          taken = { ok: false, message: errorText(error, '接手失败') }
-        } finally {
-          props.setBusy(false)
-        }
-        const ok = await copyText(liteTaskText(task, {
-          taken: taken.ok === true && !taken.alreadyTaken,
-          alreadyTaken: Boolean(taken.ok === true && taken.alreadyTaken),
-          consumer: taken.consumer || '',
-        }))
-        if (!ok) {
-          props.onError('复制失败：浏览器拦了剪贴板，点开任务后手动选中复制')
-          return
-        }
-        if (taken.ok === true) {
-          props.onCopied(Boolean(taken.alreadyTaken), taken.consumer)
-          if (props.onRefresh) await props.onRefresh()
-          return
-        }
-        // 接手没成（多半是已被别人领走）：文案里保留手工 claim 的两步，并说明原因。
-        props.onError('已复制，但自动接手没成：' + String((taken && (taken.message || taken.error)) || '未知原因'))
-      }
-      const meta = '来源 ' + String(task.chatId || '?') + ' · 事件 ' + String(task.eventId)
+      const taken = task.phase === 'taken'
+      const waited = waitedLabel(task.waitingSeconds)
       return h('div', { style: props.first ? styles.firstRow : styles.row },
-        h('div', { style: styles.title }, task.title || '未命名任务'),
+        h('div', { style: styles.title }, cardTitle(task)),
         h('div', { style: styles.meta },
-          h('span', { style: styles.badge }, '待处理'),
-          h('span', null, meta),
-          !done ? h('span', { style: styles.note }, String(props.liteSeconds) + ' 秒后自动跳过') : null),
+          h('span', { style: styles.badge }, taken ? '已接手' : '待接手'),
+          waited ? h('span', null, waited) : null),
+        h('div', { style: styles.actions },
+          taken
+            ? h('span', { style: styles.note }, '去工作台继续跟进交付')
+            : h('button', {
+              type: 'button',
+              style: { ...styles.button, ...styles.buttonPrimary, ...(props.busy ? { opacity: 0.6 } : {}) },
+              disabled: props.busy,
+              onClick: () => props.onTake(task),
+            }, props.busyKey === String(task.taskId) + ':take' ? '接手处理中…' : '我来接手'),
+          h('button', {
+            type: 'button',
+            style: styles.button,
+            onClick: () => props.onCopy(task),
+          }, '复制摘要')))
+    }
+
+    function LiteApprovalRow(props) {
+      const card = props.card
+      const waited = waitedLabel(card.waitingSeconds)
+      return h('div', { style: props.first ? styles.firstRow : styles.row },
+        h('div', { style: styles.title }, cardTitle(card)),
         h('div', { style: styles.meta },
-          h('span', null, String(task.requirement || task.originText || '').slice(0, 120))),
-        (Array.isArray(task.needs) && task.needs.length > 0) || task.openQuestion
-          ? h('div', { style: styles.meta },
-            h('span', { style: styles.note },
-              (Array.isArray(task.needs) && task.needs.length
-                ? '能力：' + task.needs.join('、')
-                : '能力：没标（按边界外）')
-              + (task.openQuestion ? ' · ' + String(task.openQuestion) : '')))
-          : null,
-        done === 'copied'
-          ? h('div', { style: styles.note },
-            '已接手（派发事件已收口，其它会话不会再提示）。回填命令已复制到剪贴板，干完跑一下即可。')
-          : null,
-        done === 'copied-elsewhere'
-          ? h('div', { style: styles.note },
-            '这条已被别处接走（' + String(props.liteElsewhere || '别的消费者')
-            + '），面板没有重复领取；请先确认对方是否在办，不要重复回填/收尾。')
-          : null,
-        done === 'declined' ? h('div', { style: styles.note }, '已拒绝，并回了对方一句"现在不方便"。') : null,
-        done === 'declined-silent'
-          ? h('div', { style: styles.note }, '已拒绝（这条没有回话：同群刚才已回过，或任务已经结束）。')
-          : null,
-        done === 'ignored'
-          ? h('div', { style: styles.note }, '已跳过（不领、不回话；这条活还在队列里等）。') : null,
-        props.liteError ? h('div', { style: styles.noteError }, props.liteError) : null,
-        done
-          ? null
-          : h('div', { style: styles.actions },
+          h('span', { style: styles.badge }, '待批'),
+          waited ? h('span', null, waited) : null),
+        h('div', { style: styles.actions },
+          h('button', {
+            type: 'button',
+            style: { ...styles.button, ...styles.buttonPrimary, ...(props.busy ? { opacity: 0.6 } : {}) },
+            disabled: props.busy,
+            onClick: () => props.onDecide(card, 'approve'),
+          }, props.busyKey === String(card.taskId) + ':approve' ? '批准中…' : '批准派发'),
+          h('button', {
+            type: 'button',
+            style: { ...styles.button, ...styles.buttonDanger, ...(props.busy ? { opacity: 0.6 } : {}) },
+            disabled: props.busy,
+            onClick: () => props.onDecide(card, 'reject'),
+          }, props.busyKey === String(card.taskId) + ':reject' ? '处理中…' : '不批准')))
+    }
+
+    function LiteSection(props) {
+      const items = Array.isArray(props.items) ? props.items : []
+      const shown = props.showAll ? items : items.slice(0, MAX_ROWS)
+      return h('div', { style: styles.section },
+        h('div', { style: styles.sectionHead },
+          h('span', { style: styles.sectionTitle }, String(props.title) + '（' + String(items.length) + '）'),
+          props.note ? h('span', { style: styles.note }, props.note) : null,
+          items.length > MAX_ROWS
+            ? h('button', {
+              type: 'button',
+              style: { ...styles.button, marginLeft: 'auto' },
+              onClick: props.onToggleAll,
+            }, props.showAll ? '收起列表' : '查看全部（' + String(items.length) + '）')
+            : null),
+        shown.map((item, index) => props.renderRow(item, index)))
+    }
+
+    function LitePanel(props) {
+      const data = props.data || {}
+      const bridge = data.bridge || {}
+      const worker = data.worker || {}
+      const counts = data.counts || {}
+      const approvals = Array.isArray(data.approvals) ? data.approvals : []
+      const tasks = Array.isArray(data.tasks) ? data.tasks : []
+      const pendingTasks = tasks.filter(task => task && task.phase === 'pending')
+      const takenTasks = tasks.filter(task => task && task.phase === 'taken')
+      const pendingCount = Number(counts.pending) || 0
+      const heldCount = Number(counts.held) || 0
+      const approvalCount = Number(counts.pendingApproval) || 0
+      const attentionCount = Number(counts.attention) || 0
+      const elsewhereCount = Number(counts.elsewhere) || 0
+      const [expanded, setExpanded] = React.useState(true)
+      const [showAll, setShowAll] = React.useState(false)
+      const [busy, setBusy] = React.useState(null)
+      const [notice, setNotice] = React.useState(null)
+      const busyKey = busy ? String(busy.taskId) + ':' + String(busy.action) : ''
+
+      const decide = async (item, action) => {
+        if (busy) return
+        setBusy({ taskId: item.taskId, action })
+        setNotice(null)
+        let next = null
+        try {
+          const result = await postDecision({
+            taskId: item.taskId,
+            revision: item.revision,
+            action,
+          })
+          if (!result || result.ok !== true) {
+            throw new Error((result && result.message) || '未知原因')
+          }
+          next = {
+            ok: true,
+            text: action === 'approve' ? '已批准派发'
+              : action === 'reject' ? '已不批准' : '已接手，去工作台继续跟进',
+          }
+        } catch (error) {
+          next = { ok: false, text: '操作失败：' + errorText(error, '未知错误') }
+        }
+        setBusy(null)
+        setNotice(next)
+        if (props.onRefresh) {
+          try {
+            await props.onRefresh()
+          } catch (error) {
+            setNotice({ ok: false, text: '刷新失败：' + errorText(error, '未知错误') })
+          }
+        }
+      }
+
+      const copySummary = async task => {
+        const ok = await copyText(taskSummary(task))
+        setNotice(ok
+          ? { ok: true, text: '摘要已复制' }
+          : { ok: false, text: '复制失败：浏览器拦了剪贴板，请手动选中标题与卡号' })
+      }
+
+      if (bridge.ok !== true) {
+        return h('div', { style: styles.pill, role: 'status' },
+          h('span', { style: dotStyle('warn') }),
+          h('span', { style: styles.badgeWarn }, '飞书桥 · ' + bridgeReason(bridge.reason)),
+          h('span', { style: styles.note }, 'v' + String(data.pluginVersion || '?')))
+      }
+
+      if (approvals.length === 0 && pendingTasks.length === 0 && takenTasks.length === 0
+          && attentionCount === 0 && elsewhereCount === 0) {
+        return h('div', {
+          style: { ...styles.pill, flexDirection: 'column', alignItems: 'flex-start' },
+          role: 'status',
+          title: 'bridge schema ' + String(bridge.schema),
+        },
+        h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '8px' } },
+          h('span', { style: dotStyle('active') }),
+          h('span', null, '飞书桥 · 已连接')),
+        h('span', { style: styles.note }, '无待批或待接手；后台任务请看工作台。'),
+        h('span', { style: styles.note }, 'v' + String(data.pluginVersion || '?')))
+      }
+
+      const workerText = worker.online === true
+        ? '后台执行端在线'
+        : '后台执行端离线，后台任务会排队；请到工作台查看。'
+      return h('div', { style: styles.wrap, role: 'status' },
+        h('div', { style: styles.card },
+          h('div', { style: { ...styles.header, flexWrap: 'wrap' } },
+            h('span', {
+              style: dotStyle(attentionCount > 0 ? 'warn'
+                : ((approvals.length > 0 || pendingTasks.length > 0) ? 'active' : 'idle')),
+            }),
+            h('span', null, '飞书桥 · 待批 ' + String(approvalCount)
+              + ' · 待接手 ' + String(pendingCount)
+              + (heldCount > 0 ? ' · 已接手 ' + String(heldCount) : '')
+              + (attentionCount > 0 ? ' · 待核查 ' + String(attentionCount) : '')),
+            h('span', { style: styles.note }, 'v' + String(data.pluginVersion || '?')),
             h('button', {
               type: 'button',
-              style: { ...styles.button, ...styles.buttonPrimary },
-              onClick: onCopy,
-            }, '复制任务信息'),
-            h('button', {
-              type: 'button',
-              style: { ...styles.button, ...styles.buttonDanger },
-              disabled: props.busy,
-              onClick: runDecline,
-            }, props.busy ? '处理中…' : '拒绝执行'),
-            h('button', {
-              type: 'button',
-              style: styles.button,
-              disabled: props.busy,
-              onClick: props.onIgnore,
-            }, '不予处理')))
+              style: { ...styles.button, marginLeft: 'auto' },
+              onClick: () => setExpanded(value => !value),
+            }, expanded ? '收起' : '展开')),
+          h('div', { style: styles.note }, workerText),
+          notice ? h('div', { style: notice.ok ? styles.note : styles.noteError }, notice.text) : null,
+          expanded
+            ? h('div', { style: styles.sections },
+              approvals.length > 0
+                ? h(LiteSection, {
+                  key: 'approvals',
+                  title: '待批',
+                  note: '批准后派发',
+                  items: approvals,
+                  showAll,
+                  onToggleAll: () => setShowAll(value => !value),
+                  renderRow: (card, index) => h(LiteApprovalRow, {
+                    key: 'approval:' + String(card.taskId),
+                    card,
+                    first: index === 0,
+                    busy: Boolean(busy),
+                    busyKey,
+                    onDecide: decide,
+                  }),
+                })
+                : null,
+              pendingTasks.length > 0
+                ? h(LiteSection, {
+                  key: 'pending',
+                  title: '待接手',
+                  note: '接手后到工作台继续',
+                  items: pendingTasks,
+                  showAll,
+                  onToggleAll: () => setShowAll(value => !value),
+                  renderRow: (task, index) => h(LiteTaskRow, {
+                    key: 'task:' + String(task.taskId),
+                    task,
+                    first: index === 0,
+                    busy: Boolean(busy),
+                    busyKey,
+                    onTake: item => decide(item, 'take'),
+                    onCopy: copySummary,
+                  }),
+                })
+                : null,
+              takenTasks.length > 0
+                ? h(LiteSection, {
+                  key: 'taken',
+                  title: '已接手待交付',
+                  note: '去工作台继续跟进',
+                  items: takenTasks,
+                  showAll,
+                  onToggleAll: () => setShowAll(value => !value),
+                  renderRow: (task, index) => h(LiteTaskRow, {
+                    key: 'task:' + String(task.taskId),
+                    task,
+                    first: index === 0,
+                    busy: Boolean(busy),
+                    busyKey,
+                    onTake: item => decide(item, 'take'),
+                    onCopy: copySummary,
+                  }),
+                })
+                : null,
+              attentionCount > 0
+                ? h('div', { style: styles.section },
+                  h('div', { style: styles.sectionHead },
+                    h('span', { style: styles.sectionTitle }, '待核查异常（' + String(attentionCount) + '）')),
+                  h('div', { style: styles.note }, '请到工作台核对；面板不展示正文或来源群。'))
+                : null,
+              elsewhereCount > 0
+                ? h('div', { style: styles.note },
+                  '另有 ' + String(elsewhereCount) + ' 条在别处处理中，本面板不重复显示。')
+                : null)
+            : null))
     }
 
     function healthLines(data) {
@@ -762,21 +847,19 @@ window.__ModuleLoader__.load({
           + '）：任务仍落在 ' + String(workspace.path || '') + '，只是不在工作区列表里' })
       }
       // 默认把活交给自动干活端：它不在线时 worker 活会排队，必须在面板上说清（不然就是
-      // "没人干也没人知道"）。lite 面板上展示的是留给人做的活，不受 worker 离线影响。
+      // "没人干也没人知道"）。
       if (data && data.worker && data.worker.online === false
           && data.settings && data.settings.sessionWork !== true
           && !(data.bridge && data.bridge.degraded === 'cli')) {
         const ago = data.worker.lastSeenAgoSec === null || data.worker.lastSeenAgoSec === undefined
           ? '从来没上线过'
           : ('最后在线 ' + String(data.worker.lastSeenAgoSec) + ' 秒前')
-        const liteNote = data.settings && data.settings.lite === true
-          ? '（面板上留给人做的活不受影响；边界内自动活会排队，30 分钟后改留给人）'
-          : '；要马上干，把面板配置 sessionWork 打开后在会话里开工'
-        lines.push({ warn: true, text: '自动干活端不在线（' + ago + '）：边界内的自动活会排队' + liteNote })
+        lines.push({ warn: true, text: '自动干活端不在线（' + ago + '）：边界内的自动活会排队'
+          + '；要马上干，把面板配置 sessionWork 打开后在会话里开工' })
       }
       if (health.lastError) lines.push({ text: String(health.lastError), warn: true })
       if (health.lastNotice) lines.push({ text: String(health.lastNotice), warn: false })
-      if (health.registered === false && !(data && data.settings && data.settings.lite === true)
+      if (health.registered === false
           && data && Array.isArray(data.tasks) && data.tasks.length > 0) {
         lines.push({ warn: true, text: '没有注册成 panel 消费者：bridge 可能太旧（不支持 --role panel），面板只能看、不能领' })
       }
@@ -801,8 +884,13 @@ window.__ModuleLoader__.load({
           const response = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' })
           if (!response.ok) throw new Error('HTTP ' + String(response.status))
           const data = await response.json()
-          if (!data || data.ok !== true) setState({ phase: 'error', message: 'Host 半不可用' })
-          else setState({ phase: 'ready', data })
+          if (data && data.settings && data.settings.lite === true) {
+            setState({ phase: 'ready', data })
+          } else if (!data || data.ok !== true) {
+            setState({ phase: 'error', message: 'Host 半不可用' })
+          } else {
+            setState({ phase: 'ready', data })
+          }
         } catch (error) {
           setState({ phase: 'error', message: errorText(error, '未知错误') })
         }
@@ -838,6 +926,9 @@ window.__ModuleLoader__.load({
         }
 
         const data = state.data || {}
+        if (data.settings && data.settings.lite === true) {
+          return h(LitePanel, { data, onRefresh: load })
+        }
         const bridge = data.bridge || {}
         const health = data.health || {}
         if (bridge.ok !== true) {
@@ -975,7 +1066,6 @@ window.__ModuleLoader__.load({
                 key: String(task.eventId),
                 task,
                 sessionId,
-                lite: Boolean(data && data.settings && data.settings.lite),
                 sessionWork: Boolean(data && data.settings && data.settings.sessionWork),
                 first: approvals.length === 0 && attentionRows.length === 0 && index === 0,
                 onRefresh: load,

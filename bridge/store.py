@@ -860,10 +860,20 @@ class Store:
                 self.connection.execute("""CREATE TABLE IF NOT EXISTS work_delivery (
                     row_id INTEGER PRIMARY KEY REFERENCES outbox(row_id), task_id TEXT NOT NULL,
                     attempt INTEGER NOT NULL)""")
+                # Additive tables. A draft remains actionable even when the DM channel is limited.
+                self.connection.execute("""CREATE TABLE IF NOT EXISTS task_notice (
+                    task_id TEXT PRIMARY KEY, status TEXT NOT NULL, changed REAL NOT NULL)""")
+                self._protect_existing(self.connection)
+                self.connection.execute("""CREATE TABLE IF NOT EXISTS task_evidence (
+                    task_id TEXT, attempt INTEGER, kind TEXT, evidence TEXT NOT NULL,
+                    changed REAL NOT NULL, PRIMARY KEY(task_id,attempt))""")
+                self.connection.execute("""CREATE TABLE IF NOT EXISTS message_route (
+                    event_id INTEGER PRIMARY KEY, message_id TEXT, outcome TEXT NOT NULL)""")
                 # 一条提醒绑定唯一 outbox 行，终态与发送记录在同一写事务更新。
                 self.connection.execute("""CREATE TABLE IF NOT EXISTS reminder_delivery (
                     reminder_id INTEGER PRIMARY KEY REFERENCES reminders(id), notified INTEGER DEFAULT 0,
                     row_id INTEGER NOT NULL UNIQUE REFERENCES outbox(row_id))""")
+                self._close_withdrawn(self.connection)
                 self.connection.execute("""CREATE TRIGGER IF NOT EXISTS reminder_outcome
                     AFTER UPDATE OF state ON outbox WHEN NEW.kind='say'
                     BEGIN
@@ -1540,6 +1550,18 @@ class Store:
                            (row['inbox_id'],))
             return True
 
+    @staticmethod
+    def _close_withdrawn(db, mid=None):
+        # Only a confirmed platform rejection AND a recalled source, with no send receipt.
+        # Never touch uncertain, file, reminder, or result deliveries.
+        db.execute("""UPDATE outbox SET state='dropped',next_due=0
+            WHERE kind='say' AND state='needs_attention' AND reply_id IS NULL
+            AND error='The message was withdrawn.' AND (? IS NULL OR inbox_id=?)
+            AND EXISTS (SELECT 1 FROM inbox i WHERE i.id=outbox.inbox_id AND i.state='completed'
+                        AND i.error='source recalled; nothing to send')
+            AND NOT EXISTS (SELECT 1 FROM work_delivery WHERE row_id=outbox.row_id)
+            AND NOT EXISTS (SELECT 1 FROM reminder_delivery WHERE row_id=outbox.row_id)""", (mid, mid))
+
     def fail_outbox(self, row_id, attempt, now, error, delay, permanent=False):
         with self._transaction() as db:
             row = db.execute('SELECT * FROM outbox WHERE row_id=?', (row_id,)).fetchone()
@@ -1564,6 +1586,8 @@ class Store:
             db.execute(
                 "UPDATE outbox SET state=?,error=?,next_due=?,attempt_id=NULL,"
                 "lease_until=NULL WHERE row_id=?", (state, error, now + max(0, delay), row_id))
+            if row['kind'] == 'say' and state == 'needs_attention' and row['inbox_id']:
+                self._close_withdrawn(db, row['inbox_id'])
             if state in ('needs_attention', 'outcome_unknown') and row['kind'] == 'reply' and row['inbox_id']:
                 db.execute("UPDATE inbox SET state='needs_attention',error=? WHERE id=?",
                            (error, row['inbox_id']))
@@ -1613,6 +1637,7 @@ class Store:
                 db.execute(
                     "UPDATE inbox SET state='completed',error=?,next_due=0 WHERE id=?",
                     (inbox_error[:500], row['inbox_id']))
+                self._close_withdrawn(db, row['inbox_id'])
             return True
 
     #: 只有这两类错误是「判据错了」而不是「消息真有问题」：含 @ 的回复曾被逐字比较误判
@@ -2067,6 +2092,25 @@ class Store:
                        (float(now) + float(lease_seconds), event_id))
             return True
 
+    def _accept_human(self, db, task, event_id, consumer, now):
+        db.execute("UPDATE events SET scope='owner' WHERE id=?", (event_id,))
+        db.execute("INSERT INTO task_takeovers VALUES (?,?,?,?)",
+                   (task['id'], task['attempts'], consumer, now))
+        self.note_task(task['id'], '本人接手，等待交付记录', now)
+
+    def take_owner(self, task_id, attempt, event_id, consumer, now):
+        with self._transaction() as db:
+            task = db.execute("SELECT t.id,t.attempts " + self.CURRENT_WORK + """
+                AND t.id=? AND t.attempts=? AND t.state IN ('running','blocked')
+                AND e.id=? AND e.scope='owner' AND e.state='pending' AND e.next_due<=?
+                AND NOT EXISTS (SELECT 1 FROM task_takeovers h WHERE h.task_id=t.id AND h.attempt=t.attempts)
+                """, (task_id, attempt, event_id, now)).fetchone()
+            if not task:
+                raise ValueError("派发已变化，请刷新后核对接手人。")
+            db.execute("""UPDATE events SET state='done',consumer=?,claimed_at=?,acked_at=?,
+                          attempts=attempts+1,lease_until=NULL WHERE id=?""", (consumer,now,now,event_id))
+            self._accept_human(db, task, event_id, consumer, now)
+
     def ack_event(self, consumer, event_id, now, *, claim_token=None):
         """收掉一个"没有回复义务"的事件：``attention`` 与 ``work``。
 
@@ -2089,10 +2133,7 @@ class Store:
                 task = db.execute("SELECT t.id,t.attempts " + self.CURRENT_WORK +
                                   " AND t.state IN ('running','blocked') AND e.id=?", (event_id,)).fetchone()
                 if task:
-                    db.execute("UPDATE events SET scope='owner' WHERE id=?", (event_id,))
-                    db.execute("INSERT INTO task_takeovers VALUES (?,?,?,?)",
-                               (task['id'], task['attempts'], consumer, now))
-                    self.note_task(task['id'], '人工接手：%s，完成后请用 task finish 收尾' % consumer, now)
+                    self._accept_human(db, task, event_id, consumer, now)
             return True
 
     def fail_event(self, consumer, event_id, now, error, retry_delay=30, permanent=False, max_attempts=5,
@@ -2518,6 +2559,9 @@ class Store:
         if row is None:
             return None
         task = dict(row)
+        notice = dbc.execute("SELECT status FROM task_notice WHERE task_id=?", (task["id"],)).fetchone()
+        if notice:
+            task.update(private_delivery=True, notice=notice[0])
         if dbc.execute('SELECT 1 FROM desk_local WHERE task_id=?',(task['id'],)).fetchone():
             task['desk_local'] = True
         if task.get('state') in ('running', 'blocked'):
@@ -2606,7 +2650,7 @@ class Store:
         """只认本轮的派活、接手及结果投递记录，不能把批准时间当成实际开工时间。"""
         with self._lock:
             event = self.connection.execute(
-                'SELECT e.scope,e.state,e.claimed_at,e.lease_until ' + self.CURRENT_WORK +
+                'SELECT e.id,e.created_at,e.scope,e.state,e.claimed_at,e.lease_until ' + self.CURRENT_WORK +
                 ' AND t.id=?', (task_id,)).fetchone()
             rows = self.connection.execute(
                 """SELECT o.state,o.kind,o.attach,o.chat_id,t.chat_id AS target,t.artifacts
@@ -2632,6 +2676,8 @@ class Store:
                 files_match = False
         live = bool(event and event['state'] == 'leased' and (event['lease_until'] or 0) > now)
         return {'scope': event['scope'] if event else None,
+                'event_id': event['id'] if event else None,
+                'queued_at': event['created_at'] if event else None,
                 'local': local is not None, 'local_summary': local['summary'] if local else None,
                 'state': event['state'] if event else None,
                 'live': live, 'claimed_at': event['claimed_at'] if live else None,
@@ -2942,16 +2988,8 @@ class Store:
                        (card, float(now), task_id))
             return bool(db.total_changes)
 
-    def decline_task(self, task_id, now, *, reason='', notify=True, quiet_seconds=600,
-                     message=None, chat_override=None):
-        """主人拒绝执行：取消任务 + 回一句"现在不方便" + 关掉对应 work 事件（一条事务）。
-
-        为什么做成**一个方法**：这三件事必须一起发生——只取消不回话，群里的人还在等；
-        只回话不关事件，面板/干活端下一轮又会把它当成新活领走。分开调用一定会出现"半成品"。
-        幂等：重复调用不会再发第二条（outbox 幂等键）+ 已终态直接返回 already。
-        节流：同一个群 ``quiet_seconds`` 内最多发一条"不方便"，避免人不在时刷屏。
-        """
-        from hashlib import sha256 as _sha256
+    def decline_task(self, task_id, now, *, reason=''):
+        """取消并关闭派发。私人决定不产生对外消息。"""
         with self._transaction() as db:
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
             if row is None:
@@ -2969,33 +3007,11 @@ class Store:
                           'outcome': 'note', 'note': note, 'at_ms': int(now * 1000)})
             db.execute("UPDATE tasks SET state='cancelled',steps=?,updated_at=? WHERE id=?",
                        (json.dumps(steps, ensure_ascii=False), now, task_id))
-            message_queued = False
-            if notify:
-                chat_id = chat_override or row['chat_id']
-                body = (message or '这会儿不太方便，这条我先不办了。').strip()
-                if chat_id and body:
-                    uid = self.safe_outbox_uuid('task-decline:%s' % task_id)
-                    existing = db.execute('SELECT row_id FROM outbox WHERE uuid=?',
-                                          (uid,)).fetchone()
-                    throttled = False
-                    if existing is None and quiet_seconds:
-                        recent = db.execute(
-                            "SELECT MAX(created_at) AS seen FROM outbox WHERE chat_id=? "
-                            "AND uuid LIKE 'task-decline:%'", (chat_id,)).fetchone()
-                        throttled = bool(recent and recent['seen']
-                                         and now - recent['seen'] < quiet_seconds)
-                    if existing is None and not throttled:
-                        self._insert_outbox_row(
-                            db, inbox_id=None, chat_id=chat_id, kind='say', body=body,
-                            body_hash=_sha256(body.encode('utf-8')).hexdigest(),
-                            uid=uid, now=now)
-                        message_queued = True
             return {'ok': True, 'already': False, 'state': 'cancelled',
                     'event_id': event_id, 'event_closed': event_closed,
-                    'message_queued': message_queued}
+                    'message_queued': False}
 
-    def release_to_owner(self, task_id, now, *, reason, needs=None, message=None,
-                         no_actions_taken=False, chat_override=None):
+    def release_to_owner(self, task_id, now, *, reason, needs=None, no_actions_taken=False):
         """干活端退回：这活超出能力（一条事务完成"退回队列 + 标给主人 + 记原因"）。
 
         为什么允许退回：能力边界不可能一次划对；**先声明没动任何东西**再退回，比硬着头皮
@@ -3027,11 +3043,16 @@ class Store:
                     merged.append(tag)
             if not merged:
                 merged = ['judgment']  # 退回但说不出类别：按"要人判断"记，避免下次又被派给 worker
-            event_id = self._latest_work_event_id(db, task_id)
-            if event_id is not None:
-                db.execute("""UPDATE events SET state='pending',scope='owner',consumer=NULL,
-                    claim_token=NULL,claimed_at=NULL,lease_until=NULL,next_due=?,error=?
-                    WHERE id=?""", (now, 'released: beyond capability', event_id))
+            work = db.execute("SELECT e.id " + self.CURRENT_WORK + """
+                AND t.id=? AND e.scope='worker' AND e.state IN ('leased','pending')
+                AND NOT EXISTS (SELECT 1 FROM task_takeovers h WHERE h.task_id=t.id AND h.attempt=t.attempts)
+                """,(task_id,)).fetchone()
+            if work is None:
+                return {'ok': False, 'released': False, 'state': row['state'], 'reason':'no active worker round'}
+            event_id = work[0]
+            db.execute("""UPDATE events SET state='pending',scope='owner',consumer=NULL,
+                claim_token=NULL,claimed_at=NULL,lease_until=NULL,next_due=?,error=?
+                WHERE id=?""", (now, 'released: beyond capability', event_id))
             steps = self._task(db, row)['steps']
             steps.append({'n': len(steps) + 1, 'message_id': 'release:' + uuid.uuid4().hex[:8],
                           'outcome': 'note',
@@ -3041,13 +3062,6 @@ class Store:
                 updated_at=? WHERE id=? AND state IN ('running','open','blocked')""",
                        (json.dumps(merged, ensure_ascii=False), reason,
                         json.dumps(steps, ensure_ascii=False), now, task_id))
-            chat_id = chat_override or row['chat_id']
-            body = message or ('这活超出我能力了：%s。我没动任何东西，等你来。' % reason)
-            if chat_id:
-                # 用同一事务里的 _publish_say：announce 会再开一个事务（嵌套会抛错）。
-                self._publish_say(db, now, body,
-                                  self.safe_outbox_uuid('task-release:%s' % task_id),
-                                  chat_id=chat_id, inbox_id=None)
             record = {'at': int(now * 1000), 'task_id': task_id, 'needs': merged,
                       'reason': reason, 'title': row['title']}
         try:
@@ -3057,7 +3071,7 @@ class Store:
         except OSError:
             pass  # 记忆写不进去不能影响退回本身
         result = {'ok': True, 'released': True, 'state': 'blocked', 'needs': merged,
-                  'event_id': event_id, 'chat_id': chat_override or row['chat_id']}
+                  'event_id': event_id, 'chat_id': row['chat_id']}
         result['task'] = self.get_task(task_id)
         return result
 
@@ -3362,6 +3376,16 @@ class Store:
             return None
         task_id = task['id']
         decoded = self._task(db, task)
+        # An ordinary reply cannot close or supply files to a dispatched Feishu task.
+        if decoded.get('human_work') or task['approval_kind'] == 'owner_direct':
+            return None
+        if decoded.get('private_delivery'):
+            if task['origin_mid'] or task['card']:
+                return None
+            # Standalone ledgers have no source or brief. Keep their explicit progress
+            # notes and file references, without turning a reply into a result receipt.
+            if not clean.get('note') and not clean.get('artifacts'):
+                return None
         steps = decoded['steps']
         prior_steps = len(steps)
         step = {'n': len(steps) + 1, 'message_id': message_id, 'outcome': outcome,
@@ -3388,7 +3412,9 @@ class Store:
             logging.getLogger(__name__).warning(
                 'task step dropped state=%s mid=%s task=%s (open card can only be approved)',
                 state, message_id, task_id)
-        if task['state'] == 'open':
+        if decoded.get('private_delivery'):
+            state = None
+        elif task['state'] == 'open':
             # 待批卡只能由 approve_task/reject_task 改状态；回一句话或消费者回填不能把
             # open 变成 running/done/failed。2026-12-21 真机：卡片刚建好就被来源消息的
             # task.state=running 改成在办，主人回「做」时待批队列为空，被当普通消息交给模型；
@@ -3432,6 +3458,18 @@ class Store:
                         state, question, now, task_id))
         return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
 
+    @staticmethod
+    def _protect_existing(db, task_id=None):
+        # A rollback keeps additive tables. Repair missing rows on every upgrade and on
+        # explicit reopen without overwriting real notification receipts or owner orders.
+        db.execute("""INSERT INTO task_notice
+            SELECT t.id,'legacy',t.updated_at FROM tasks t
+            WHERE (? IS NULL OR t.id=?) AND t.state IN ('open','running','blocked')
+            AND coalesce(t.approval_kind,'')<>'owner_direct'
+            AND NOT EXISTS (SELECT 1 FROM desk_local d WHERE d.task_id=t.id)
+            AND NOT EXISTS (SELECT 1 FROM task_notice n WHERE n.task_id=t.id)
+            ON CONFLICT(task_id) DO NOTHING""",(task_id,task_id))
+
     def set_task_state(self, task_id, state, now, open_question=None):
         if state not in self.TASK_STATES:
             raise ValueError('Unsupported task state')
@@ -3449,11 +3487,14 @@ class Store:
                 # 任务既不在待批队列、也没有 work 事件，永久卡死（2026-12-17 走查）。
                 db.execute("UPDATE tasks SET state='open',open_question=NULL,approval_mid=NULL,"
                            "approval_kind=NULL,updated_at=? WHERE id=?", (now, task_id))
+                self._protect_existing(db, task_id)
                 return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?',
                                                  (task_id,)).fetchone())
             question = open_question if state == 'blocked' else None
             db.execute('UPDATE tasks SET state=?,open_question=?,updated_at=? WHERE id=?',
                        (state, question, now, task_id))
+            if row["state"] in ("cancelled","failed","done"):
+                self._protect_existing(db, task_id)
             return self._task(db, db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
 
     def set_task_artifacts(self, task_id, artifacts, now):
@@ -3522,8 +3563,8 @@ class Store:
                 recovered += 1
             return recovered
 
-    def escalate_stale_work(self, now, grace_seconds=1800, notify=True):
-        """worker 组长时间没人接 → 改成"留给人"，并回群里说一句。
+    def escalate_stale_work(self, now, grace_seconds=1800):
+        """worker 组长时间没人接 → 改成"留给人"，只更新本人待办。
 
         为什么需要：面板不领活，worker 挂了/卡住时事件会一直 pending，主人既看不到
         （面板只显示 owner 组）也没提醒——这是"没人干也没人知道"。超过宽限就升级给人。
@@ -3562,13 +3603,6 @@ class Store:
                               'at_ms': int(now * 1000)})
                 db.execute('UPDATE tasks SET steps=?,updated_at=? WHERE id=?',
                            (json.dumps(steps, ensure_ascii=False), now, task_id))
-                chat_id = payload.get('chat_id') if isinstance(payload, dict) else None
-                if (notify and isinstance(chat_id, str) and chat_id and
-                        not db.execute('SELECT 1 FROM desk_local WHERE task_id=?',(task_id,)).fetchone()):
-                    self._publish_say(db, now,
-                                      '这活机器那边没接上，先留给我本人，稍后我处理。',
-                                      self.safe_outbox_uuid('work-stale:%s' % row['id']),
-                                      chat_id=chat_id, inbox_id=None)
                 escalated += 1
             return escalated
 
@@ -3617,7 +3651,7 @@ class Store:
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
             if row is None:
                 return {'ok': False, 'applied': False, 'exhausted': False, 'task': None}
-            if row['state'] != 'blocked':
+            if row['state'] != 'blocked' or self._task(db, row).get('human_work'):
                 return {'ok': False, 'applied': False, 'exhausted': False,
                         'task': self._task(db, row)}
             if int(row['attempts'] or 0) >= max_attempts:

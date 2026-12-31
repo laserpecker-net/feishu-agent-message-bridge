@@ -100,6 +100,25 @@ class WorkerCase(unittest.TestCase):
         return self.store.claim_events('dsh-worker', time.time(), kind='work')
 
     # -- 1 干完、产物、账本 --------------------------------------------------
+    def test_approved_group_job_prepares_local_result_without_progress_or_delivery(self):
+        import hashlib
+        from bridge import desk_flow
+        cfg = dict(target_open_id='ou_owner')
+        self.worker.raw_config = cfg
+        (self.home/'config.json').write_text(json.dumps(cfg))
+        task_id = self.approved_task()
+        db = self.store.connection
+        db.execute("INSERT INTO task_notice VALUES(?, 'sent', ?)", (task_id, self.now))
+        self.fake.private_desk = False
+        raw = b'verified'
+        self.fake.writes = {'verified.txt':raw.decode()}
+        self.fake.artifacts = [dict(path='verified.txt',bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())]
+        self.assertEqual(self.worker.tick()['result'], 'done')
+        self.assertTrue(self.fake.private_desk)
+        self.assertEqual(db.execute("SELECT kind FROM task_evidence").fetchone()[0],'prepared')
+        self.assertIsNone(db.execute("SELECT 1 FROM outbox").fetchone())
+        self.assertEqual(desk_flow.artifact(self.home,self.store.get_task(task_id),0,db)[1],raw)
+
     def test_delivery_state_independent_of_work_completion(self):
         task_id = self.approved_task()
         self.assertEqual(self.worker.tick()['result'], 'done')

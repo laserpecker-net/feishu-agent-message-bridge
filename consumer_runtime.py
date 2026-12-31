@@ -616,17 +616,15 @@ def action_receipts(record):
             else:
                 lines.append('· 任务 #%s 需要人工接手，尚未自动执行。发「进度 %s」可查询。' % (number, number))
         else:
-            lines.append('· 没派出去：%s —— 这件事还悬着，别当成已开始。'
-                         % _clip(direct_result.get('error') or '原因不明', 60))
+            lines.append('· 没派出去，请在工作台核对原因，暂未开始。')
     if 'task_card' in dropped:
         lines.append('· 卡片没起草：五段没写全或步骤过多 —— 这件事没发去请人批。')
     elif record.get('task_card'):
         card_result = record.get('task_card_result') or {}
         if card_result.get('ok'):
-            lines.append('· 任务卡已发你私聊：你批了我才动。')
+            lines.append('· 已登记，请等待负责人确认。')
         else:
-            lines.append('· 卡没发出去：%s —— 这件事没人批，先不动。'
-                         % _clip(card_result.get('error') or '原因不明', 60))
+            lines.append('· 任务登记未确认，暂未安排执行。')
     if 'teach_revert' in dropped:
         lines.append('· 没撤掉：撤回目标不合规 —— 那条记忆还在生效。')
     elif record.get('teach_revert'):
@@ -972,6 +970,15 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
         atomic_json(path, record)
     receipts = action_receipts(record)
     argv = reply_arguments(name, event, record.get('task'))
+    if (event.get('payload') or {}).get('chat_type') == 'group':
+        action = 'answer'
+        for field, outcome in [('direct_work','direct'), ('task_card','card')]:
+            if record.get(field) or field in (record.get('dropped') or []):
+                action = outcome if (record.get(field + '_result') or {}).get('ok') else 'unconfirmed'
+                break
+        if action == 'answer' and record.get('ask_owner'):
+            action = 'clarify'
+        argv += ['--route-outcome', action]
     if receipts:
         receipt_path = attempt_path(state, event).with_suffix('.receipt')
         receipt_path.write_text('\n'.join(receipts) + '\n')
@@ -1009,7 +1016,7 @@ def _process(call, name, state, event, generate, stop_event, notice=None):
     if notice is not None:
         # 回复已经进队列：从现在起不再补"收到/还在看"，否则人先看到回执、又看到一句迟到的话。
         notice.finished()
-    if record.get('ask_owner') and not record.get('escalated'):
+    if record.get('ask_owner') and not record.get('task_card_result', {}).get('ok') and not record.get('escalated'):
         # 回复已经提交成功，再私聊求助；求助失败只记一笔，不能把已发出的回复算成失败。
         try:
             record['escalated'] = escalate(call, event, record['ask_owner'], record['answer'])

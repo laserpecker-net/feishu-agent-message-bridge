@@ -63,7 +63,7 @@ function fakeRes() {
   return res
 }
 
-async function withHost(fn) {
+async function withHost(fn, lite = false) {
   const home = mkdtempSync(join(tmpdir(), 'bridge-home-'))
   const dshHome = mkdtempSync(join(tmpdir(), 'dsh-home-'))
   mkdirSync(join(dshHome, 'feishu-bridge'), { recursive: true })
@@ -73,6 +73,7 @@ async function withHost(fn) {
   const { ctx, routes, effects } = fakeCtx()
   const inbox = apply(ctx, {
     bridgeHome: home,
+    lite,
     bridgeCommand: ['/bin/false'], // 绝不碰真 bridge
     pollMs: 60_000,
     reserveLimit: 0,
@@ -89,44 +90,17 @@ async function withHost(fn) {
   }
 }
 
-test('注册 8 条同源路由（refresh 死路由已删；2026-12-09 加 decline；2026-12-16 加 take）', async () => {
-  await withHost(async ({ routes }) => {
-    assert.deepEqual([...routes.keys()].sort(), [
-      '/feishu-bridge/approve', '/feishu-bridge/decline', '/feishu-bridge/draft',
-      '/feishu-bridge/release', '/feishu-bridge/report', '/feishu-bridge/start',
-      '/feishu-bridge/status', '/feishu-bridge/take',
-    ])
-  })
-})
-
-test('lite 模式默认开：状态里能看到 settings.lite，且不领活', async () => {
+test('精简模式只注册查询和本人决定，不提供自动领取或回群路由', async () => {
   await withHost(async ({ routes, inbox }) => {
+    assert.deepEqual([...routes.keys()].sort(), ['/feishu-bridge/decision','/feishu-bridge/status'])
     const res = fakeRes()
     await routes.get('/feishu-bridge/status')(fakeReq(), res)
     const payload = JSON.parse(res.body)
     assert.equal(payload.settings.lite, true)
-    inbox.touch()
-    await inbox.tick(false)
+    assert.equal(payload.bridge.ok, false)
+    assert.equal(payload.bridge.reason, 'workspace-unavailable')
     assert.deepEqual(inbox.state.claims, [])
-  })
-})
-
-test('接手缺 eventId 时返回 400（不调 CLI）', async () => {
-  await withHost(async ({ routes }) => {
-    const res = fakeRes()
-    await routes.get('/feishu-bridge/take')(fakeReq({ method: 'POST', body: '{}' }), res)
-    assert.equal(res.statusCode, 400)
-    assert.equal(JSON.parse(res.body).ok, false)
-  })
-})
-
-test('拒绝执行缺 taskId 时返回 400（不调 CLI）', async () => {
-  await withHost(async ({ routes }) => {
-    const res = fakeRes()
-    await routes.get('/feishu-bridge/decline')(fakeReq({ method: 'POST', body: '{}' }), res)
-    assert.equal(res.statusCode, 400)
-    assert.equal(JSON.parse(res.body).ok, false)
-  })
+  }, true)
 })
 
 test('GET /status：db 缺失时也返回结构化状态，不抛', async () => {
@@ -252,6 +226,7 @@ async function withFakeBridge(payload, fn) {
   const { ctx, routes, effects } = fakeCtx()
   const inbox = apply(ctx, {
     bridgeHome: home,
+    lite: false,
     bridgeCommand: fakeBridgeCommand(recordPath, payload),
     pollMs: 60_000,
     reserveLimit: 0,

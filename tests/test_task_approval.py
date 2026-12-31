@@ -401,14 +401,12 @@ class ApprovalLedgerCases(unittest.TestCase):
         self.assertEqual(result['task']['state'], 'running')
         self.assertEqual(result['task']['approval_kind'], 'unique_pending')
 
-    def test_b7_card_expires_after_ttl_and_announces(self):
+    def test_b7_card_expires_after_ttl(self):
         from bridge import approval
         task = self.draft(now=1000)
-        announced = []
         expired = approval.expire_cards(self.store, 1000 + 31 * 60,
-                                       ttl_seconds=30 * 60, announce=announced.append)
+                                       ttl_seconds=30 * 60)
         self.assertEqual([item['id'] for item in expired], [task['id']])
-        self.assertEqual(announced[0]['id'], task['id'], '过点要回群说一句')
         stored = self.store.get_task(task['id'])
         self.assertEqual(stored['state'], 'cancelled')
         self.assertIsNone(stored['approval_mid'], '没人批过，账本上不许有批准的痕迹')
@@ -566,7 +564,7 @@ class TaskCardCliCases(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(report['task']['state'], 'cancelled')
 
-    def test_expire_cancels_and_queues_one_line_to_the_group(self):
+    def test_expire_cancels_without_speaking_for_owner(self):
         store = Store(self.home / 'state.sqlite3')
         task = store.draft_task('oc_a', '老卡', 1000, origin_mid='om_old')
         store.close()
@@ -580,10 +578,7 @@ class TaskCardCliCases(unittest.TestCase):
                 "SELECT chat_id,kind,state,body FROM outbox WHERE kind='say'").fetchall()
         finally:
             store.close()
-        self.assertEqual(len(rows), 1, '过点要在群里留一句话，且只留一句')
-        self.assertEqual(rows[0]['chat_id'], 'oc_a')
-        self.assertEqual(rows[0]['state'], 'queued', '走 outbox：不绕发送层')
-        self.assertIn('过点了', rows[0]['body'])
+        self.assertEqual(rows, [])
 
 
 class CardPromptCases(unittest.TestCase):

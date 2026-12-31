@@ -22,14 +22,8 @@ test('复制任务包不再教人用 events reply 回填 work 事件（那条命
     'work 事件没有 reply 通道；回填要走 say + task finish + events ack')
 })
 
-test('复制=接手文案：先注册 dsh-manual（幂等），且 finish 用 --keep-event 留给 ack 收口', () => {
-  const client = fileURLToPath(new URL('../client.js', import.meta.url))
-  const source = readFileSync(client, 'utf8')
-  // taken 分支（面板已接手、事件 done）仍要能 say：新机器上 dsh-manual 未必注册过。
-  const takenBlock = source.slice(source.indexOf('if (taken) {'), source.indexOf("lines.push('① 领走这条活"))
-  assert.match(takenBlock, /events register --consumer dsh-manual/)
-  // 非 taken 分支：claim 后要显式 ack，因此 finish 不能先把事件关成 done。
-  const manualBlock = source.slice(source.indexOf("lines.push('① 领走这条活"))
-  assert.match(manualBlock, /task finish[\s\S]*--keep-event/)
-  assert.match(manualBlock, /events ack --consumer dsh-manual/)
+test('复制的摘要不包含代执行脚本或回填命令', () => {
+  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /复制摘要/)
+  assert.doesNotMatch(source, /events register --consumer dsh-manual|events ack --consumer dsh-manual|--keep-event/)
 })

@@ -904,25 +904,17 @@ def _task(home, argv):
     cancel = actions.add_parser('cancel', help='叫停一个任务（state=cancelled，历史保留）')
     cancel.add_argument('task_id')
     decline = actions.add_parser(
-        'decline', help='拒绝执行：取消任务 + 回一句"现在不方便" + 关掉对应事件（一条命令闭环）')
+        'decline', help='仅取消任务并关闭派发。不代表本人回话')
     decline.add_argument('task_id')
-    decline.add_argument('--reason', default='', help='为什么拒绝（记进账本 steps，不发给群里）')
-    decline.add_argument('--message-file', default=None,
-                         help='回给群里的原话（默认一句"现在不太方便，晚点我再看。"）')
-    decline.add_argument('--no-notify', action='store_true', help='只取消、不回话')
-    decline.add_argument('--quiet-seconds', type=float, default=600.0,
-                         help='同一个群多久内最多发一条"不方便"（默认 600 秒；0 表示不节流）')
-    decline.add_argument('--chat', default=None, help='覆盖回话目标（默认任务来源会话）')
+    decline.add_argument('--reason', default='', help='本人取消原因')
     release = actions.add_parser(
         'release', help='干活端退回：这活超出能力（要求自证没动任何东西；退回后只留给人）')
     release.add_argument('task_id')
-    release.add_argument('--reason', required=True, help='一句原因（会回给群里，进账本）')
+    release.add_argument('--reason', required=True, help='一句原因（只记入本人账本）')
     release.add_argument('--needs', default='',
                          help='能力标签，逗号分隔（如 external-login,browser）；会进能力边界记忆')
     release.add_argument('--no-actions-taken', dest='no_actions_taken', action='store_true',
                          required=True, help='自证：退回前没动任何东西（必填）')
-    release.add_argument('--message-file', default=None, help='回给群里的原话（可空）')
-    release.add_argument('--chat', default=None, help='覆盖回话目标（默认任务来源会话）')
     draft = actions.add_parser('draft', help='起草一张任务卡：建账（open）+ 私聊发给本人等批准')
     draft.add_argument('--chat', required=True, help='这张活是在哪个会话提出来的（oc_ 开头）')
     draft.add_argument('--origin-mid', required=True, help='哪条消息提出来的（审计用）')
@@ -959,7 +951,7 @@ def _task(home, argv):
                         help='产物目录：收尾时扫这个目录，把产物清单（相对路径/字节数/sha256）登记进账本')
     finish.add_argument('--keep-event', action='store_true',
                         help='不关闭该任务的 work 事件（面板 report 随后还要 events ack 时用）')
-    expire = actions.add_parser('expire', help='把过点没批的卡作废（open→cancelled），并回群说一句')
+    expire = actions.add_parser('expire', help='关闭过期未批卡，不对外发言')
     expire.add_argument('--ttl-minutes', type=float,
                         default=approval.CARD_TTL_SECONDS / 60.0,
                         help='多久算过点（默认 30 分钟）')
@@ -1042,7 +1034,7 @@ def _task_draft(home, store, args, now):
         raise SystemExit('task draft 正文必须是 JSON 对象')
     # 同一条来源消息只建一张卡：消费进程崩溃在"建账之后、回执落盘之前"时重放，
     # 不能再发第二张卡、让同一件事在待批队列里出现两遍（direct 已有同样的幂等门）。
-    existing = store.task_for_origin(args.origin_mid)
+    existing = store.task_for_origin(args.origin_mid, store.TASK_ACTIVE_STATES + ('done','cancelled','failed'))
     if existing is not None:
         print(json.dumps({'ok': True, 'duplicate': True, 'task': _task_view(existing)},
                          ensure_ascii=False, indent=2))
@@ -1058,28 +1050,44 @@ def _task_draft(home, store, args, now):
         print(json.dumps({'ok': False, 'error': str(error), 'stage': 'render'},
                          ensure_ascii=False, indent=2))
         return 2
-    task = store.draft_task(args.chat, title, now, origin_mid=args.origin_mid,
-                            message_id=args.origin_mid,
-                            needs=payload.get('needs'))
-    card = _numbered_card(approval, store, task, summary=payload.get('summary'),
-                          why_me=payload.get('why_me'), steps=payload.get('steps'),
-                          touches=payload.get('touches'), done_when=payload.get('done_when'),
-                          fallback=card)
-    store.set_task_card(task['id'], card, now)
+    # Reserve the origin and the numbered brief atomically. Network I/O stays outside the lock.
     config = _load_config(home)
-    result = _send_owner_notice(home, config, card, 'task-card:' + task['id'],
-                                question_event=args.question_event, needs='decision')
-    if not result.get('ok') or not result.get('sent'):
-        store.set_task_state(task['id'], 'cancelled', now)
-        store.note_task(task['id'], '卡片没发出去，作废：%s'
-                        % (result.get('note') or result.get('error') or '未知原因'), now)
-        result.update({'task_id': task['id'], 'stage': 'send'})
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+    source = store.get_message(args.origin_mid)
+    if source and source.get('chat_id') != args.chat:
+        print(json.dumps(dict(ok=False, stage='guard', error='起草会话与来源不一致')))
         return 2
+    with store._transaction() as db:
+        existing = store.task_for_origin(args.origin_mid, store.TASK_ACTIVE_STATES + ('done','cancelled','failed'))
+        if existing:
+            print(json.dumps(dict(ok=True, duplicate=True, task=_task_view(existing))))
+            return 0
+        task = store.draft_task(args.chat, title, now, origin_mid=args.origin_mid,
+                                message_id=args.origin_mid, needs=payload.get('needs'))
+        card = _numbered_card(approval, store, task, summary=payload.get('summary'),
+                              why_me=payload.get('why_me'), steps=payload.get('steps'),
+                              touches=payload.get('touches'), done_when=payload.get('done_when'),
+                              fallback=card)
+        store.set_task_card(task['id'], card, now)
+        db.execute("INSERT INTO task_notice VALUES(?,?,?)", (task['id'], 'pending', now))
+    try:
+        result = _send_owner_notice(home, config, card, 'task-card:' + task['id'])
+    except (SystemExit, OSError, ValueError):
+        result = dict(ok=False, sent=False)
+    # Cards are handled by the approval router. Never double-register one as an open question.
+    sent = bool(result.get('sent') and result.get('message_id'))
+    status = 'sent' if sent else ('limited' if result.get('decision') == 'capped' else 'unconfirmed')
+    with store._transaction() as db:
+        db.execute('UPDATE task_notice SET status=?,changed=? WHERE task_id=?',
+                   (status, time.time(), task['id']))
+        if sent:
+            store.attach_task_message(task['id'], result['message_id'], now)
+    if not sent:
+        print(json.dumps(dict(ok=True, sent=False, stage='notice', notice=status,
+                              task=_task_view(store.get_task(task['id'])))))
+        return 0
     card_mid = result['message_id']
     # 卡片本身就是这条任务的一条消息（task_messages）：本人引用它时任务能对上号。
     # 不占 tasks 的任何一列——那些是审计字段，塞消息 id 进去会让"批准消息"和"卡片消息"混在一起。
-    store.attach_task_message(task['id'], card_mid, now)
     result.update({'ok': True, 'task': _task_view(store.get_task(task['id'])),
                    'card_mid': card_mid, 'card_chars': len(card)})
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1128,10 +1136,14 @@ def _task_direct(home, store, args, now):
                           'error': '只有本人自己下的活才能直接派；别人的活要等本人批准'},
                          ensure_ascii=False, indent=2))
         return 2
+    from . import personal
+    if not personal.allowed(config, 'execute'):
+        print(json.dumps(dict(ok=False, stage='guard', error='执行权限已关闭')))
+        return 2
     if source.get('chat_id') != args.chat:
         print(json.dumps({'ok': False, 'stage': 'guard', 'error': '派活会话与来源不一致'}, ensure_ascii=False))
         return 2
-    existing = store.task_for_origin(args.origin_mid)
+    existing = store.task_for_origin(args.origin_mid, store.TASK_ACTIVE_STATES + ('done','cancelled','failed'))
     if existing is not None:
         print(json.dumps({'ok': True, 'duplicate': True, 'task': _task_view(existing)},
                          ensure_ascii=False, indent=2))
@@ -1145,18 +1157,23 @@ def _task_direct(home, store, args, now):
         print(json.dumps({'ok': False, 'error': str(error), 'stage': 'render'},
                          ensure_ascii=False, indent=2))
         return 2
-    task = store.draft_task(args.chat, title, now, origin_mid=args.origin_mid, message_id=None,
-                            needs=payload.get('needs'))
-    card = _numbered_card(approval, store, task, summary=payload.get('summary'),
-                          why_me=payload.get('why_me') or '你自己下的令，不用再问你一遍。',
-                          steps=payload.get('steps'), touches=touches, done_when=done_when,
-                          fallback=card)
-    store.set_task_card(task['id'], card, now)
-    original_text = ' '.join(str(source.get('text') or '').split())[:2000]
-    result = store.approve_task(task['id'], approval_mid=args.origin_mid,
-                                approval_kind='owner_direct', hints_text=original_text,
-                                capabilities=_worker_capabilities(config),
-                                needs=payload.get('needs'), now=now)
+    with store._transaction():
+        existing = store.task_for_origin(args.origin_mid, store.TASK_ACTIVE_STATES + ('done','cancelled','failed'))
+        if existing:
+            print(json.dumps(dict(ok=True, duplicate=True, task=_task_view(existing))))
+            return 0
+        task = store.draft_task(args.chat, title, now, origin_mid=args.origin_mid, message_id=args.origin_mid,
+                                needs=payload.get('needs'))
+        card = _numbered_card(approval, store, task, summary=payload.get('summary'),
+                              why_me=payload.get('why_me') or '你自己下的令，不用再问你一遍。',
+                              steps=payload.get('steps'), touches=touches, done_when=done_when,
+                              fallback=card)
+        store.set_task_card(task['id'], card, now)
+        original_text = ' '.join(str(source.get('text') or '').split())[:2000]
+        result = store.approve_task(task['id'], approval_mid=args.origin_mid,
+                                    approval_kind='owner_direct', hints_text=original_text,
+                                    capabilities=_worker_capabilities(config),
+                                    needs=payload.get('needs'), now=now)
     if not result.get('ok'):
         store.set_task_state(task['id'], 'cancelled', now)
         print(json.dumps({'ok': False, 'stage': 'approve', 'error': '批准没落账，任务已作废'},
@@ -1214,6 +1231,9 @@ def _task_decide(home, store, args, now):
     from . import approval
 
     if args.action == 'approve':
+        from . import personal
+        if not personal.allowed(_optional_config(home), 'execute'):
+            raise SystemExit('执行权限已关闭')
         if args.kind == 'panel':
             # 面板上的「批准」是**结构化信号**（人点了按钮），不是一句自然语言：
             # 再过一遍 `parse_answer` 只会把空的 stdin 判成 ask_again、把面板挡住。
@@ -1276,19 +1296,11 @@ def _optional_config(home):
 
 
 def _task_release(home, store, args, now):
-    """干活端退回：超出能力边界 → 退回队列（只留给人）+ 回一句 + 记边界记忆。"""
-    from .reply import owner_name_at, render_reply
-
-    body = None
-    if args.message_file:
-        raw = _read_reply_body(args.message_file, 'task release')
-        body = render_reply(raw.strip(), _load_config(home).get('signature'),
-                            owner=owner_name_at(home))
+    """超出能力边界时只退给本人，不隐含转发授权。"""
     needs = [item.strip() for item in str(args.needs or '').split(',') if item.strip()]
     try:
         result = store.release_to_owner(args.task_id, now, reason=args.reason, needs=needs,
-                                        message=body, no_actions_taken=args.no_actions_taken,
-                                        chat_override=args.chat)
+                                        no_actions_taken=args.no_actions_taken)
     except LookupError:
         raise SystemExit('没有这个任务：%s' % args.task_id)
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1296,21 +1308,8 @@ def _task_release(home, store, args, now):
 
 
 def _task_decline(home, store, args, now):
-    """拒绝执行：一条命令里做完"取消 + 回话 + 关事件"（三件事拆开一定会出现半成品）。"""
-    from .reply import owner_name_at, render_reply
-
-    body = None
-    if not args.no_notify:
-        raw = ''
-        if args.message_file:
-            raw = _read_reply_body(args.message_file, 'task decline')
-        body = render_reply((raw or '现在不太方便，晚点我再看。').strip(),
-                            _load_config(home).get('signature'),
-                            owner=owner_name_at(home))
     try:
-        result = store.decline_task(args.task_id, now, reason=args.reason, notify=not args.no_notify,
-                                    quiet_seconds=max(0.0, args.quiet_seconds),
-                                    message=body, chat_override=args.chat)
+        result = store.decline_task(args.task_id, now, reason=args.reason)
     except LookupError:
         raise SystemExit('没有这个任务：%s' % args.task_id)
     result['task'] = _task_view(store.get_task(args.task_id))
@@ -1319,10 +1318,7 @@ def _task_decline(home, store, args, now):
 
 
 def _task_expire(home, store, args, now):
-    """过点没批的卡作废，并在群里说一句（走 outbox 的 say，不绕过发送层）。"""
     from . import approval
-    from .reply import owner_name_at, render_reply
-
     ttl_seconds = max(1.0, float(args.ttl_minutes) * 60.0)
     if args.dry_run:
         expired = [task for task in store.tasks('open', limit=500)
@@ -1331,18 +1327,7 @@ def _task_expire(home, store, args, now):
                           'tasks': [_task_view(task) for task in expired]},
                          ensure_ascii=False, indent=2))
         return 0
-    config = _load_config(home)
-    consumer = 'task-expire'
-    store.register_consumer(consumer, 'other', now)
-
-    def announce(task):
-        body = render_reply('这张卡过点了，要办重新 @ 我。', config.get('signature'),
-                            owner=owner_name_at(home))
-        store.publish_say(consumer, now, body,
-                          reply_uuid('task-expire:%s:%d' % (task['id'], int(now))),
-                          chat_id=task['chat_id'])
-
-    expired = approval.expire_cards(store, now, ttl_seconds=ttl_seconds, announce=announce)
+    expired = approval.expire_cards(store, now, ttl_seconds=ttl_seconds)
     print(json.dumps({'ok': True, 'count': len(expired),
                       'tasks': [{'id': task['id'], 'title': task['title'],
                                  'chat_id': task['chat_id']} for task in expired]},
@@ -2700,6 +2685,14 @@ def _notify(home, argv):
     result = _send_owner_notice(home, config, body, args.dedupe_key,
                                 question_event=args.question_event, needs=args.needs,
                                 dry_run=args.dry_run)
+    if args.question_event and not args.dry_run and (Path(home)/'state.sqlite3').is_file():
+        from contextlib import closing
+        import sqlite3
+        with closing(sqlite3.connect(str(Path(home)/'state.sqlite3'))) as db, db:
+            db.execute("""UPDATE message_route SET outcome=?
+                          WHERE event_id=? AND outcome='clarify'""",
+                       ('asked' if result.get('sent') else 'limited' if result.get('decision')=='capped'
+                        else 'unknown', args.question_event))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get('ok') else 2
 
@@ -2748,6 +2741,7 @@ def _events_parser():
     reply.add_argument('--event', type=int, required=True)
     reply.add_argument('--claim-token', required=True)
     reply.add_argument('--body-file', default='-', help='默认 - 表示 stdin；也可给文件路径')
+    reply.add_argument('--route-outcome', choices=['answer','card','clarify','direct','unconfirmed'])
     reply.add_argument('--receipt-file', default=None,
                        help='回执文件：这条消息实际做了什么（记在哪、撤了哪条、提醒设在几点）。'
                             '和正文一样只从文件读，避免 ps 泄露；bridge 把它拼在署名之后——'
@@ -3005,10 +2999,14 @@ def _events_reply(store, args):
     body = render_reply(text, config.get('signature'), owner=owner_name_at(args.bridge_home),
                         receipt=receipt, mention=mention,
                         self_open_id=config.get('target_open_id'))
-    result = store.complete_external_reply(args.consumer, args.event, time.time(), body, reply_uuid(mid),
-                                           claim_token=args.claim_token,
-                                           app_daily_cap=config.get('app_daily_reply_cap', 20),
-                                           task=task_update)
+    with store._transaction() as db:
+        result = store.complete_external_reply(args.consumer, args.event, time.time(), body, reply_uuid(mid),
+                                               claim_token=args.claim_token,
+                                               app_daily_cap=config.get('app_daily_reply_cap', 20),
+                                               task=task_update)
+        if result.get('ok') and not result.get('duplicate') and getattr(args, 'route_outcome', None):
+            db.execute("INSERT OR REPLACE INTO message_route VALUES(?,?,?)",
+                       (args.event, mid, args.route_outcome))
     if not result.get('ok'):
         raise SystemExit('reply 被拒绝：%s' % result.get('reason', 'unknown reason'))
     print(json.dumps({'ok': True, 'duplicate': bool(result.get('duplicate')),

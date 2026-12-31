@@ -94,6 +94,12 @@ class OwnerDirectCase(unittest.TestCase):
         self.assertEqual(task['state'], 'running')
         self.assertEqual(task['approval_kind'], 'owner_direct')
         self.assertEqual(task['approval_mid'], mid)
+        stored = self.open_store()
+        try:
+            self.assertEqual(stored.connection.execute(
+                'SELECT task_id FROM task_messages WHERE message_id=?',(mid,)).fetchone()[0],task['id'])
+        finally:
+            stored.close()
         self.assertTrue(task['approved_at'])
         self.assertTrue(task['started_at'], '批准即开工：started_at 必须有')
         self.assertTrue(result['work_event_id'], '必须派出一条 work 事件')

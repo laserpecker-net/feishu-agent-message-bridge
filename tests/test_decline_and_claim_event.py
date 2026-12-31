@@ -1,10 +1,4 @@
-"""拒绝执行（task decline）与精确领取（claim --event）的契约测试。
-
-两条都是 2026-12-09「面板三动作」的地基：
-* `claim --event` 让"复制任务包 → 在新会话里领走这一条"不会领错；
-* `task decline` 必须**一条命令**做完三件事：取消任务、回一句不方便、关掉 work 事件——
-  少做任何一件都会留下半成品（群里还在等 / 事件被重新领走 / 面板一直显示）。
-"""
+"""取消只关闭派发，不代表本人发言。"""
 import json
 import tempfile
 import time
@@ -89,7 +83,7 @@ class DeclineAndClaimEventCases(unittest.TestCase):
         self.assertEqual(again, [])
 
     # -- task decline -------------------------------------------------------
-    def test_decline_cancels_replies_and_closes_event(self):
+    def test_decline_cancels_and_closes_event(self):
         task = self.make_task()
         self.approve(task)
         event = self.work_events()[0]
@@ -100,14 +94,11 @@ class DeclineAndClaimEventCases(unittest.TestCase):
         self.assertFalse(result['already'])
         self.assertEqual(result['state'], 'cancelled')
         self.assertTrue(result['event_closed'], '拒绝必须把 work 事件关掉，否则下一轮又被领走')
-        self.assertTrue(result['message_queued'])
+        self.assertFalse(result['message_queued'])
 
         self.assertEqual(self.store.get_task(task['id'])['state'], 'cancelled')
         self.assertEqual(self.work_events()[0]['state'], 'done')
-        messages = self.outbox()
-        self.assertEqual(len(messages), 1)
-        self.assertEqual(messages[0]['chat_id'], 'oc_group')
-        self.assertIn('不太方便', messages[0]['body'])
+        self.assertEqual(self.outbox(), [])
         # 拒绝原因进账本 steps（不是黑盒）
         steps = self.store.get_task(task['id'])['steps']
         self.assertTrue(any('正在忙' in json.dumps(step, ensure_ascii=False) for step in steps))
@@ -119,22 +110,22 @@ class DeclineAndClaimEventCases(unittest.TestCase):
         second = self.store.decline_task(task['id'], self.now)
         self.assertTrue(first['ok'])
         self.assertTrue(second['already'])
-        self.assertEqual(len(self.outbox()), 1, '重复拒绝不许再发一条')
+        self.assertEqual(self.outbox(), [])
 
-    def test_decline_throttles_same_chat(self):
+    def test_decline_same_chat_never_announces(self):
         first = self.make_task(title='第一件')
         second = self.make_task(origin='om_origin2', title='第二件')
         self.approve(first)
         self.approve(second)
         self.store.decline_task(first['id'], self.now)
-        result = self.store.decline_task(second['id'], self.now, quiet_seconds=600)
+        result = self.store.decline_task(second['id'], self.now)
         self.assertTrue(result['event_closed'], '节流只影响"回话"，不许影响"关事件"')
-        self.assertFalse(result['message_queued'], '同一个群 10 分钟内不发第二条')
+        self.assertFalse(result['message_queued'], '同群另一条也不代发')
 
-    def test_decline_can_skip_notify(self):
+    def test_decline_never_notifies(self):
         task = self.make_task()
         self.approve(task)
-        result = self.store.decline_task(task['id'], self.now, notify=False)
+        result = self.store.decline_task(task['id'], self.now)
         self.assertTrue(result['ok'])
         self.assertFalse(result['message_queued'])
         self.assertEqual(self.outbox(), [])

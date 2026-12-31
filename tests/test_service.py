@@ -1525,7 +1525,7 @@ class TaskApprovalFlowTests(TaskCardCase):
     PR-2 的 store 层判据全绿时，接线仍然是断的（``task_card`` 只被 prompt 定义、没人接）。
     """
 
-    def test_quoted_reply_approves_and_says_it_in_the_group(self):
+    def test_quoted_reply_approves_privately(self):
         service = self.service(external=True)
         task, card_mid = self.draft_card(service)
         row = self.deliver(service, teach_message('做，但只做①', mid='om_ans', parent_id=card_mid))
@@ -1536,7 +1536,7 @@ class TaskApprovalFlowTests(TaskCardCase):
         self.assertEqual(after['approval_mid'], 'om_ans')
         self.assertEqual(after['hints'][0]['text'], '做，但只做①')
         said = service.store.get_outbox_by_inbox('om_origin', kind='say')
-        self.assertIn('批了', said['body'])
+        self.assertIsNone(said)
 
     def test_unique_pending_without_quote_approves(self):
         service = self.service(external=True)
@@ -1602,14 +1602,14 @@ class TaskApprovalFlowTests(TaskCardCase):
         self.assertEqual(pending['count'], 1)
         self.assertGreaterEqual(pending['oldest_seconds'], 0)
 
-    def test_expired_card_is_cancelled_and_announced(self):
+    def test_expired_card_is_cancelled_privately(self):
         service = self.service(external=True)
         task, _card = self.draft_card(service, ttl_ok=False)
         self.assertEqual(service.expire_task_cards(time.time()), 1)
         after = service.store.get_task(task['id'])
         self.assertEqual(after['state'], 'cancelled')
         said = service.store.get_outbox_by_inbox('om_origin', kind='say')
-        self.assertIn('作废', said['body'])
+        self.assertIsNone(said)
 
 
 class BotTeachChannelTests(unittest.TestCase):

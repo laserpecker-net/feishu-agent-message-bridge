@@ -410,6 +410,9 @@ class Gateway:
                 raise GatewayError(403, 'forbidden',
                                    'owner_direct approvals are local-only')
             if action == 'approve':
+                from . import personal
+                if not personal.permits(self.home, 'execute', self._owner_open_id()):
+                    raise GatewayError(403, 'forbidden', 'owner or execution permission changed')
                 kind = _str_field(payload, 'kind')
                 from .store import Store as _Store
                 if kind not in _Store.APPROVAL_KINDS:

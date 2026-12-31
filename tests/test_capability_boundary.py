@@ -138,8 +138,7 @@ class CapabilityBoundaryCases(unittest.TestCase):
         self.assertIn('external-system', record['needs'])
         # 退回也要回一句（走 outbox，不绕过发送层）
         outbox = self.query("SELECT body FROM outbox WHERE uuid LIKE 'task-release:%'")
-        self.assertTrue(outbox)
-        self.assertIn('超出我能力', outbox[0]['body'])
+        self.assertEqual(outbox, [], "退回的私人原因不能发到群里")
 
     # -- 迁移 ---------------------------------------------------------------
     def test_migration_adds_needs_and_scope_on_v12_db(self):
@@ -367,8 +366,7 @@ class OwnerWorkLifecycleCases(unittest.TestCase):
         self.assertEqual((event['state'], event['scope']), ('pending', 'owner'))
         outbox = [dict(row) for row in self.store.connection.execute(
             "SELECT body FROM outbox WHERE uuid LIKE 'work-stale:%'").fetchall()]
-        self.assertTrue(outbox)
-        self.assertIn('机器那边没接', outbox[0]['body'])
+        self.assertEqual(outbox, [], "转人工不能替本人向原群承诺")
         steps = self.store.get_task(task['id'])['steps']
         self.assertTrue(any('留给人' in json.dumps(step, ensure_ascii=False) for step in steps))
 
