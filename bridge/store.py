@@ -621,6 +621,13 @@ class Store:
                     status TEXT NOT NULL, PRIMARY KEY(scope,chat,mid)
                 );
                 CREATE INDEX IF NOT EXISTS desk_case_events ON desk_case_event(related,at_ms);
+                CREATE TABLE IF NOT EXISTS desk_case_auto (
+                    related TEXT PRIMARY KEY REFERENCES desk_case(id) ON DELETE CASCADE,
+                    rounds INTEGER NOT NULL DEFAULT 0 CHECK(rounds BETWEEN 0 AND 6),
+                    pending INTEGER NOT NULL DEFAULT 1, reason TEXT NOT NULL DEFAULT '',
+                    requested TEXT, launched TEXT, signals TEXT NOT NULL DEFAULT '', focus TEXT,
+                    retry_after REAL NOT NULL DEFAULT 0, anchor_seen INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS desk_case_work (
                     task TEXT PRIMARY KEY REFERENCES desk_local(task_id),
                     related TEXT NOT NULL REFERENCES desk_case(id) ON DELETE CASCADE,

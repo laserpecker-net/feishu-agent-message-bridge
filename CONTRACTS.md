@@ -1,5 +1,7 @@
 # Integration contracts
 
+[飞书事项、持续调度与验收](docs/casework.md)定义跟进授权、启动和交付边界。自主跟进只增加关联授权表，原有三种跟进方式均不推定授权。
+
 [工作台跟进与设置](docs/workspace-control.md)定义群任务可见性、私人操作、关联分析、设置生效和同步暂停的边界。
 
 [个人安装、连接与权限契约](docs/assistant-onboarding.md#系统设计与责任分工)定义本机工作台、个人开关、版本兼容、KM 连接以及新旧安装的权限语义。

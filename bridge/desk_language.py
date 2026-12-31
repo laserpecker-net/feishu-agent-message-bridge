@@ -38,8 +38,21 @@ def lookup_term(text):
         return term
 
 
-CASE_INTENT = r"(?:盯着|关注|跟进|盯一下|留意).{0,36}(?:的消息|的回复|飞书私聊|飞书消息|的来信)"
-CASE_CANCEL = r"不必|不要|无需|暂停|停止|别再|取消|不用|不再|别盯"
+_CASE_WATCH = r"(?:盯着|关注|跟进|盯一下|留意).{0,36}(?:的消息|的回复|飞书私聊|飞书消息|的来信)"
+# "全程/持续跟进" is an explicit owner request, but a query about its progress is not.
+_CASE_FULL = (
+    r"(?:全程|持续|一直)(?:地)?(?:跟进|跟踪|关注|盯着|盯一下|留意)"
+    r"(?![^，。！？]{0,4}(?:得)?(?:怎么样了|怎么样|怎样|如何|进度如何|进展如何|到哪了|到哪一步|"
+    r"什么程度|办完了吗|做好了吗|做完了吗|处理完了吗|交付了吗|什么情况))"
+)
+CASE_INTENT = _CASE_WATCH + "|" + _CASE_FULL
+# Shared with the workbench JS. Keep it free of Python-only regex syntax.
+CASE_CANCEL = (
+    r"不必|不要|不需要|无需|没必要|不打算|没打算|不跟进|暂停|停止|别再|取消|"
+    r"不用|不再|别盯|先别|暂不|暂时不|暂时别|不想|"
+    r"别(?:再|盯|跟进|跟|管|关注|全程|持续|一直|去)|"
+    r"已(?:经)?(?:办结|解决|处理完|完成|结束)|办结了|解决完了|处理完了"
+)
 
 
 def classify(text):

@@ -4,7 +4,6 @@ import logging
 import json
 import re
 import time
-import uuid
 
 from . import case_feed as feed, company, desk_flow, desk_models, experience, personal, transport
 
@@ -57,7 +56,16 @@ def snapshot(db, scope, now):
                 AND related IS NULL AND status='new' AND at_ms>=?""",
             (scope, c["chat"], c["created"] * 1000),
         ).fetchone()[0]
+        from . import case_plan
+        jobs = work(db, c)
+        auto = case_plan.grant(db, c["id"])
         active = c["state"] == "active"
+        next_action = ""
+        attachment = bool(auto and active and case_plan.has_attachment(db, c["id"]))
+        if auto and active:
+            next_action = case_plan.next_action(auto, jobs)
+            if attachment:
+                next_action = "有附件，请打开原会话核对。 " + next_action
         due = bool(active and c["due"] and c["due"] <= now)
         label = {"active": "跟进中", "closed": "已办结", "expired": "已到期", "paused": "已暂停"}[c["state"]]
         if active:
@@ -79,8 +87,12 @@ def snapshot(db, scope, now):
             dict(
                 id=c["id"],
                 title=c["objective"],
-                mode=c["mode"],
-                modeName=feed.MODES[c["mode"]],
+                mode="auto" if auto else c["mode"],
+                modeName="自主跟进" if auto else feed.MODES[c["mode"]],
+                nextAction=next_action,
+                unreadAttachment=attachment,
+                scanAt=desk_flow.stamp(c["next_scan"]) if active else "",
+                rounds=auto["rounds"] if auto else None,
                 state=c["state"],
                 label=label,
                 count=total,
@@ -93,7 +105,7 @@ def snapshot(db, scope, now):
                 due=due,
                 latest=desk_flow.stamp(latest / 1000) if latest else "",
                 notice=c["problem"],
-                jobs=work(db, c),
+                jobs=jobs,
             )
         )
     items.sort(
@@ -119,7 +131,8 @@ def source(service, ctx, c, ref):
         ):
             raise ValueError
         return feed.plain(msg)
-    except Exception:
+    except Exception as exc:
+        feed.check_transient(exc)
         raise ValueError("原消息已修改、撤回或无权读取，请回飞书核对。") from None
 
 
@@ -343,6 +356,8 @@ def run(service):
                     continue
                 ctx = desk_flow.identity(service)
                 feed.poll(service, ctx, time.time())
+                from . import case_plan
+                case_plan.advance(service, ctx, time.time())
                 prepare(service, ctx, time.time())
             except Exception:
                 logging.warning("工作台跟进暂缓，请核对登录与来源。")
@@ -384,8 +399,10 @@ def handle(service, data, now=None):
                     break
             else:
                 raise ValueError(feed.STALE)
+    from . import case_plan
+    auto = case_plan.grant(db, c["id"])
     if op == "resume":
-        if c["mode"] == "draft":
+        if c["mode"] == "draft" or auto:
             cfg = personal.current(service)
             if not personal.allowed(cfg, "execute"):
                 raise ValueError("请先开启执行权限。")
@@ -414,7 +431,7 @@ def handle(service, data, now=None):
                           WHERE id=?""",
                 (cid,),
             )
-            return dict(message="已停止新增读取与拟答。已派任务可在原卡单独处理。")
+            return dict(message="已暂停跟进，停止派发新任务。已发起的模型调用无法撤回。")
         if op == "resume":
             if (
                 db.execute(
@@ -428,6 +445,8 @@ def handle(service, data, now=None):
                     cursor_ms=?,created=?,expires=?,last_ok=NULL,due=NULL WHERE id=?""",
                 (now, int(now * 1000), now, now + feed.PERIOD, cid),
             )
+            db.execute("""UPDATE desk_case_auto SET pending=0,reason='',requested=NULL,launched=NULL,
+                           signals='',focus=NULL,retry_after=0 WHERE related=?""", (cid,))
             return dict(message="从现在重新跟进七天，不补读暂停期间的内容。")
         check_active(service, ctx, c, now)
         if op == "attach":
@@ -440,12 +459,13 @@ def handle(service, data, now=None):
                     db.execute(
                         """UPDATE desk_case SET draft='',draft_state=?,revision=revision+1 WHERE id=?""",
                         (
-                            ("pending" if event["kind"] in ("text", "post") else "attachment")
+                            ("pending" if event["kind"] in ("text", "post", "post_image") else "attachment")
                             if c["mode"] == "draft" and c["calls"] < feed.MAX_DRAFTS
                             else "",
                             cid,
                         ),
                     )
+                    feed.queue(db, cid, event["kind"], event["mid"])
                     return dict(message="已关联这条补充。")
             raise ValueError(feed.STALE)
         if (
@@ -459,6 +479,7 @@ def handle(service, data, now=None):
         if op in ("seen", "schedule", "work") and c["draft_state"] == "checking":
             db.execute("UPDATE desk_case SET draft_state='failed' WHERE id=?", (cid,))
         if op == "seen":
+            db.execute("UPDATE desk_case_auto SET anchor_seen=1 WHERE related=?", (cid,))
             for ref in visible(db, c):
                 db.execute(
                     "UPDATE desk_case_event SET status='seen' WHERE related=? AND mid=? AND status='new'",
@@ -478,18 +499,13 @@ def handle(service, data, now=None):
         jobs = work(db, c)
         if any(j["state"] in ("running", "open") for j in jobs):
             raise ValueError("本事项已有任务正在处理，请先查看执行进度。")
-        if op == "work" and c["mode"] != "external":
+        if op == "work" and c["mode"] != "external" and not auto:
             # Never insert chat text, generated drafts or external session contents into a tool prompt.
             if not 2 <= len(text) <= 1300:
                 raise ValueError("请写下本轮要核实的内容与交付要求。")
             title = c["objective"]
             requirement = title if title == text else title + "\n本轮目标：" + text
-            card = desk_flow.dispatch(
-                service, db, scope, ctx[1], "case-" + uuid.uuid4().hex, requirement, now
-            )
-            task = service.store.task_by_card_no(card)
-            db.execute("INSERT INTO desk_case_work VALUES(?,?,?)", (task["id"], cid, c["revision"]))
-            db.execute("UPDATE desk_case SET revision=revision+1 WHERE id=?", (cid,))
+            card = case_plan.dispatch(service, db, ctx, c, requirement, now)
             return dict(message="已交给本机执行，结果在任务卡验收。", key="T" + str(card))
         if op == "close":
             if not 2 <= len(text) <= 400:

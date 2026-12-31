@@ -324,13 +324,21 @@ def needs_disabled_tools(needs):
     return ('tool-web',)
 
 
-def overlay_text(credential_route, role=DEFAULT_ROLE, needs=None):
+# Automatic follow-up is text-only. No tools, inherited project instructions or agent skills.
+ANALYSIS_DISABLED = ('tool-plugin-manager', 'tool-working-directory', 'tool-bash', 'tool-pwsh',
+                     'tool-jobs', 'tool-fs', 'tool-fs-search', 'agent-instructions', 'skill',
+                     'skill-filesystem', 'tool-skill', 'tool-todo', 'tool-goal', 'mcp-resources')
+
+
+def overlay_text(credential_route, role=DEFAULT_ROLE, needs=None, *, analysis=False):
     """The frozen per-run patch list (see CONTRACTS.md §DSH 入口).
 
     ``role`` 决定沙箱：回话端 ``read-only``（不写任何东西），干活端 ``workspace-write``。
-    其余行（审批策略、禁用工具、凭证三行）两个角色完全一致。
+    自主跟进 analysis 固定只读，额外关闭工具与工作区指令。
     """
     mode = sandbox_mode(role)
+    if analysis:
+        mode = 'read-only'
     rows = ['- id: sandbox-policy',
             '  config:',
             '    mode: %s' % mode,
@@ -355,6 +363,8 @@ def overlay_text(credential_route, role=DEFAULT_ROLE, needs=None):
             '    defaultPreset: consumer']
     # 工具包只作用于干活端：回话端要靠 web 查资料回答，不能因为没 needs 就被关掉。
     extra = needs_disabled_tools(needs) if role == 'worker' else ()
+    if analysis:
+        extra = ('tool-web',) + ANALYSIS_DISABLED
     for tool in tuple(DISABLED_TOOLS) + tuple(extra):
         rows += ['- id: %s' % tool, '  disabled: true']
     if credential_route == 'stored':
@@ -365,9 +375,9 @@ def overlay_text(credential_route, role=DEFAULT_ROLE, needs=None):
     return '\n'.join(rows) + '\n'
 
 
-def write_overlay(path, credential_route, role=DEFAULT_ROLE, needs=None, *, model=None):
+def write_overlay(path, credential_route, role=DEFAULT_ROLE, needs=None, *, model=None, analysis=False):
     """Write the private overlay 0600 inside this run's directory."""
-    text = overlay_text(credential_route, role, needs)
+    text = overlay_text(credential_route, role, needs, analysis=analysis)
     if model is not None:
         from .desk_models import MODELS, PROVIDERS, Channel, gateway_patch
         if isinstance(model, Channel):
@@ -447,6 +457,7 @@ class RunEvents:
         self.turn = 0
         self.completed = False
         self.final = None
+        self.analysis_only = False
         self.tool_calls = 0
         self.violations = []
         self.progress = []
@@ -510,6 +521,8 @@ class RunEvents:
                 raise RuntimeError('DSH final arrived without successful turn')
             self.final = self.parse_answer(event.get('text'))
         elif kind == 'tool_call':
+            if self.analysis_only:
+                raise PolicyViolation('No tools in automatic case analysis')
             if self.completed:
                 raise RuntimeError('Unexpected DSH event')
             self._tool_call(event)
@@ -1055,6 +1068,7 @@ class Workbench:
                  kind=None, allow_truncating_redirect=False, role=None, idle_seconds=None, assistant_home=None):
         self.assistant_home = assistant_home
         self.private_desk = False
+        self.analysis_guard = None
         block = dict((config or {}).get('workbench') or {})
         self.config = config or {}
         self.kind = kind or block.get('kind') or 'dsh-web'
@@ -1522,8 +1536,13 @@ class Workbench:
             from . import desk_models
             model = desk_models.selected(self.assistant_home, self.role, self._binary())
             receipt["model"] = model[1] if model else "inherited"
+            if self.analysis_guard:
+                if not isinstance(model, desk_models.Channel):
+                    raise ValueError('自主跟进仅使用已授权的公司通道。')
+                events.analysis_only = True
             overlay = write_overlay(overlay_path, route, self.role,
-                                    () if self.private_desk else needs, model=model)
+                                    () if self.private_desk else needs, model=model,
+                                    analysis=bool(self.analysis_guard))
             generated = False
             try:
                 from . import access
@@ -1532,6 +1551,8 @@ class Workbench:
                     # 沙箱只包真正的执行子进程（worker 自己还要写桥的库，不能一起关）。
                     inner = headless_argv(self._binary(), overlay)
                     argv = sandbox_argv(inner, self._sandbox_profile(work_dir))
+                if self.analysis_guard:
+                    self.analysis_guard()
                 text = generate_headless(self._binary(), overlay, work_dir, self.cwd, prompt,
                                         stop, receipt, timeout=self.timeout,
                                         max_output_bytes=self.max_output_bytes, events=events,

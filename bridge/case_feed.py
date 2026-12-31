@@ -20,13 +20,27 @@ def digest(*parts):
 
 
 def binding(service):
-    cfg = personal.current(service)
+    return config_binding(service.home, personal.current(service))
+
+
+def config_binding(home, cfg):
     return digest(
-        company.binding(service.home, cfg, "case"),
+        company.binding(home, cfg, "case"),
         cfg.get("assistant_channel"),
         cfg.get("identity"),
         cfg.get("app_id"),
     )
+
+
+class ReadUnavailable(ValueError):
+    """Only unbilled, read-only source checks may retry."""
+
+
+def check_transient(exc):
+    from .identity.base import TransportError
+
+    if isinstance(exc, OSError) or (isinstance(exc, TransportError) and exc.retryable):
+        raise ReadUnavailable("暂时无法回读飞书，请稍后核对。") from None
 
 
 def verify(service, ctx, *, online=False):
@@ -43,7 +57,8 @@ def verify(service, ctx, *, online=False):
         try:
             if service.transport.identity().get("openId") != owner:
                 raise ValueError
-        except Exception:
+        except Exception as exc:
+            check_transient(exc)
             raise ValueError("无法核实当前飞书账号，请重新登录。") from None
 
 
@@ -84,7 +99,8 @@ def verify_chat(service, ctx, chat):
             or info.get("chat_status") != "normal"
         ):
             raise ValueError
-    except Exception:
+    except Exception as exc:
+        check_transient(exc)
         raise ValueError("无法核对内部私聊，请检查权限和会话状态。") from None
     verify(service, ctx)
 
@@ -129,6 +145,13 @@ def plain(msg):
     return transport.message_text(msg).strip()
 
 
+def event_kind(msg):
+    kind = msg.get("msg_type") or "other"
+    if kind == "post" and transport.IMAGE_PLACEHOLDER in plain(msg):
+        return "post_image"
+    return kind
+
+
 def read(service, ctx, chat, start, end, *, depth=0):
     verify(service, ctx)
     try:
@@ -147,6 +170,13 @@ def read(service, ctx, chat, start, end, *, depth=0):
     return messages
 
 
+def suggest_goal(text):
+    from .learning import methods
+    # No peer-supplied free text is promoted into an owner's task.
+    topics = list(dict(methods(text)))
+    return "、".join(topics)
+
+
 def preview(service, ctx, key, now):
     choice = directory(service, ctx).get(key)
     if not choice:
@@ -159,6 +189,7 @@ def preview(service, ctx, key, now):
             messages.append(
                 dict(
                     ref=digest(key, m["message_id"], transport.message_version(m)),
+                    suggestion=suggest_goal(plain(m)),
                     text=plain(m)[:280] or "图片或附件 · 请到飞书查看",
                     time=desk_flow.stamp(int(m["create_time"]) / 1000),
                 )
@@ -168,6 +199,12 @@ def preview(service, ctx, key, now):
 
 def start(service, ctx, data, now):
     mode = data.get("mode")
+    autonomous = mode == "auto"
+    if autonomous:
+        if data.get("autoConsent") != "yes":
+            raise ValueError("请先确认自主跟进的范围和使用额度。")
+        # Monitoring remains read-only. Only a separate, revocable grant permits scheduling.
+        mode = "watch"
     objective = data.get("text", "").strip()
     keyword = data.get("keyword", "").strip()
     if mode not in MODES or not 2 <= len(objective) <= 320 or data.get("confirm") != "yes":
@@ -180,7 +217,7 @@ def start(service, ctx, data, now):
         raise ValueError(STALE)
     chat, peer, _ = choice
     cfg = personal.current(service)
-    if mode == "draft":
+    if mode == "draft" or autonomous:
         if not personal.allowed(cfg, "execute"):
             raise ValueError("请先开启执行权限。")
         company.ready(cfg)
@@ -243,8 +280,12 @@ def start(service, ctx, data, now):
         )
         db.execute(
             "INSERT OR REPLACE INTO desk_case_event VALUES(?,?,?,?,?,?,?,?)",
-            (scope, chat, anchor, cid, int(msg["create_time"]), fingerprint, msg["msg_type"], "anchor"),
+            (scope, chat, anchor, cid, int(msg["create_time"]), fingerprint, event_kind(msg), "anchor"),
         )
+        if autonomous:
+            if not personal.allowed(personal.current(service), "execute"):
+                raise ValueError("本机执行已关闭，未授权自主跟进。")
+            db.execute("INSERT INTO desk_case_auto(related) VALUES(?)", (cid,))
         db.execute("DELETE FROM desk_case_intent WHERE scope=?", (scope,))
     return dict(id=cid, message="已开始跟进，仅在工作台更新。")
 
@@ -266,6 +307,16 @@ def route(db, scope, chat, message, current):
     return matches[0] if len(matches) == 1 else None
 
 
+def queue(db, cid, kind, mid):
+    # One dirty bit per authorization. Viewing the inbox must never consume work.
+    if kind in ("text", "post", "post_image"):
+        row = db.execute("SELECT focus FROM desk_case_auto WHERE related=?", (cid,)).fetchone()
+        if row:
+            recent = [mid] + json.loads(row["focus"] or "[]")[:4]
+            db.execute("UPDATE desk_case_auto SET pending=1, reason='', focus=? WHERE related=?",
+                       (json.dumps(recent), cid))
+
+
 def ingest(service, ctx, batch, items, now):
     scope = ctx[2]
     with service.store._transaction() as db:
@@ -283,7 +334,7 @@ def ingest(service, ctx, batch, items, now):
                 return
             current[c["id"]] = latest
         chat = batch[0]["chat"]
-        for m in items:
+        for m in sorted(items, key=lambda item: int(item.get("create_time") or 0)):
             when = int(m["create_time"])
             eligible = {
                 i: c
@@ -306,11 +357,12 @@ def ingest(service, ctx, batch, items, now):
                     chosen["id"] if chosen else None,
                     when,
                     transport.message_version(m),
-                    m.get("msg_type") or "other",
+                    event_kind(m),
                     "new",
                 ),
             ).rowcount
             if added and chosen:
+                queue(db, chosen["id"], event_kind(m), mid)
                 pending = ""
                 if chosen["mode"] == "draft" and chosen["calls"] < MAX_DRAFTS:
                     pending = "pending" if plain(m) else "attachment"

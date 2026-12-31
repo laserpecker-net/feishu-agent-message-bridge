@@ -737,3 +737,39 @@ def review(request: str, draft: str) -> dict:
         "checks": checks,
         "lesson": _lesson(keys[0] if keys else "none"),
     }
+
+
+_SELF_REPORT = re.compile(
+    r"(?:(?:上轮|上次|此前|之前|前一轮)(?:已|已经)?(?:确认|核实|验证|查明|核对完)|"
+    r"(?:我们|我|本人|双方)(?:确认|核实|验证|查明|核对完)(?!一下|后|再|时|前)|"
+    r"(?:确认无误|经核实)(?!后|再|方可|才能)|"
+    r"已(?:经)?(?:确认|核实|验证|查明|核对完)|"
+    r"已(?:经)?(?:在飞书|向同事|向对方|成功)?"
+    r"(?:发给|发送|通知|回复|联系|转告|上线|处理完|修改预算|调整预算|登录后台|解决|修复|恢复))"
+)
+
+
+_NO_EVIDENCE = re.compile(r"(?:没有|无|未见|缺少|缺乏|不含|不存在|尚无)(?:任何|可供|足够|可用|新的|新增|相关|一项|一条|可采信的|经核实的|的)*$")
+_CAUTION = re.compile(
+    r"(?:不要|请勿|切勿|严禁|避免)(?:直接|提前|轻易)?(?:对外|向同事)?"
+    r"(?:声明|宣称|声称|认定|断言|判定|说|写成|当作|视为)(?:该)?(?:问题|事件|业务|故障|系统|数据|回传|链路)?$"
+)
+
+
+def claims_action(text: str) -> bool:
+    """Read-only analysis may ask about or deny completion but cannot certify it."""
+    for line in text.splitlines():
+        for clause in _clauses(_normalize(line)):
+            for part in re.split(r"[,，;；]|(?:但是|不过|然而)", clause):
+                part = re.sub(r"\s+", "", part)
+                for match in _SELF_REPORT.finditer(part):
+                    # A later question does not negate an earlier declaration.
+                    # First-person side effects are never a capability of this role.
+                    prefix = part[:match.start()]
+                    if _NO_EVIDENCE.search(prefix) or _CAUTION.search(prefix):
+                        continue
+                    first_person = re.search(r"(?:我|助手|本人)(?:刚才)?$", prefix)
+                    outbound = re.search(r"发给|发送|通知|回复|转告|联系", match.group())
+                    if (first_person and outbound) or _asserted(part, match.start(), match.end(), None):
+                        return True
+    return False

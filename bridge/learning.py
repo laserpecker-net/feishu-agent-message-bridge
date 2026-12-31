@@ -15,7 +15,7 @@ def methods(text):
         return re.search(pattern, text)
 
     pixel = has(r"(?<![a-z])(?:pixel|capi|conversions api)(?![a-z])|像素[事件回传]")
-    if pixel and has("事件|回传|埋点|购买|归因|去重|上报|转化"):
+    if pixel and has("事件|回传|埋点|购买|归因|去重|上报|转化|异常|故障"):
         yield (
             "Pixel 事件核查",
             (
@@ -60,7 +60,7 @@ def methods(text):
 
 # Only labels from this vocabulary may be carried between turns. They describe
 # what to verify, never whether a system is healthy or a person approved it.
-_SIGNALS = (
+SIGNALS = (
     (r"权限|授权|只读|401|403", "授权范围"),
     (r"时区|时间窗|观察期|归因窗口", "时间口径"),
     (r"对照组|基线|同比|环比|上周同期", "对照基线"),
@@ -84,7 +84,7 @@ _SIGNALS_BY_DOMAIN = {
 def cues(topic, text):
     matches = []
     for index in _SIGNALS_BY_DOMAIN.get(topic, ()):
-        pattern, label = _SIGNALS[index]
+        pattern, label = SIGNALS[index]
         hit = re.search(pattern, text, re.I)
         if hit:
             matches.append((hit.start(), label))

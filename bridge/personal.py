@@ -302,7 +302,8 @@ def save(service, request):
                 if key in ('receive', 'execute') and not on:
                     with service.store._transaction() as db:
                         db.execute("""UPDATE desk_case SET state='paused',revision=revision+1,draft='',draft_state=''
-                                      WHERE scope=? AND state='active' AND (?='receive' OR mode='draft')""", (scope,key))
+                                      WHERE scope=? AND state='active' AND (?='receive' OR mode='draft'
+                                      OR id IN (SELECT related FROM desk_case_auto))""", (scope,key))
                 if key == 'submit' and not on:
                     with service.store._transaction() as db:
                         db.execute("""UPDATE desk_km SET state='cancelled' WHERE state IN ('queued','retry')

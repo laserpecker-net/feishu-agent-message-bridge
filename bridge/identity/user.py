@@ -29,6 +29,9 @@ def mentioned(message, target):
     return False
 
 
+IMAGE_PLACEHOLDER = '[图片，尚未读取像素]'
+
+
 def _visible(node):
     if isinstance(node, str):
         return node
@@ -39,7 +42,7 @@ def _visible(node):
     if node.get('tag') == 'at':
         return '@' + str(node.get('user_name') or node.get('user_id') or '')
     if node.get('tag') in ('img', 'image'):
-        return '[图片，尚未读取像素]'
+        return IMAGE_PLACEHOLDER
     if isinstance(node.get('text'), str):
         return node['text']
     if 'title' in node or 'content' in node:

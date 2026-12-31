@@ -10,6 +10,7 @@
 """
 from .identity.user import (  # noqa: F401  （re-export：兼容旧导入点）
     AT_PLACEHOLDER,
+    IMAGE_PLACEHOLDER,
     SEARCH_MIN_INTERVAL_SECONDS,
     UserIdentity,
     _AT_TAG,

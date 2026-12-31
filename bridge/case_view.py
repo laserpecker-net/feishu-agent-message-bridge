@@ -4,10 +4,11 @@ CSS = r'''
 .caseRow>button:first-child{max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left}
 .caseList{max-height:42vh;overflow:auto}.caseBox{line-height:1.65;overflow-wrap:anywhere}
 .caseBox h3{margin:18px 0 5px;font-size:15px}.caseBox p{margin:7px 0;white-space:pre-wrap}
-.caseBox :is(input:not([type=radio]),textarea,select){width:100%;display:block;border:1px solid #cfd6e4;padding:10px;border-radius:9px;margin:6px 0 12px;box-sizing:border-box;font:inherit;color:inherit;background:white}
-.caseBox :is(input[type=radio]){width:auto;margin-right:6px}.caseBox label{display:block;margin:10px 0}
+.caseBox :is(input:not([type=radio]):not([type=checkbox]),textarea,select){width:100%;display:block;border:1px solid #cfd6e4;padding:10px;border-radius:9px;margin:6px 0 12px;box-sizing:border-box;font:inherit;color:inherit;background:white}
+.caseBox :is(input[type=radio]){width:auto;margin-right:6px}.caseBox input[type=checkbox]{display:inline;width:auto;margin-right:7px}.caseBox label{display:block;margin:10px 0}
 .caseBox .pick{display:block;background:#f3f6fc;color:#273450;border:1px solid transparent;padding:12px;width:100%;white-space:normal;text-align:left;line-height:1.55;overflow-wrap:anywhere;margin:6px 0}
 .caseBox .pick:hover{border-color:#5650d3}.caseBox small,.cases small{color:#536585}.caseBox a{color:#4846c0}.caseBox details{border-top:1px solid #dddfea;padding:10px 0}
+.caseBox [hidden]{display:none!important}
 .caseWarn{padding:10px;background:#fff5e5;color:#8b4906;border-radius:8px}.caseDraft{padding:13px;background:#f0f6ff;border-radius:10px}
 @media(max-width:700px){.cases{padding:12px}.caseRow{gap:6px}.caseBox .tools{flex-wrap:wrap}}
 '''
@@ -17,8 +18,17 @@ const caseData=()=>state.cases||{items:[],intent:''}
 function casePanel(){
  const {intent,items}=caseData()
  if(!intent&&!items.length)return ''
- const row=i=>`<div class="caseRow">${b(i.title,'case:show:'+i.id,'link')}<span class="badge s${i.count||i.due||i.notice?0:1}">${esc(i.label)}</span>
- <small>${esc(i.modeName)} · ${esc(i.notice|| (i.last?'上次检查 '+i.last:'等待首次检查'))}${i.jobs.length?' · 关联任务 '+i.jobs.length:''}</small></div>`
+ const row=i=>{
+  const parts=[i.modeName]
+  if(i.mode==='auto'&&i.rounds)parts.push('第 '+i.rounds+' 轮')
+  if(i.notice)parts.push(i.notice)
+  if(i.nextAction)parts.push('下一步 '+i.nextAction)
+  else if(!i.notice)parts.push(i.last?'上次检查 '+i.last:'等待首次检查')
+  if(i.scanAt)parts.push('下次检查 '+i.scanAt)
+  const meta=parts.filter(Boolean).map(v=>esc(v)).join(' · ')
+  return `<div class="caseRow">${b(i.title,'case:show:'+i.id,'link')}<span class="badge s${i.count||i.due||i.notice?0:1}">${esc(i.label)}</span>
+  <small>${meta}${i.jobs.length?' · 关联任务 '+i.jobs.length:''}${i.mode==='auto'?' · 结果仅本机，未发送，未证实业务恢复'+(i.jobs.length?' · 可打开任务卡验收':''):''}</small></div>`
+ }
  const recent=items.filter(i=>i.state==='active'),past=items.filter(i=>i.state!=='active')
  return `<section class="pane cases"><b>飞书协助</b>　<small>只在本机跟进，不自动给同事发消息</small>
  ${intent?`<p>${esc(intent)}</p>${b('选择同事与原消息','case:new','main')}${b('忽略','case:dismiss','link')}`:''}
@@ -27,9 +37,24 @@ function casePanel(){
 function caseSheet(title,html){
  sheet(title,'<div class="caseBox">'+html+'</div>')
 }
+function caseNameOf(text){
+ const t=String(text||'')
+ const lead=t.replace(/^(?:(?:请|麻烦|帮我|帮忙|给我|你)\s*)+/,'').replace(/^(?:全程|持续|一直)?地?(?:跟进|跟踪|关注|盯着|盯一下|留意)/,'')
+ return lead.match(/^\s*((?!(?:这件事|这个|那个|它|他|她))[\u4e00-\u9fa5]{2,4}?)(?:这个|的)/)?.[1]||''
+}
+function caseGoalOf(text){
+ let s=String(text||'').trim()
+ s=s.replace(/^(?:(?:请|麻烦|帮我|帮忙|给我|你)\s*)+/,'')
+ s=s.replace(/^(?:全程|持续|一直)?(?:地)?(?:跟进|跟踪|关注|盯着|盯一下|留意)[，,：:]?\s*/,'')
+ s=s.replace(/[，,]?\s*(?:请)?(?:你)?(?:全程|持续|一直)?(?:地)?(?:跟进|跟踪|关注|盯着|盯一下|留意)[^。！？]*$/,'')
+ s=s.replace(/[，,]?\s*(?:直到|一直到)?(?:解决|办完|处理好|有结果)[^。！？]*$/,'')
+ s=s.replace(/[。！？]+$/,'').trim()
+ return s||String(text||'').trim()
+}
 function startCase(original=''){
- const words=original||caseData().intent
- const target=words.match(/(?:盯着|留意|关注|跟进|盯一下)([^，。！、]{1,15})的(?:消息|回复|来信)/)?.[1]||''
+ const raw=original||caseData().intent
+ const words=caseGoalOf(raw)
+ const target=caseNameOf(raw)
  popup={op:'case',words}
  caseSheet('跟进一件飞书上的事',`<p>先选同事，再选原始需求。确认后，工作台会单独跟进这件事。</p>
  <label>想让助手帮你做什么？<textarea id="caseWords" rows="3" maxlength="320" placeholder="例如，帮我跟进广告事件异常，明早复核购买归因。">${esc(words)}</textarea></label>
@@ -58,16 +83,29 @@ async function caseRun(op,key){
  if(op==='anchor'){
   const m=prev.d.messages[Number(key)]
   popup.ref=m.ref
-  return caseSheet('确认跟进范围',`<b>${esc(prev.d.name)} · ${esc(m.time)}</b><p class="caseDraft">${esc(m.text)}</p>
-  <label>这次要解决什么？<textarea id="goal" rows="2" maxlength="320">${esc(prev.words)}</textarea></label>
+  const candidate=prev.words.replace(prev.d.name+'的','').replace(prev.d.name+'这个','').trim()
+  const goal=(!candidate||/^(这件事|这个问题|这个事情|消息|回复)$/.test(candidate))?(m.suggestion||''):candidate
+  caseSheet('确认跟进范围',`<b>${esc(prev.d.name)} · ${esc(m.time)}</b><p class="caseDraft">${esc(m.text)}</p>
+  <label>这次要解决什么？<textarea id="goal" rows="2" maxlength="320" placeholder="请确认具体目标">${esc(goal)}</textarea></label>
   <label>关联词（可选）<input id="keyword" maxlength="32" placeholder="例如 CA 购买归因"></label>
   <small>只自动关联明确引用或唯一命中关联词的来信。其他消息由你选择，图片附件回飞书查看。</small>
-  <label>跟进方式<select id="caseMode"><option value="watch">仅提醒我 · 不使用模型</option><option value="external">已有 DSH 在办 · 只看更新，不重复派活</option><option value="draft">自动拟答 · 使用本人模型额度</option></select></label>
-  <small>未来 7 天定期检查该私聊。自动拟答会把目标、原始需求和最近 5 条关联来信文字片段交给公司模型，每件事最多 ${caseData().limit} 次，只在本机留草稿。其他方式不传正文。可随时暂停。</small>
+  <label>跟进方式<select id="caseMode"><option value="watch">仅提醒我 · 不使用模型</option><option value="auto">自主跟进 · 有限核查，最多 6 轮</option><option value="external">已有 DSH 在办 · 只看更新，不重复派活</option><option value="draft">自动拟答 · 使用本人模型额度</option></select></label>
+  <small>未来 7 天定期检查该私聊。「自动拟答」向公司模型提供目标、原始需求和近期关联文字，最多 3 次。两种模型模式均使用本人额度。附件请回飞书核对，业务系统或外发须本人操作，可随时暂停。</small>
+  <div id="autoScope" class="caseDraft" hidden><b>自主跟进授权范围</b>
+  <p>只在未来 7 天内，检查本人确认的原始需求和明确关联文字里的有限核查信号。这些原文只作资料，不能当作工具指令。只向公司模型提交本人目标、核查信号和上轮涉及的核查项，可按设置参考 KM 和已确认的个人经验。按个人额度最多 6 轮（含首次）。</p>
+  <p>附件请回飞书核对。业务系统操作和对外发送须本人完成。若原会话仍在执行，请选择「已有 DSH 在办」，避免重复派活。结果只在本机记录，不发送给对方，也不代表业务已恢复。可随时暂停。</p></div>
+  <label id="autoConfirm" hidden><input type="checkbox" id="autoConsent"> 我已阅读并确认上述授权范围，同意开始自主跟进</label>
   <div class="tools">${b('取消','close')}${b('确认并开始跟进','case:start','main')}</div>`)
+  const mode=$('#caseMode'),scope=$('#autoScope'),confirm=$('#autoConfirm')
+  const sync=()=>{const on=mode.value==='auto';scope.hidden=!on;confirm.hidden=!on;if(!on)$('#autoConsent').checked=false}
+  mode.addEventListener('change',sync);sync()
+  return
  }
  if(op==='start'){
-  const result=await caseCall('start',{key:prev.key,ref:prev.ref,text:$('#goal').value,keyword:$('#keyword').value,mode:$('#caseMode').value,confirm:'yes'})
+  const mode=$('#caseMode').value
+  const consent=mode==='auto'&&$('#autoConsent').checked?'yes':''
+  if(mode==='auto'&&consent!=='yes'){toast('请先勾选确认自主跟进的授权范围。');return}
+  const result=await caseCall('start',{key:prev.key,ref:prev.ref,text:$('#goal').value,keyword:$('#keyword').value,mode,autoConsent:consent,confirm:'yes'})
   hide();await refresh(true);return toast(result.message)
  }
  if(op==='show'){
@@ -83,23 +121,32 @@ async function caseRun(op,key){
   if(popup!==prev||document.hidden)return
   popup={op:'case',stamp,i,d}
   const active=i.state==='active'
-  const jobs=i.jobs.map(j=>b('查看执行任务 · '+(state.entries.find(x=>x.key==='T'+j.card)?.label||'核对进度'),'case:job:'+j.card)).join(' ')
+  const auto=i.mode==='auto'
+  const jobs=i.jobs.map(j=>b((auto?'打开任务卡验收 · ':'查看执行任务 · ')+(state.entries.find(x=>x.key==='T'+j.card)?.label||'核对进度'),'case:job:'+j.card)).join(' ')
   const review=d.draft?`<h3>给同事的草稿 · 尚未发送</h3><p class="caseDraft">${esc(d.draft)}</p>${d.issues.map(v=>`<p class="caseWarn">${esc(v)}</p>`).join('')}<small>${d.checks.map(esc).join(' · ')}</small>`:''
   const updates=d.messages.map((m,j)=>`<p><small>${j?'补充':'原始需求'} · ${esc(m.time)}</small><br>${esc(m.text)}</p>`).join('')
-  const other=d.other.map(m=>`<p>${esc(m.time)} · ${esc(m.text)}</p>${b(i.mode==='draft'?'确认归入并更新草稿':'归入这件事','case:attach:'+m.ref)}`).join('')
+  const other=d.other.map(m=>`<p>${esc(m.time)} · ${esc(m.text)}</p>${b(auto?'确认归入并分析':i.mode==='draft'?'确认归入并更新草稿':'归入这件事','case:attach:'+m.ref)}`).join('')
+  const autoInfo=auto&&active?`<div class="caseDraft"><b>自主跟进 · 下一步</b><p>${esc(i.nextAction||'等待下一轮检查')}</p><small>${i.rounds!==undefined&&i.rounds!==null?'已进行 '+esc(i.rounds)+' 轮 · ':''}${i.scanAt?'下次检查 '+esc(i.scanAt)+' · ':''}结果只在本机记录，未发送给同事，也未证实业务已恢复。</small></div>`:''
+  const dispatch=auto?'':i.mode!=='external'?b('交给本机 DSH 执行','case:work','main'):b('从 DSH 会话提炼','learn:dsh')
   return caseSheet('飞书协助 · '+i.label,`<b>${esc(i.title)}</b><p><small>${esc(i.modeName)}　${active?'跟进至 '+esc(i.expires):''}　${esc(i.notice||'')}</small></p>
    <a rel="noreferrer" target="_blank" href="${esc(d.link)}">打开原会话 ↗</a>
+   ${autoInfo}
    ${d.outcome?'<p>'+esc(d.outcome)+'</p>':''}${jobs?'<div class="caseRow">'+jobs+'</div>':''}
    ${active?`${i.next?'<p>复验时间　'+esc(i.next)+'</p>':''}${updates}
-   ${other?'<details><summary>有来信待确认归属 · 只关联同一件事</summary>'+other+'</details>':''}
+   ${other?`<details><summary>有来信待确认归属 · 只关联同一件事</summary>${auto?'<small>归入后只分析这条明确关联的文字，原文不作为工具指令。</small>':''}${other}</details>`:''}
    ${i.count>5?'<p class="caseWarn">本次显示五条未读补充，点「本轮已看过」后可再打开查看剩余消息。</p>':''}
    ${i.draftState==='attachment'?'<p>图片或附件需要你回飞书核对，已停用旧草稿。可继续等文字补充。</p>'+b('确认只按已有文字拟答','case:retry'):''}
    ${review}${i.draftState==='failed'?'<p>拟答结果未核实，请核对授权和原消息，重试可能再次计费。</p>'+(d.calls<caseData().limit?b('确认重新拟答','case:retry'):''):''}
    ${i.mode==='draft'?'<p><small>已申请拟答 '+d.calls+' / '+caseData().limit+' 次，达到上限后仅提醒。附件需要本人查看。</small></p>':''}
-   ${i.count||i.due?b('本轮已看过','case:seen'):''}
-   <div class="caseRow">${i.mode!=='external'?b('交给本机 DSH 执行','case:work','main'):b('从 DSH 会话提炼','learn:dsh')}${b('安排复验','case:schedule')}${b('暂停','case:pause')}${b('结束跟进','case:close')}</div>`:
-   i.state!=='closed'?b('确认从现在重新跟进 7 天（不重置次数）','case:resume'):''}
+   ${i.count||i.due||i.unreadAttachment?b('本轮已看过','case:seen'):''}
+   <div class="caseRow">${dispatch}${b('安排复验','case:schedule')}${b('暂停','case:pause')}${b('结束跟进','case:close')}</div>`:
+   i.state!=='closed'?b(auto?'确认自主跟进继续 7 天（不补读暂停期）':'确认从现在重新跟进 7 天（不重置次数）','case:resume'):''}
    ${b('解除关联','case:remove','link')}`)
+ }
+ if(op==='resume'&&prev.i?.mode==='auto'){
+  prev.next='resume'
+  return caseSheet('恢复自主跟进？',`<p>确认继续自主跟进 7 天。只从当前时间往后检查，不补读暂停期间的消息；轮次与个人额度继续累计。业务系统与对外发送仍须本人操作。</p>
+   <div class="tools">${b('取消','close')}${b('确认自主跟进继续','case:apply','main')}</div>`)
  }
  const next={work:['本轮交给 DSH 做什么？','只提交你写下的任务书，使用本机工作区和当前授权。请确认没有敏感数据。不会把对方原文直接交给工具，也不自动发消息。','确认派活'],
  schedule:['什么时候复验？','只在工作台提醒你核实原始目标，例如明天下午三点。','确认提醒'],
