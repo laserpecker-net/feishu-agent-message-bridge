@@ -37,6 +37,41 @@ function casePanel(){
 function caseSheet(title,html){
  sheet(title,'<div class="caseBox">'+html+'</div>')
 }
+function caseReadProfiles(){
+ const list=caseData().diagnostics
+ return Array.isArray(list)?list.filter(d=>d&&typeof d.key==='string'&&d.key):[]
+}
+function caseReadForm(prefix){
+ const list=caseReadProfiles()
+ if(!list.length)return `<div class="caseDraft"><b>后台只读核查（可选）</b>
+ <p>暂无可用的只读来源。请检查接收及执行权限、站点登记和业务日。本次可继续原模式。</p></div>`
+ const opts=list.map(d=>`<option value="${esc(d.key)}">${esc(d.label||d.key)}${d.tools?'（'+esc(d.tools)+'）':''}</option>`).join('')
+ return `<label>后台只读核查（可选）<select id="${prefix}Profile"><option value="">不启用（默认）</option>${opts}</select></label>
+ <small>仅查询选项中列出的来源。可用范围包括已登记站点在固定授权业务日的 Shopify 订单总数、Meta 广告归因购买及已授权的 Pixel 统计。选择 Pixel 时另查跨日的最近活动时间。另向公司模型提交本次和上次的汇总数字及缺口，每轮最多调用两次，计入个人额度。未选择时不提交授权，可继续原模式。新线索仍按本次授权取数。</small>
+ <label id="${prefix}ConsentRow" hidden><input type="checkbox" id="${prefix}Consent"> 我同意本次由本机读取上述已登记来源</label>
+ <label id="${prefix}RecheckRow" hidden>复验时机<select id="${prefix}Recheck"><option value="0">随本轮或新线索取数</option><option value="60">距最近核查一小时后额外复验一次</option></select></label>
+ <small>只读证据不能证明业务已恢复。授权后可单独撤销；撤销或到期后后台授权失效，恢复不重授。</small>`
+}
+function caseBindRead(prefix){
+ const p=$('#'+prefix+'Profile')
+ if(!p)return
+ const sync=()=>{const on=!!p.value;$('#'+prefix+'ConsentRow').hidden=!on;$('#'+prefix+'RecheckRow').hidden=!on;if(!on)$('#'+prefix+'Consent').checked=false}
+ p.addEventListener('change',()=>{$('#'+prefix+'Consent').checked=false;sync()});sync()
+}
+function caseReadArgs(prefix){
+ const p=$('#'+prefix+'Profile')
+ if(!p||!p.value)return {}
+ if(!$('#'+prefix+'Consent').checked)return {error:'请先勾选同意后台只读核查，再提交授权。'}
+ return {readProfile:p.value,readConsent:'yes',recheck:$('#'+prefix+'Recheck').value==='60'?'60':'0'}
+}
+function caseDiagBlock(i,active){
+ if(i.mode!=='auto'||!active)return ''
+ const d=i.diagnostic
+ if(!d&&i.atLimit)return ''
+ const body=d?`<p><b>${esc(d.label)}</b>　${d.active?(i.atLimit?'已达轮次上限':d.available===false?'读取受阻':'进行中'):'已到期或已停止'}</p><p>${esc(d.next)}</p><p>${esc(d.evidence)}</p><small>只读证据不能证明业务已恢复。撤销后后台授权失效，恢复不重授。</small>`
+  :'<p>未启用。可单独授权读取已登记站点的固定授权业务日数据，不影响原跟进。</p>'
+ return `<div class="caseDraft"><b>后台只读核查（可选）</b>${body}<div class="caseRow">${d&&d.active?b('撤销只读核查','case:revoke','link'):i.atLimit?'':b(d?'已到期，重新授权只读核查':'授权后台只读核查','case:diagnose')}</div></div>`
+}
 function caseNameOf(text){
  const t=String(text||'')
  const lead=t.replace(/^(?:(?:请|麻烦|帮我|帮忙|给我|你)\s*)+/,'').replace(/^(?:全程|持续|一直)?地?(?:跟进|跟踪|关注|盯着|盯一下|留意)/,'')
@@ -92,20 +127,23 @@ async function caseRun(op,key){
   <label>跟进方式<select id="caseMode"><option value="watch">仅提醒我 · 不使用模型</option><option value="auto">自主跟进 · 有限核查，最多 6 轮</option><option value="external">已有 DSH 在办 · 只看更新，不重复派活</option><option value="draft">自动拟答 · 使用本人模型额度</option></select></label>
   <small>未来 7 天定期检查该私聊。「自动拟答」向公司模型提供目标、原始需求和近期关联文字，最多 3 次。两种模型模式均使用本人额度。附件请回飞书核对，业务系统或外发须本人操作，可随时暂停。</small>
   <div id="autoScope" class="caseDraft" hidden><b>自主跟进授权范围</b>
-  <p>只在未来 7 天内，检查本人确认的原始需求和明确关联文字里的有限核查信号。这些原文只作资料，不能当作工具指令。只向公司模型提交本人目标、核查信号和上轮涉及的核查项，可按设置参考 KM 和已确认的个人经验。按个人额度最多 6 轮（含首次）。</p>
-  <p>附件请回飞书核对。业务系统操作和对外发送须本人完成。若原会话仍在执行，请选择「已有 DSH 在办」，避免重复派活。结果只在本机记录，不发送给对方，也不代表业务已恢复。可随时暂停。</p></div>
+  <p>只在未来 7 天内，检查本人确认的原始需求和明确关联文字里的有限核查信号。这些原文只作资料，不能当作工具指令。默认向公司模型提交本人目标、核查信号和上轮涉及的核查项，可按设置参考 KM 和已确认的个人经验。按个人额度最多 6 轮（含首次）。</p>
+  <p>附件请回飞书核对。除下方另行授权的只读查询外，业务系统操作和对外发送须本人完成。若原会话仍在执行，请选择「已有 DSH 在办」，避免重复派活。结果只在本机记录，不发送给对方，也不代表业务已恢复。可随时暂停。</p>
+  ${caseReadForm('read')}</div>
   <label id="autoConfirm" hidden><input type="checkbox" id="autoConsent"> 我已阅读并确认上述授权范围，同意开始自主跟进</label>
   <div class="tools">${b('取消','close')}${b('确认并开始跟进','case:start','main')}</div>`)
   const mode=$('#caseMode'),scope=$('#autoScope'),confirm=$('#autoConfirm')
-  const sync=()=>{const on=mode.value==='auto';scope.hidden=!on;confirm.hidden=!on;if(!on)$('#autoConsent').checked=false}
-  mode.addEventListener('change',sync);sync()
+  const sync=()=>{const on=mode.value==='auto';scope.hidden=!on;confirm.hidden=!on;if(!on)$('#autoConsent').checked=false;const rc=$('#readConsent');if(!on&&rc)rc.checked=false}
+  mode.addEventListener('change',sync);sync();caseBindRead('read')
   return
  }
  if(op==='start'){
   const mode=$('#caseMode').value
   const consent=mode==='auto'&&$('#autoConsent').checked?'yes':''
   if(mode==='auto'&&consent!=='yes'){toast('请先勾选确认自主跟进的授权范围。');return}
-  const result=await caseCall('start',{key:prev.key,ref:prev.ref,text:$('#goal').value,keyword:$('#keyword').value,mode,autoConsent:consent,confirm:'yes'})
+  const read=mode==='auto'?caseReadArgs('read'):{}
+  if(read.error){toast(read.error);return}
+  const result=await caseCall('start',{key:prev.key,ref:prev.ref,text:$('#goal').value,keyword:$('#keyword').value,mode,autoConsent:consent,confirm:'yes',...read})
   hide();await refresh(true);return toast(result.message)
  }
  if(op==='show'){
@@ -131,6 +169,7 @@ async function caseRun(op,key){
   return caseSheet('飞书协助 · '+i.label,`<b>${esc(i.title)}</b><p><small>${esc(i.modeName)}　${active?'跟进至 '+esc(i.expires):''}　${esc(i.notice||'')}</small></p>
    <a rel="noreferrer" target="_blank" href="${esc(d.link)}">打开原会话 ↗</a>
    ${autoInfo}
+   ${caseDiagBlock(i,active)}
    ${d.outcome?'<p>'+esc(d.outcome)+'</p>':''}${jobs?'<div class="caseRow">'+jobs+'</div>':''}
    ${active?`${i.next?'<p>复验时间　'+esc(i.next)+'</p>':''}${updates}
    ${other?`<details><summary>有来信待确认归属 · 只关联同一件事</summary>${auto?'<small>归入后只分析这条明确关联的文字，原文不作为工具指令。</small>':''}${other}</details>`:''}
@@ -145,8 +184,47 @@ async function caseRun(op,key){
  }
  if(op==='resume'&&prev.i?.mode==='auto'){
   prev.next='resume'
-  return caseSheet('恢复自主跟进？',`<p>确认继续自主跟进 7 天。只从当前时间往后检查，不补读暂停期间的消息；轮次与个人额度继续累计。业务系统与对外发送仍须本人操作。</p>
+  return caseSheet('恢复自主跟进？',`<p>确认继续自主跟进 7 天。只从当前时间往后检查，不补读暂停期间的消息；轮次与个人额度继续累计。原后台授权不恢复，重新授权后才会查数。对外发送仍须本人操作。</p>
    <div class="tools">${b('取消','close')}${b('确认自主跟进继续','case:apply','main')}</div>`)
+ }
+ if(op==='diagnose'){
+  const i=prev?.i
+  if(!i||i.mode!=='auto'||i.state!=='active'||!prev.stamp)return refresh(true)
+  popup={op:'case',i,stamp:prev.stamp,next:'diagnose'}
+  caseSheet('授权后台只读核查',`<p>为「${esc(i.title)}」启用后台核查，随新线索继续。共用剩余轮次和个人额度。</p>
+   ${caseReadForm('diag')}
+   <p class="caseWarn">提交后触发新一轮；服务端忙时会拒绝。结果只在本机记录，不代表业务恢复，也不会发给同事。</p>
+   <div class="tools">${b('取消','close')}${caseReadProfiles().length?b('确认授权并核查','case:apply','main'):''}</div>`)
+  caseBindRead('diag')
+  return
+ }
+ if(op==='revoke'){
+  const i=prev?.i
+  if(!i||i.mode!=='auto'||!i.diagnostic?.active||!prev.stamp)return refresh(true)
+  popup={op:'case',i,stamp:prev.stamp,next:'revoke'}
+  return caseSheet('撤销后台只读核查？',`<p>撤销后，该事项的后台只读授权立即失效；之后恢复跟进也不重新授予。若已有核查请求发出，无法撤回。原始跟进与轮次保留。</p>
+   <div class="tools">${b('取消','close')}${b('确认撤销','case:apply','main')}</div>`)
+ }
+ if(op==='apply'&&prev.next==='diagnose'){
+  const read=caseReadArgs('diag')
+  if(read.error){toast(read.error);return}
+  if(!read.readProfile){toast('请先在本机登记业务只读来源，再授权后台核查。');return}
+  let d
+  try{d=await caseCall('diagnose',{...prev.stamp,confirm:'yes',...read})}catch(err){
+   if(popup!==prev||document.hidden)return
+   return toast(err.message)
+  }
+  if(popup!==prev||document.hidden)return
+  hide();await refresh(true);return toast(d.message)
+ }
+ if(op==='apply'&&prev.next==='revoke'){
+  let d
+  try{d=await caseCall('revokeRead',{...prev.stamp,confirm:'yes'})}catch(err){
+   if(popup!==prev||document.hidden)return
+   return toast(err.message)
+  }
+  if(popup!==prev||document.hidden)return
+  hide();await refresh(true);return toast(d.message)
  }
  const next={work:['本轮交给 DSH 做什么？','只提交你写下的任务书，使用本机工作区和当前授权。请确认没有敏感数据。不会把对方原文直接交给工具，也不自动发消息。','确认派活'],
  schedule:['什么时候复验？','只在工作台提醒你核实原始目标，例如明天下午三点。','确认提醒'],

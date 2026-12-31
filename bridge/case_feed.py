@@ -200,6 +200,8 @@ def preview(service, ctx, key, now):
 def start(service, ctx, data, now):
     mode = data.get("mode")
     autonomous = mode == "auto"
+    if not autonomous and any(data.get(k) for k in ("readProfile","readConsent","recheck")):
+        raise ValueError("仅可为自主跟进事项授权后台核查。")
     if autonomous:
         if data.get("autoConsent") != "yes":
             raise ValueError("请先确认自主跟进的范围和使用额度。")
@@ -286,6 +288,10 @@ def start(service, ctx, data, now):
             if not personal.allowed(personal.current(service), "execute"):
                 raise ValueError("本机执行已关闭，未授权自主跟进。")
             db.execute("INSERT INTO desk_case_auto(related) VALUES(?)", (cid,))
+            if any(data.get(k) for k in ("readProfile","readConsent","recheck")):
+                from . import case_diagnosis
+                case_diagnosis.enable(db, service.home, db.execute(
+                    "SELECT * FROM desk_case WHERE id=?", (cid,)).fetchone(), data, now)
         db.execute("DELETE FROM desk_case_intent WHERE scope=?", (scope,))
     return dict(id=cid, message="已开始跟进，仅在工作台更新。")
 

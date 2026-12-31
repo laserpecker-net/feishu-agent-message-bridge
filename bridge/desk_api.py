@@ -299,7 +299,7 @@ def snapshot(service, now=None):
     return dict(
         entries=entries,
         routing=routing.diagnostics(db) if sources else dict(attention=0, alerts=[], recent=[]),
-        cases=casework.snapshot(db,scope,now),
+        cases=casework.snapshot(db,scope,now,home=service.home),
         growth=learning.summary(service, owner, methods, tips, catalog_by_id, mining),
         methods=methods,
         tips=tips,

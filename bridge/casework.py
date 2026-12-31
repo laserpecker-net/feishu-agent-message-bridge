@@ -34,7 +34,9 @@ def work(db, c):
     ]
 
 
-def snapshot(db, scope, now):
+def snapshot(db, scope, now, *, home=None):
+    from . import case_diagnosis as diagnostic
+    options = diagnostic.menu(home, now) if home else []
     from . import desk_language
 
     intent = db.execute(
@@ -60,6 +62,7 @@ def snapshot(db, scope, now):
         jobs = work(db, c)
         auto = case_plan.grant(db, c["id"])
         active = c["state"] == "active"
+        at_limit = bool(auto and auto["rounds"] >= case_plan.LIMIT)
         next_action = ""
         attachment = bool(auto and active and case_plan.has_attachment(db, c["id"]))
         if auto and active:
@@ -90,6 +93,8 @@ def snapshot(db, scope, now):
                 mode="auto" if auto else c["mode"],
                 modeName="自主跟进" if auto else feed.MODES[c["mode"]],
                 nextAction=next_action,
+                atLimit=at_limit,
+                diagnostic=diagnostic.status(db, c, now, home, at_limit) if auto else None,
                 unreadAttachment=attachment,
                 scanAt=desk_flow.stamp(c["next_scan"]) if active else "",
                 rounds=auto["rounds"] if auto else None,
@@ -112,6 +117,7 @@ def snapshot(db, scope, now):
         key=lambda x: not (x["state"] == "active" and (x["count"] or x["due"] or x["notice"] or x["other"]))
     )
     return dict(
+        diagnostics=options,
         intentPattern=desk_language.CASE_INTENT,
         cancelPattern=desk_language.CASE_CANCEL,
         limit=feed.MAX_DRAFTS,
@@ -417,6 +423,18 @@ def handle(service, data, now=None):
         if desk_flow.identity(service) != ctx or fetch(db, ctx, c["id"])["revision"] != c["revision"]:
             raise ValueError(feed.STALE)
         cid = c["id"]
+        if op in ("diagnose", "revokeRead"):
+            from . import case_diagnosis
+            if not auto:
+                raise ValueError("需要先选择自主跟进。")
+            if op == "revokeRead":
+                return case_diagnosis.revoke(db, cid)
+            check_active(service, ctx, c, now)
+            if any(j["state"] in ("running","open") for j in work(db,c)):
+                raise ValueError("本轮尚未结束，请核对任务卡后再授权。")
+            case_diagnosis.enable(db, service.home, c, data, now)
+            db.execute("UPDATE desk_case SET revision=revision+1 WHERE id=?", (cid,))
+            return dict(message="已登记本轮后台核查，等待核对来源。")
         if op == "remove":
             db.execute("DELETE FROM desk_case WHERE id=?", (cid,))
             db.execute(

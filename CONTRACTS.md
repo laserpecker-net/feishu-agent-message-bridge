@@ -1,6 +1,6 @@
 # Integration contracts
 
-[飞书事项、持续调度与验收](docs/casework.md)定义跟进授权、启动和交付边界。自主跟进只增加关联授权表，原有三种跟进方式均不推定授权。
+[飞书事项、持续调度与验收](docs/casework.md)定义跟进授权、启动和交付边界。[业务核查](docs/business-read.md)须单独授权，不由既有跟进模式推定。
 
 [工作台跟进与设置](docs/workspace-control.md)定义群任务可见性、私人操作、关联分析、设置生效和同步暂停的边界。
 

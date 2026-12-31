@@ -628,6 +628,15 @@ class Store:
                     requested TEXT, launched TEXT, signals TEXT NOT NULL DEFAULT '', focus TEXT,
                     retry_after REAL NOT NULL DEFAULT 0, anchor_seen INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS desk_business (
+                    related TEXT PRIMARY KEY REFERENCES desk_case_auto(related) ON DELETE CASCADE,
+                    grant_id TEXT NOT NULL, profile TEXT NOT NULL, label TEXT NOT NULL, day TEXT NOT NULL,
+                    active INTEGER NOT NULL, due REAL, evidence TEXT NOT NULL DEFAULT '', last TEXT
+                );
+                CREATE TRIGGER IF NOT EXISTS desk_stop_business AFTER UPDATE OF state ON desk_case
+                    WHEN NEW.state!='active' BEGIN
+                    UPDATE desk_business SET active=0,due=NULL WHERE related=NEW.id;
+                END;
                 CREATE TABLE IF NOT EXISTS desk_case_work (
                     task TEXT PRIMARY KEY REFERENCES desk_local(task_id),
                     related TEXT NOT NULL REFERENCES desk_case(id) ON DELETE CASCADE,

@@ -459,6 +459,7 @@ class Worker:
         from . import km, desk_inputs
         local_input = None
         analysis = None
+        evidence = None
         expected_total = None
         if task.get('desk_local'):
             try:
@@ -553,8 +554,12 @@ class Worker:
         lease = _LeaseHeartbeat(self.store, self.consumer, event, now=self.now).start()
         self._lease = lease
         try:
-            result = workbench.run(prompt, task_id=task_id, requirement=requirement,
-                                   stop=self._work_stop, needs=task.get('needs'))
+            if analysis and 'grant' in json.loads(analysis):
+                from . import case_diagnosis
+                result, evidence = case_diagnosis.run(self, workbench, task, analysis, prompt)
+            else:
+                result = workbench.run(prompt, task_id=task_id, requirement=requirement,
+                                       stop=self._work_stop, needs=task.get('needs'))
         finally:
             heartbeat.stop()
             progress.stop()
@@ -579,6 +584,8 @@ class Worker:
                               answer=result.text if result.ok else '',
                               artifacts=artifacts, duration=result.duration_seconds,
                               skipped_links=getattr(result, 'artifacts_skipped', 0))
+        if evidence:
+            record["business"] = evidence
         desk_flow.check_record(self.home, task, record, self.store.connection,expected_total=expected_total)
         self._persist(task_id, attempt, record)
         return self._conclude(event, claim_token, task, record)
@@ -874,6 +881,9 @@ class Worker:
                             casework.review_task(self.store.connection,task,record,self.now())
                             if analysis is not None and record["state"] == "done":
                                 case_plan.check_output(record)
+                                if record["state"] == "done" and "grant" in json.loads(analysis):
+                                    from . import case_diagnosis
+                                    case_diagnosis.finish(self.store.connection, task, record, self.now())
                         except ValueError as exc:
                             record.update(state='blocked', kind='permission',answer='',artifacts=[],
                                           message=str(exc),question='请先核对本人和数据授权。')
