@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from . import case_feed, personal
+from subprocess import TimeoutExpired
 
 FILE = "business-read.json"
 VERSION = "pixel-read-1"
@@ -21,6 +22,8 @@ NAMES = {
     "ads": "Meta 指定广告账户",
     "pixel": "Pixel 事件统计",
     "events": "授权目录事件汇总",
+    "manager": "事件管理器购物图表",
+    "compare": "广告对照期（独立口径）",
 }
 INVALID = "后台来源或账号已变化，请核对本机只读配置并重新授权。"
 LIMIT = 65536
@@ -93,6 +96,9 @@ def profiles(home, now, *, selected=None, with_secrets=False, candidate=None):
                 "shop",
                 "shopFile",
                 "account",
+                "additional",
+                "business",
+                "managerZone",
                 "pixel",
                 "metaFile",
                 "events",
@@ -108,8 +114,8 @@ def profiles(home, now, *, selected=None, with_secrets=False, candidate=None):
             )
             if selected:
                 day = selected["day"]
-            date = dt.date.fromisoformat(day)
-            if not 0 <= (today - date).days <= 30 or date.isoformat() != day:
+            date = today if day == "recent" else dt.date.fromisoformat(day)
+            if not 0 <= (today - date).days <= (36 if selected else 30) or (day != "recent" and date.isoformat() != day):
                 raise ValueError(INVALID)
             shop, account, pixel = p.get("shop"), p.get("account"), p.get("pixel")
             if shop and not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}\.myshopify\.com", shop):
@@ -118,7 +124,21 @@ def profiles(home, now, *, selected=None, with_secrets=False, candidate=None):
                 raise ValueError(INVALID)
             if pixel and not re.fullmatch(r"\d{5,30}", pixel):
                 raise ValueError(INVALID)
-            tools = [n for n, x in zip(NAMES, (shop, account, pixel, p.get("events"))) if x]
+            tools = [n for n, x in (("orders", shop), ("ads", account), ("pixel", pixel), ("events", p.get("events"))) if x]
+            additional = p.get("additional", [])
+            if not isinstance(additional, list) or len(additional) > 4 or (additional and not account):
+                raise ValueError(INVALID)
+            seen = {account}
+            for item in additional:
+                if (set(item) != {"account", "zone"} or not re.fullmatch(r"act_\d{4,30}", item["account"])
+                        or item["account"] in seen):
+                    raise ValueError(INVALID)
+                ZoneInfo(item["zone"])
+                seen.add(item["account"])
+            if "business" in p or "managerZone" in p:
+                if not pixel or not re.fullmatch(r"\d{5,30}", p["business"]):
+                    raise ValueError(INVALID)
+                ZoneInfo(p["managerZone"])
             if not tools:
                 raise ValueError(INVALID)
             if p.get("sample") and (not p.get("events") or not re.fullmatch("[a-f0-9]{64}", p["sample"])):
@@ -140,24 +160,35 @@ def profiles(home, now, *, selected=None, with_secrets=False, candidate=None):
                 if key != "events":
                     files[key] = private_file(f, stamp=True)
             scope = experience.scope_key(owner, chat)
-            token = case_feed.digest(binding(home), scope, p, day, files)
-            label = f"{p['site']} · {day} · {zone.key}"
-            item = dict(
-                key=token,
-                label=label,
-                tools="、".join(
-                    "DSH 历史局部样本" if t == "events" and p.get("sample") else NAMES[t] for t in tools
-                ),
-            )
-            if selected and token != selected["profile"]:
-                continue
-            if with_secrets:
-                item.update(config=p, stamps=files, allowed=tools, day=day, scope=scope)
-            out.append(item)
-        if len(out) > 24 or len({i["label"] for i in out}) != len(out):
+            days = [(today - dt.timedelta(days=n)).isoformat() for n in range(28)] if day == "recent" else [day]
+            for day in days:
+                token = case_feed.digest(binding(home), scope, p, day, files)
+                label = f"{p['site']} · {day} · {zone.key}"
+                item = dict(
+                    key=token,
+                    label=label,
+                    tools="、".join(
+                        "DSH 历史局部样本" if t == "events" and p.get("sample") else NAMES[t] for t in tools
+                    ),
+                )
+                if selected and token != selected["profile"]:
+                    continue
+                if account or p.get("business") or len(settings["profiles"]) > 8 or any(x["day"]=="recent" for x in settings["profiles"]):
+                    item["site"] = p["site"]
+                    item["date"] = day
+                    if account:
+                        item["ads"] = True
+                        item["tools"] += "，广告共%d户，按各账户当地日期（%s）" % (
+                            len(seen), "、".join(x["zone"] for x in [p, *additional]))
+                    if p.get("business"):
+                        item["pageZone"] = p["managerZone"]
+                if with_secrets:
+                    item.update(config=p, stamps=files, allowed=tools, day=day, scope=scope)
+                out.append(item)
+        if len(out) > 168 or len({i["label"] for i in out}) != len(out):
             raise ValueError(INVALID)
         return out
-    except (OSError, TypeError, KeyError, ValueError, OverflowError, RecursionError, AttributeError):
+    except (OSError, TypeError, KeyError, ValueError, OverflowError, RecursionError, AttributeError, IndexError):
         raise ValueError(INVALID) from None
 
 
@@ -179,7 +210,7 @@ def request(host, path, headers, guard, body=None):
         if r.status == 400:
             try:
                 error = json.loads(r.read(LIMIT)).get("error", {})
-                if "permission" in str(error.get("message", "")).lower() or error.get("code") in (
+                if re.search("permission|missing perms", str(error.get("message", "")), re.I) or error.get("code") in (
                     10,
                     190,
                     200,
@@ -258,44 +289,6 @@ def graph(profile, path, args, guard):
         {"Authorization": "Bearer " + token},
         guard,
     )
-
-
-def ads(profile, guard):
-    account = profile["config"]["account"]
-    day = profile["day"]
-    meta = graph(profile, account, dict(fields="timezone_name"), guard)
-    if meta["id"] != account or meta["timezone_name"] != profile["config"]["zone"]:
-        raise Unavailable("广告账户或业务时区不一致")
-    window = json.dumps(dict(since=day, until=day))
-    rows = graph(
-        profile,
-        account + "/insights",
-        dict(
-            level="account", time_range=window, fields="account_id,date_start,date_stop,impressions,actions"
-        ),
-        guard,
-    )["data"]
-    if not rows:
-        raise Unavailable("无报表记录")
-    if (
-        len(rows) != 1
-        or rows[0]["date_start"] != day
-        or rows[0]["date_stop"] != day
-        or "act_" + rows[0]["account_id"] != account
-    ):
-        raise Unavailable("广告范围不一致")
-    row = rows[0]
-    if not re.fullmatch(r"[0-9]+", row["impressions"]):
-        raise Unavailable("展示数格式异常")
-    metrics = {"展示": count(int(row["impressions"]))}
-    actions = [
-        a["value"]
-        for a in row.get("actions", [])
-        if a["action_type"] == "offsite_conversion.fb_pixel_purchase"
-    ]
-    if len(actions) == 1 and re.fullmatch(r"[0-9]+(?:\.0+)?", actions[0]):
-        metrics["网站购买归因"] = count(int(actions[0].split(".")[0]))
-    return metrics
 
 
 def pixel_stats(profile, guard):
@@ -401,33 +394,44 @@ def events(profile, guard):
     return {"浏览器 Purchase": count(obj["browser"]), "服务端 Purchase": count(obj["server"])}
 
 
-OPERATIONS = {"orders": orders, "ads": ads, "pixel": pixel, "events": events}
+def manager(profile, guard):
+    from . import event_manager
+    return event_manager.perform(profile, guard)
+
+
+READ_ERRORS = (OSError, http.client.HTTPException, ArithmeticError, ValueError, TypeError,
+               KeyError, AttributeError, RecursionError, IndexError, TimeoutExpired)
+
+
+def ads(profile, guard):
+    from . import ads_read
+    return ads_read.read(profile, guard)
+
+
+def contrast(profile, guard):
+    from . import ads_read
+    return ads_read.read(profile, guard, control=True)
+
+
+OPERATIONS = {"orders": orders, "ads": ads, "pixel": pixel, "events": events,
+              "manager": manager, "compare": contrast}
 
 
 def perform(profile, name, guard):
-    if name not in profile["allowed"]:
+    if name not in profile["allowed"] or (
+        name in ("manager", "compare") and not profile.get("options", {}).get(name)
+    ):
         raise ValueError(INVALID)
     guard()
     try:
         metrics = OPERATIONS[name](profile, guard)
         if isinstance(metrics, tuple):
             metrics, error = metrics
-        elif name == "ads" and "网站购买归因" not in metrics:
-            error = "缺少网站购买归因字段"
         else:
             error = ""
     except Unavailable as exc:
         metrics, error = {}, str(exc)
-    except (
-        OSError,
-        http.client.HTTPException,
-        ArithmeticError,
-        ValueError,
-        TypeError,
-        KeyError,
-        AttributeError,
-        RecursionError,
-    ):
+    except READ_ERRORS:
         metrics, error = {}, "读取失败或响应无法核实"
     guard()
     return dict(tool=name, metrics=metrics, error=error, at=int(time.time()))

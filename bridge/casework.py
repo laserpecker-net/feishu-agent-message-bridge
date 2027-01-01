@@ -423,7 +423,7 @@ def handle(service, data, now=None):
         if desk_flow.identity(service) != ctx or fetch(db, ctx, c["id"])["revision"] != c["revision"]:
             raise ValueError(feed.STALE)
         cid = c["id"]
-        if op in ("diagnose", "revokeRead"):
+        if op in ("diagnose", "revokeRead", "recheckRead"):
             from . import case_diagnosis
             if not auto:
                 raise ValueError("需要先选择自主跟进。")
@@ -432,7 +432,15 @@ def handle(service, data, now=None):
             check_active(service, ctx, c, now)
             if any(j["state"] in ("running","open") for j in work(db,c)):
                 raise ValueError("本轮尚未结束，请核对任务卡后再授权。")
-            case_diagnosis.enable(db, service.home, c, data, now)
+            if op == "recheckRead":
+                row = case_diagnosis.active(db, cid)
+                current = case_plan.grant(db, cid)
+                if not row or not current or current["rounds"] >= case_plan.LIMIT or current["pending"]:
+                    raise ValueError("请核对本事项的只读授权、剩余轮次和待执行任务。")
+                case_diagnosis.resolve(service.home, row, now, scope)
+                db.execute("UPDATE desk_case_auto SET pending=1,retry_after=0,reason='' WHERE related=?", (cid,))
+            else:
+                case_diagnosis.enable(db, service.home, c, data, now)
             db.execute("UPDATE desk_case SET revision=revision+1 WHERE id=?", (cid,))
             return dict(message="已登记本轮后台核查，等待核对来源。")
         if op == "remove":

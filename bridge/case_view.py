@@ -45,24 +45,68 @@ function caseReadForm(prefix){
  const list=caseReadProfiles()
  if(!list.length)return `<div class="caseDraft"><b>后台只读核查（可选）</b>
  <p>暂无可用的只读来源。请检查接收及执行权限、站点登记和业务日。本次可继续原模式。</p></div>`
- const opts=list.map(d=>`<option value="${esc(d.key)}">${esc(d.label||d.key)}${d.tools?'（'+esc(d.tools)+'）':''}</option>`).join('')
- return `<label>后台只读核查（可选）<select id="${prefix}Profile"><option value="">不启用（默认）</option>${opts}</select></label>
- <small>仅查询选项中列出的来源。可用范围包括已登记站点在固定授权业务日的 Shopify 订单总数、Meta 广告归因购买及已授权的 Pixel 统计。选择 Pixel 时另查跨日的最近活动时间。另向公司模型提交本次和上次的汇总数字及缺口，每轮最多调用两次，计入个人额度。未选择时不提交授权，可继续原模式。新线索仍按本次授权取数。</small>
- <label id="${prefix}ConsentRow" hidden><input type="checkbox" id="${prefix}Consent"> 我同意本次由本机读取上述已登记来源</label>
- <label id="${prefix}RecheckRow" hidden>复验时机<select id="${prefix}Recheck"><option value="0">随本轮或新线索取数</option><option value="60">距最近核查一小时后额外复验一次</option></select></label>
- <small>只读证据不能证明业务已恢复。授权后可单独撤销；撤销或到期后后台授权失效，恢复不重授。</small>`
+ const expanded=list.length>8&&list.every(x=>x.site&&x.date)
+ const sites=expanded?[...new Set(list.map(x=>x.site))]:[]
+ const sitePicker=expanded?`<label>后台只读核查（可选）<select id="${prefix}Site"><option value="">不启用（默认）</option>${sites.map(s=>`<option value="${esc(s)}">${esc(s)}</option>`).join('')}</select></label>`:''
+ const opts=expanded?'':caseOptions(list)
+ return `${sitePicker}<label id="${prefix}DateRow" ${expanded?'hidden':''}>${expanded?'选择业务日':'后台只读核查（可选）'}<select id="${prefix}Profile"><option value="">${expanded?'请选择日期':'不启用（默认）'}</option>${opts}</select></label>
+ <small>可选来源包括 Shopify 订单总数、Meta 广告归因购买和 Pixel 统计。固定授权业务日，另查最近任意活动。每轮最多两次模型调用，使用个人额度。</small>
+ <div id="${prefix}Scope" hidden>
+ <p id="${prefix}Description"></p>
+ <label id="${prefix}ConsentRow"><input type="checkbox" id="${prefix}Consent"> 同意本机随此事项查上述汇总，并将本次和前次汇总及缺口交公司模型分析</label>
+ <div id="${prefix}ManagerRow" hidden><label><input type="checkbox" id="${prefix}Manager"> 接口缺购买统计时，允许用本机 ego 浏览器当前登录身份查看这个数据源的购物图表</label>
+ <small>会新开独立页面，可能显示默认日期和相邻日期。仅提取本业务日分端汇总。请先核对浏览器登录身份。</small></div>
+ <div id="${prefix}CompareRow" hidden><label><input type="checkbox" id="${prefix}Compare"> 网站购买缺字段时，额外查同组广告账户的对照期</label>
+ <div id="${prefix}Period" hidden><small>仅广告汇总。限业务日前 60 天，最多 31 天。</small>
+ <label>对照开始<input type="date" id="${prefix}From"></label><label>对照结束<input type="date" id="${prefix}To"></label></div></div>
+ <label id="${prefix}RecheckRow">复验时机<select id="${prefix}Recheck"><option value="0">随本轮或新线索取数</option><option value="60">距最近核查一小时后额外复验一次</option></select></label>
+ <small>只读证据不能证明业务已恢复。可单独撤销，恢复不重授。对照与网页核查遵循同一轮次限制。</small></div>`
+}
+function caseOptions(list){
+ return list.map(d=>`<option value="${esc(d.key)}">${esc(d.label||d.key)}${!d.site&&d.tools?'（'+esc(d.tools)+'）':''}</option>`).join('')
 }
 function caseBindRead(prefix){
- const p=$('#'+prefix+'Profile')
+ const get=n=>$('#'+prefix+n),p=get('Profile'),site=get('Site')
  if(!p)return
- const sync=()=>{const on=!!p.value;$('#'+prefix+'ConsentRow').hidden=!on;$('#'+prefix+'RecheckRow').hidden=!on;if(!on)$('#'+prefix+'Consent').checked=false}
- p.addEventListener('change',()=>{$('#'+prefix+'Consent').checked=false;sync()});sync()
+ const sync=()=>{
+  const info=caseReadProfiles().find(x=>x.key===p.value)
+  get('Scope').hidden=!info
+  for(const n of ['Consent','Manager','Compare'])get(n).checked=false
+  get('Period').hidden=true
+  get('Recheck').value='0'
+  get('ManagerRow').hidden=!info?.pageZone
+  get('CompareRow').hidden=!info?.ads
+  get('Description').textContent=(info?.tools||'')+(info?.pageZone?'。网页按 '+info.pageZone+' 选日期后换算至本站时区。':'')
+  for(const n of ['From','To']){
+   const el=get(n);el.value=''
+   if(info?.date){
+    const day=Date.parse(info.date+'T00:00:00Z')
+    el.min=new Date(day-60*86400000).toISOString().slice(0,10)
+    el.max=new Date(day-86400000).toISOString().slice(0,10)
+   }
+  }
+ }
+ if(site)site.addEventListener('change',()=>{
+  p.innerHTML='<option value="">请选择日期</option>'+caseOptions(caseReadProfiles().filter(x=>x.site===site.value))
+  get('DateRow').hidden=!site.value
+  sync()
+ })
+ get('Compare').addEventListener('change',()=>{get('Period').hidden=!get('Compare').checked})
+ p.addEventListener('change',sync);sync()
 }
 function caseReadArgs(prefix){
- const p=$('#'+prefix+'Profile')
+ const get=n=>$('#'+prefix+n),p=get('Profile')
+ if(get('Site')?.value&&!p?.value)return {error:'请选择要核查的业务日。'}
  if(!p||!p.value)return {}
- if(!$('#'+prefix+'Consent').checked)return {error:'请先勾选同意后台只读核查，再提交授权。'}
- return {readProfile:p.value,readConsent:'yes',recheck:$('#'+prefix+'Recheck').value==='60'?'60':'0'}
+ if(!get('Consent').checked)return {error:'请先勾选同意后台只读核查，再提交授权。'}
+ const args={readProfile:p.value,readConsent:'yes',recheck:get('Recheck').value==='60'?'60':'0'}
+ if(get('Manager')?.checked)args.managerConsent='yes'
+ if(get('Compare')?.checked){
+  const fromDay=get('From').value,toDay=get('To').value
+  if(!fromDay||!toDay||fromDay>toDay)return {error:'请选择完整的广告对照起止日期。'}
+  Object.assign(args,{compareConsent:'yes',fromDay,toDay})
+ }
+ return args
 }
 function caseDiagBlock(i,active){
  if(i.mode!=='auto'||!active)return ''
@@ -70,7 +114,8 @@ function caseDiagBlock(i,active){
  if(!d&&i.atLimit)return ''
  const body=d?`<p><b>${esc(d.label)}</b>　${d.active?(i.atLimit?'已达轮次上限':d.available===false?'读取受阻':'进行中'):'已到期或已停止'}</p><p>${esc(d.next)}</p><p>${esc(d.evidence)}</p><small>只读证据不能证明业务已恢复。撤销后后台授权失效，恢复不重授。</small>`
   :'<p>未启用。可单独授权读取已登记站点的固定授权业务日数据，不影响原跟进。</p>'
- return `<div class="caseDraft"><b>后台只读核查（可选）</b>${body}<div class="caseRow">${d&&d.active?b('撤销只读核查','case:revoke','link'):i.atLimit?'':b(d?'已到期，重新授权只读核查':'授权后台只读核查','case:diagnose')}</div></div>`
+ const more=d?.active&&!i.atLimit&&d.available&&!(i.jobs||[]).some(x=>['open','running'].includes(x.state))?b('重新核查','case:recheckRead','main'):''
+ return `<div class="caseDraft"><b>后台只读核查（可选）</b>${body}<div class="caseRow">${more}${d&&d.active?b('撤销只读核查','case:revoke','link'):i.atLimit?'':b(d?'已到期，重新授权只读核查':'授权后台只读核查','case:diagnose')}</div></div>`
 }
 function caseNameOf(text){
  const t=String(text||'')
@@ -133,7 +178,7 @@ async function caseRun(op,key){
   <label id="autoConfirm" hidden><input type="checkbox" id="autoConsent"> 我已阅读并确认上述授权范围，同意开始自主跟进</label>
   <div class="tools">${b('取消','close')}${b('确认并开始跟进','case:start','main')}</div>`)
   const mode=$('#caseMode'),scope=$('#autoScope'),confirm=$('#autoConfirm')
-  const sync=()=>{const on=mode.value==='auto';scope.hidden=!on;confirm.hidden=!on;if(!on)$('#autoConsent').checked=false;const rc=$('#readConsent');if(!on&&rc)rc.checked=false}
+  const sync=()=>{const on=mode.value==='auto';scope.hidden=!on;confirm.hidden=!on;if(!on)$('#autoConsent').checked=false;const rc=$('#readConsent');if(!on&&rc){rc.checked=false;$('#readManager').checked=false;$('#readCompare').checked=false;$('#readPeriod').hidden=true;$('#readRecheck').value='0'}}
   mode.addEventListener('change',sync);sync();caseBindRead('read')
   return
  }
@@ -225,6 +270,10 @@ async function caseRun(op,key){
   }
   if(popup!==prev||document.hidden)return
   hide();await refresh(true);return toast(d.message)
+ }
+ if(op==='recheckRead'){
+  prev.next=op
+  return caseSheet('按原授权重新核查？',`<p>${esc(prev.i.diagnostic.label)}。仅重新读取原范围，将使用一轮跟进额度，最多调用两次模型。不会发消息。</p><div class="tools">${b('取消','close')}${b('确认核查','case:apply','main')}</div>`)
  }
  const next={work:['本轮交给 DSH 做什么？','只提交你写下的任务书，使用本机工作区和当前授权。请确认没有敏感数据。不会把对方原文直接交给工具，也不自动发消息。','确认派活'],
  schedule:['什么时候复验？','只在工作台提醒你核实原始目标，例如明天下午三点。','确认提醒'],

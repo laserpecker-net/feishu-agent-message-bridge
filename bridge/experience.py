@@ -317,10 +317,12 @@ def related(topic, text):
         return False
     if re.search(r"不要参考|别参考|不参考|不沿用|不用上次|这次例外", text):
         return False
+    from . import learning
     if topic in ("pixel 事件核查","结账故障","广告归因","留资核查","投放复盘"):
-        from .learning import methods
-        if any(normalize(key) == topic for key, _ in methods(text)):
+        if any(normalize(key) == topic for key, _ in learning.methods(text)):
             return True
+    if learning.theme_related(topic, text):
+        return True
     if _matches(topic, text):
         return not (_SITE.match(topic) and len(set(_SITE.findall(text))) > 1)
     site = _SITE.match(topic)

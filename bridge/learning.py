@@ -8,14 +8,18 @@ import time
 from . import experience
 
 
+_PIXEL = r"(?<![a-z])(?:pixel|capi|conversions api)(?![a-z])|像素[事件回传]"
+_PIXEL_CONTEXT = "事件|回传|埋点|购买|归因|去重|上报|转化|异常|故障"
+
+
 def methods(text):
     text = experience.normalize(text)
 
     def has(pattern):
         return re.search(pattern, text)
 
-    pixel = has(r"(?<![a-z])(?:pixel|capi|conversions api)(?![a-z])|像素[事件回传]")
-    if pixel and has("事件|回传|埋点|购买|归因|去重|上报|转化|异常|故障"):
+    pixel = has(_PIXEL)
+    if pixel and has(_PIXEL_CONTEXT):
         yield (
             "Pixel 事件核查",
             (
@@ -56,6 +60,89 @@ def methods(text):
             "投放复盘",
             "先查投放计划和验证目标。引流与成交分开看，缺失目标会改变结论时再追问。同期波动不能直接判定因果。",
         )
+
+
+# Two fixed candidates that may be added from a real read-only receipt. They only
+# describe the shape of a check: no reading, account, identifier or model wording
+# ever enters the text, so a hostile metric or error cannot rewrite the method.
+PIXEL_SPLIT = (
+    "Pixel 分端核查",
+    "仅在本人授权范围内只读核查。分别查看接口统计的 Purchase 与事件管理器的浏览器 Purchase、"
+    "服务端接收，按站点、事件、业务日逐端记录读数与缺失原因。两端数字不可相加，"
+    "也不能据此声称已去重或数量一致。缺一端时标记未查，补齐授权或读数后再复验。",
+)
+ADS_PURCHASE = (
+    "广告购买口径",
+    "仅在本人授权范围内只读核对。先确认所选广告账户与业务时区，再区分指定网站购买字段与购买、"
+    "全渠道口径，按账户逐一核对。缺少购买字段的账户标记缺字段，不记为零，也不跨口径相加或替换。"
+    "保留口径、账户与缺失项供本人复核。",
+)
+EVIDENCE_TOPICS = (PIXEL_SPLIT[0], ADS_PURCHASE[0])
+
+
+def readings(record):
+    """Only the fixed read-only tool rows count as readings. Anything else is prose."""
+    from .business_read import NAMES
+
+    rows = record.get("business")
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        tool, metrics, error = row.get("tool"), row.get("metrics"), row.get("error")
+        if not isinstance(tool, str) or tool not in NAMES or not isinstance(metrics, dict) or not isinstance(error, str):
+            continue
+        out.append((tool, metrics, error))
+    return out
+
+
+def _count(value):
+    # `True` is an int in Python but never a reading. Strings and floats are not counts.
+    return type(value) is int and value >= 1
+
+
+def evidence_methods(record):
+    """Candidates justified by this round's readings alone, in a fixed safe wording."""
+    rows = readings(record)
+    found = []
+    if any(
+        "缺统计权限" in error or "缺少购买事件记录" in error
+        for tool, _, error in rows
+        if tool == "pixel"
+    ) and any(
+        _count(metrics.get("浏览器 Purchase")) and _count(metrics.get("服务端 Purchase"))
+        for tool, metrics, _ in rows
+        if tool == "manager"
+    ):
+        found.append(PIXEL_SPLIT)
+    for tool, metrics, _ in rows:
+        if tool != "ads" or not _count(metrics.get("有效账户")):
+            continue
+        if any(
+            isinstance(key, str) and _count(value)
+            and re.fullmatch(r"购买字段缺失账户|(?:账户[1-9][0-9]*·)?(?:普通购买参考|全渠道购买参考)", key)
+            for key, value in metrics.items()
+        ):
+            found.append(ADS_PURCHASE)
+            break
+    return found
+
+
+_THEME_HINTS = {
+    experience.normalize(PIXEL_SPLIT[0]): (_PIXEL, r"购买|purchase|分端|两端|服务端|浏览器"),
+    experience.normalize(ADS_PURCHASE[0]): (r"广告|投放|ads|meta", r"购买|口径|字段"),
+}
+
+
+def theme_related(topic, text):
+    """Confirmed evidence themes keep their own narrow trigger; unrelated ads/pixel stay out."""
+    hints = _THEME_HINTS.get(experience.normalize(topic))
+    if not hints:
+        return False
+    text = experience.normalize(text)
+    return all(re.search(pattern, text, re.I) for pattern in hints)
 
 
 # Only labels from this vocabulary may be carried between turns. They describe
@@ -163,15 +250,20 @@ def work_result(db, task, record, now):
     requested = dict(methods(prompt))
     answer = (record.get("answer") or "")[:16000]
     present = dict(methods(answer))
+    pairs = [
+        (k, with_cues(v, cues(k, answer)))
+        for k, v in requested.items()
+        if k in present
+    ]
+    # An ad-only task cannot create a Pixel lesson from an unrelated result.
+    pixel = "Pixel 事件核查" in requested
+    if pixel or "广告归因" in requested:
+        pairs.extend(pair for pair in evidence_methods(record) if pixel or pair == ADS_PURCHASE)
     propose(
         db,
         row["scope"],
         "work",
-        (
-            (k, with_cues(v, cues(k, answer)))
-            for k, v in requested.items()
-            if k in present
-        ),
+        pairs,
         now,
         card=row["card_no"],
         attempt=record["attempt"],

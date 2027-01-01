@@ -55,7 +55,7 @@ def r(replay):
 
 def params(r):
     entry = desk_api.snapshot(r.s)["cases"]["diagnostics"][0]
-    assert set(entry) == {"key", "tools", "label"}
+    assert {"key", "tools", "label"} <= set(entry) <= {"key", "tools", "label", "site", "date", "ads", "pageZone"}
     return dict(readProfile=entry["key"], readConsent="yes", recheck="60")
 
 

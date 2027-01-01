@@ -1,5 +1,6 @@
 """One per-case consent and one serial task for each evidence check."""
 
+import datetime as dt
 import json
 import time
 import uuid
@@ -7,7 +8,7 @@ import uuid
 from . import business_read as read, case_feed, desk_flow
 
 CHECKS = {
-    "access": "核对事件统计权限或补充获准的事件汇总，不切换身份。",
+    "access": "按提示核对相应来源的访问条件，不切换身份。",
     "events": "在事件管理器分别核查浏览器 Purchase 与服务端 CAPI 的接收时间。",
     "dedup": "用同一笔获准的测试订单比对两端事件标识及去重结果。",
     "window": "区分订单创建、事件接收与广告认领时间，核对时区、报表延迟和归因窗口。",
@@ -30,7 +31,44 @@ def resolve(home, row, now, scope):
     items = read.profiles(home, now, selected=row, with_secrets=True)
     if len(items) != 1 or items[0]["scope"] != scope:
         raise ValueError(read.INVALID)
-    return items[0]
+    p = items[0]
+    options = json.loads(row["options"]) if "options" in row.keys() else {}
+    if not isinstance(options, dict) or set(options) - {"manager", "compare"}:
+        raise ValueError(read.INVALID)
+    if "compare" in options:
+        bounds(p, *options["compare"])
+    if "manager" in options and (not p.get("pageZone") or not options["manager"]):
+        raise ValueError(read.INVALID)
+    p["options"] = options
+    return p
+
+
+def bounds(p, first, last):
+    try:
+        lo, hi = dt.date.fromisoformat(first), dt.date.fromisoformat(last)
+        day = dt.date.fromisoformat(p["day"])
+        if (p.get("ads") and first == lo.isoformat() and last == hi.isoformat()
+                and day - dt.timedelta(days=60) <= lo <= hi < day and (hi - lo).days < 31):
+            return [first, last]
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise ValueError("对照期须在核查日前 60 天内，最多 31 天，仅核对已选广告账户。")
+
+
+def extra_permissions(p, data):
+    options = {}
+    if data.get("managerConsent"):
+        from . import event_manager
+        if not p.get("pageZone") or data["managerConsent"] != "yes":
+            raise ValueError(read.INVALID)
+        options["manager"] = event_manager.marker()
+        if not options["manager"]:
+            raise ValueError(event_manager.NOT_READY)
+    if data.get("compareConsent") or data.get("fromDay") or data.get("toDay"):
+        if data.get("compareConsent") != "yes":
+            raise ValueError("请另行确认对照期。")
+        options["compare"] = bounds(p, data.get("fromDay"), data.get("toDay"))
+    return options
 
 
 def status(db, c, now, home, at_limit):
@@ -78,10 +116,17 @@ def enable(db, home, c, data, now):
     if len(options) != 1:
         raise ValueError(read.INVALID)
     p = options[0]
+    extra = extra_permissions(p, data)
+    label = p["label"]
+    if extra.get("manager"):
+        label += " · 含事件管理器"
+    if extra.get("compare"):
+        label += " · 广告对照 " + " 至 ".join(extra["compare"])
     db.execute(
         """INSERT OR REPLACE INTO desk_business
-        (related,grant_id,profile,label,day,active,due) VALUES(?,?,?,?,?,1,?)""",
-        (cid, uuid.uuid4().hex, p["key"], p["label"], p["day"], 0 if data["recheck"] == "60" else None),
+        (related,grant_id,profile,label,day,active,due,options) VALUES(?,?,?,?,?,1,?,?)""",
+        (cid, uuid.uuid4().hex, p["key"], label, p["day"], 0 if data["recheck"] == "60" else None,
+         json.dumps(extra)),
     )
     db.execute("""UPDATE desk_case_auto SET pending=1,reason='',retry_after=0 WHERE related=?""", (cid,))
 
@@ -168,20 +213,84 @@ def request_codes(result, key, choices, all_required=False):
     return items
 
 
+def reading_key(tool, metric):
+    # Old local summaries already use unqualified names. The page is a distinct source.
+    return "网页·" + metric if tool == "manager" else metric
+
+
+def evidence(rows):
+    # Comparison data must never become current-day metrics or current-day deltas.
+    return {reading_key(r["tool"], k): v for r in rows if r["tool"] != "compare"
+            for k, v in r["metrics"].items()}
+
+
+def investigate(p, rows, guard):
+    """After the primary checks, choose only permitted evidence that can close a gap."""
+    by_name = {r["tool"]: r for r in rows}
+    optional = p.get("options", {})
+    checks = []
+    if "pixel" in by_name and "manager" in optional and "Purchase 接收" not in by_name["pixel"]["metrics"]:
+        checks.append("manager")
+    ads = by_name.get("ads")
+    if ads and "compare" in optional and (
+        ads["metrics"].get("购买字段缺失账户") or "无报表行" in ads.get("error", "")
+    ):
+        checks.append("compare")
+    if checks:
+        scoped = dict(p, allowed=checks)
+        for name in checks:
+            guard()
+            rows.append(read.perform(scoped, name, guard))
+
+
+def explain(rows):
+    notes = []
+    by_name = {r["tool"]: r for r in rows}
+    m = evidence(rows)
+    if "manager" in by_name:
+        if by_name["manager"]["metrics"]:
+            notes.append("统计接口仍缺数，已查网页图表。只统计有记录的时段，未列时段未知。两端计数可能来自同一笔，不能相加，不能证明已去重。")
+        else:
+            notes.append("网页未能补齐。请按该项提示处理后点「重新核查」，沿用本事项范围。")
+    elif "pixel" in by_name and "Purchase 接收" not in m:
+        notes.append("接口没有完整购买统计。可在支持的站点单独授权事件管理器核查。")
+    if "普通购买参考" in m or "全渠道购买参考" in m:
+        notes.append("普通购买与全渠道购买仅供参考，不能替代网站购买或相互相加。")
+    if "compare" in by_name:
+        cm = by_name["compare"]["metrics"]
+        if "网站购买归因" in cm and "展示" in m and "网站购买归因" not in m:
+            notes.append("主账户对照期能读到网站购买，目标日缺字段。请核对归因窗口和报表延迟，不能据此认定权限丢失。")
+        else:
+            notes.append("对照期单独列示，仅用来核对字段是否可读，不据此判断因果。")
+    for source in ("events", "manager"):
+        pair = by_name.get(source, {}).get("metrics", {})
+        if "浏览器 Purchase" not in pair:
+            continue
+        if pair["浏览器 Purchase"] and pair["服务端 Purchase"]:
+            notes.append(read.NAMES[source] + "两端都有记录，仍需核对同笔去重和广告认领。")
+        else:
+            notes.append(read.NAMES[source] + "至少一端未见购买事件，需按原入口复验。")
+    if "网页·浏览器 Purchase" in m and "浏览器 Purchase" in m:
+        notes.append("本机汇总和网页时段分别对比，不合并。")
+    return notes
+
+
 def render(p, rows, prior, checks):
     lines = [
-        "只读核查 · " + p["label"] + " · " + time.strftime("%m-%d %H:%M:%S", time.localtime()) + " 本机时间"
+        "只读核查 · " + p["label"] + " · " + time.strftime("%m-%d %H:%M:%S", time.localtime()) + " 本机时间。"
     ]
     for row in rows:
         parts = []
         for metric, val in row["metrics"].items():
-            previous = prior.get(metric)
+            previous = prior.get(reading_key(row["tool"], metric)) if row["tool"] != "compare" else None
             delta = f"（较上次 {val - previous:+d}）" if type(val) is int and type(previous) is int else ""
             parts.append(f"{metric} {val}{delta}")
         if row["error"]:
             parts.append(row["error"] + "，未知")
-        lines.append(read.NAMES[row["tool"]] + "　" + "，".join(parts))
-    metrics = {k: v for row in rows for k, v in row["metrics"].items()}
+        # Delivery review normalizes newlines. Each source must still be an independent clause.
+        lines.append(read.NAMES[row["tool"]] + "　" + "，".join(parts) + "。")
+    metrics = evidence(rows)
+    lines.extend(explain(rows))
     if "历史局部窗口" in metrics:
         lines.append("历史样本只代表该时段。两端记录可能来自同一次购买，不相加，不据此认定去重或当前恢复。")
     if "新建订单" in metrics:
@@ -189,12 +298,10 @@ def render(p, rows, prior, checks):
         if metrics["新建订单"] == 0:
             lines.append("本日缺少新建订单对照，请先核对时区和订单范围。")
         elif "Purchase 接收" not in metrics:
-            lines.append("有订单，但缺少整日购买事件统计，不能定位为漏报。")
-    if "浏览器 Purchase" in metrics and not all(metrics[x] for x in ("浏览器 Purchase", "服务端 Purchase")):
-        lines.append("至少一端未见购买事件，请分别复验浏览器触发与服务端回传。")
+            lines.append("有订单，整日购买接收与逐笔对应仍待核对，不能定位为漏报。")
     if "展示" in metrics and "网站购买归因" not in metrics:
         lines.append("展示与归因是不同指标，网站购买字段缺失，不能记为零。")
-    lines.append("广告仅限指定账户。最近活动可跨日，不能证明购买事件正常。")
+    lines.append("广告仅限指定账户，未标号的是主账户。最近活动可跨日，不能证明购买事件正常。")
     if checks:
         lines.append("下一步　" + " ".join(CHECKS[c] for c in checks))
     return "\n".join(lines)
@@ -243,9 +350,12 @@ def run(worker, workbench, task, packet, prompt):
         if not order:
             return result(False, "未取得可验证的 DSH 工具请求，未查询后台。")
         rows = [read.perform(p, name, guard) for name in order]
+        investigate(p, rows, guard)
         prior = json.loads(consent["last"] or "{}")
-        if not any(r["metrics"] for r in rows):
-            return result(False, render(p, rows, prior, ["access"]))
+        if not evidence(rows):
+            control_only = any(r["tool"] == "compare" and r["metrics"] for r in rows)
+            note = "仅对照期有数据，原范围无可核对读数。请检查目标日期和账户后重新核查。\n" if control_only else ""
+            return result(False, note + render(p, rows, prior, ["window" if control_only else "access"]))
         review = call(
             prompt + "\n只根据本轮可核对的汇总、此前读数和未知项选择最有用的后续诊断步骤。"
             "只输出 JSON 对象，唯一字段 checks 为下列英文选项中的两到三项，按优先顺序。"
@@ -255,6 +365,11 @@ def run(worker, workbench, task, packet, prompt):
         checks = request_codes(review, "checks", CHECKS)
         guard()
         reviewed = bool(checks)
+        covered = any(row["tool"] == "manager" and row["metrics"] for row in rows)
+        if covered:
+            checks = [k for k in checks if k != "events"]
+            if "dedup" not in checks:
+                checks.insert(0, "dedup")
         if any("权限" in row["error"] for row in rows) and "access" not in checks:
             checks.insert(0, "access")
         if any(r["tool"] == "ads" and r["error"] for r in rows) and "window" not in checks:
@@ -274,7 +389,9 @@ def finish(db, task, record, now):
     rows = record.get("business")
     if not rows or any(r["tool"] not in read.NAMES for r in rows):
         raise ValueError("缺少后台核查回执。")
-    metrics = {k: v for r in rows for k, v in r["metrics"].items()}
+    metrics = evidence(rows)
+    if not metrics:
+        raise ValueError("缺少原范围核查回执。")
     # Dispatch consumes an already due timer. A still armed timer must move even
     # when a slow read started before the deadline and finished after it.
     db.execute(

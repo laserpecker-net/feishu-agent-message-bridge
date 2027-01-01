@@ -787,6 +787,8 @@ class Store:
                 CREATE INDEX IF NOT EXISTS events_claimable ON events(state,next_due,id);
                 CREATE INDEX IF NOT EXISTS events_consumer ON events(consumer);
                 ''')
+                if 'options' not in {row[1] for row in self.connection.execute("PRAGMA table_info(desk_business)")}:
+                    self.connection.execute("ALTER TABLE desk_business ADD COLUMN options TEXT NOT NULL DEFAULT '{}'")
                 # outbox 的建表语句单独一份（OUTBOX_V8_DDL），迁移脚本 import 同一份。
                 # 只有全新库在这里建；老库的 outbox 在版本链里由 migrate_outbox_to_v8 换掉——
                 # 先跑这里会在 v7 形状的旧表上建索引，报 "no such column: inbox_id"。
