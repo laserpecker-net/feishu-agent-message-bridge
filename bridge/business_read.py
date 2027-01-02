@@ -91,6 +91,7 @@ def profiles(home, now, *, selected=None, with_secrets=False, candidate=None):
         for p in settings["profiles"]:
             if set(p) - {
                 "site",
+                "gatewayOnly",
                 "day",
                 "zone",
                 "shop",
@@ -139,7 +140,10 @@ def profiles(home, now, *, selected=None, with_secrets=False, candidate=None):
                 if not pixel or not re.fullmatch(r"\d{5,30}", p["business"]):
                     raise ValueError(INVALID)
                 ZoneInfo(p["managerZone"])
-            if not tools:
+            if "gatewayOnly" in p:
+                if p["gatewayOnly"] is not True or tools:
+                    raise ValueError(INVALID)
+            elif not tools:
                 raise ValueError(INVALID)
             if p.get("sample") and (not p.get("events") or not re.fullmatch("[a-f0-9]{64}", p["sample"])):
                 raise ValueError(INVALID)
@@ -173,7 +177,10 @@ def profiles(home, now, *, selected=None, with_secrets=False, candidate=None):
                 )
                 if selected and token != selected["profile"]:
                     continue
-                if account or p.get("business") or len(settings["profiles"]) > 8 or any(x["day"]=="recent" for x in settings["profiles"]):
+                if not tools:
+                    item["tools"] = "仅限本人勾选的网关汇总"
+                    item["gatewayOnly"] = True
+                if not tools or account or p.get("business") or len(settings["profiles"]) > 8 or any(x["day"]=="recent" for x in settings["profiles"]):
                     item["site"] = p["site"]
                     item["date"] = day
                     if account:

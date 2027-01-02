@@ -18,6 +18,8 @@ function growthPanel(){
  const last=g.lastState==='ok'?`扫描 ${g.scanned} 条，符合条件 ${g.eligible} 条，生成 ${g.produced} 条候选。${esc(g.skipped)}`:
    g.lastState==='error'?'上次运行失败，检查模型与连接后再试。':'尚无本轮明细，可检查近 14 天的输入。'
  return `<section class="pane growth"><div class="numbers">${cells}</div>
+ <p>业务调查 · 取证方法 ${g.paths||0} 条 · 受阻复查 ${g.gaps||0} 条（含待确认）</p>
+ <small>记录哪些来源有用、哪些缺口需要复查。确认后仅供本人参考，负反馈会暂停引用。</small>
  <div class="row"><strong>本人问答提炼 · ${g.mining?'已开启':'当前不可用'}</strong><small>${g.last?'最近调度 '+esc(g.last):'暂无调度记录'}</small></div>
  <p>${last}</p>
  <small>${g.mining?'仅限本人'+(g.group?'的提问':'私聊')+'，评分达到 '+g.score+' 自动提交个人 KM 待确认。'+(g.next?'下次最早 '+esc(g.next):''):'请检查设置与连接中的本人问答授权、KM 和公司模型。'}</small>

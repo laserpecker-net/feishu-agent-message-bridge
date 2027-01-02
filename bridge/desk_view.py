@@ -389,6 +389,31 @@ function confirmModels(reset){
  popup={op:'permission',key:'models',val:next.join(','),version:info.version}
  $('#overlay').innerHTML=`<div class="shade"><div class="modal pane" role="dialog" aria-modal="true"><h2>确认更改模型？</h2>${changes}<p class="note">下次回复或执行时生效。已开始的工作、其他应用和数据权限保持不变。</p><div class="tools">${b('确认保存','savePermission','main')+b('取消','close')}</div></div></div>`
 }
+function businessCard(){
+ const bySite=new Map(),active=(state.cases?.items||[]).filter(i=>i.diagnostic?.active)
+ for(const d of state.cases?.diagnostics||[]){
+  const site=d.site||d.label.split(' · ')[0]
+  if(!bySite.has(site)||d.gateway)bySite.set(site,d)
+ }
+ const rows=[...bySite].map(([site,d])=>`<div class="diagnosis"><b>${esc(site)}</b><p>${esc(d.tools)}</p>
+ <small>${d.gateway?'业务网关可选 · '+esc(Object.values(d.gateway.names).join('、')):'当前没有匹配的网关工具'}</small></div>`).join('')
+ return '<div class="pane"><h3>业务系统与数据权限</h3><p>在「飞书协助 → 自主跟进」按事项选择站点、日期及允许使用的来源。登记不会自动查数。</p>'+
+ (rows||'<p class="dim">暂无可用来源。请检查接收和执行开关，或联系管理员登记本人可读的业务范围。</p>')+
+ ([...bySite.values()].some(x=>x.gateway)?b('核对我的网关工具','businessCheck','main')+'<p class="dim">仅核对工具目录和定义，不查询报表。账户是否有数据，以实际核查为准。</p>':'')+
+ '<h4>已授权事项 · '+active.length+'</h4>'+(active.length?'<p>打开对应事项可重新核查或撤销后台读取。</p>':'')+
+ active.map(i=>b(i.title,'case:show:'+i.id,'link')).join('')+'</div>'
+}
+async function businessCheck(){
+ const ticket=popup={op:'businessCheck'}
+ sheet('核对业务网关','<p>正在检查本机登记与本人可见的工具目录…</p>')
+ try{
+  const r=await api('businessTools')
+  if(popup!==ticket||document.hidden)return
+  sheet('我的网关工具',Object.entries(r.sites).map(([site,items])=>'<h3>'+esc(site)+'</h3>'+
+   items.map(t=>'<p>'+esc(t.label)+' · '+(t.ready?'目录匹配':'未提供或定义已变，请联系管理员')+'</p>').join('')).join('')+
+   '<p class="dim">本次未读业务数据。查询权限、字段和覆盖范围在实际核查时验证。</p>')
+ }catch(e){if(popup===ticket&&!document.hidden)sheet('暂时无法核对','<p>'+esc(e.message)+'</p>')}
+}
 function connections(){
  const s=state.settings,p=s.permissions
  const status=(name,ok,note)=>'<div class="diagnosis"><div class="row"><b>'+name+'</b><span class="flex"></span><span class="'+(ok?'good':'warn')+'">'+(ok?'已连接':'待检查')+'</span></div><small>'+esc(note)+'</small></div>'
@@ -406,7 +431,7 @@ function connections(){
  ${b(s.syncPaused?'恢复同步':'暂停全部同步','change:sync:'+(s.syncPaused?'on':'off'),'link')}</div>`
  const results=health?`<div class="checkline">${esc(health.checked)} 核对通过 · 飞书本人及必要授权<br>${health.current?'当前版本与安装记录一致':'请核对当前版本'} · ${health.credential?'找到本机模型凭据来源':'未确认凭据来源，请核对受管通道'}<br>${health.backup?'最近备份清单 '+esc(health.backup)+'，恢复前须校验':'未检测到本机备份清单'}</div>`:''
  return heading(s.first?'欢迎使用个人助理':'设置与连接',s.first?'先检查连接，再决定让助理做什么。可以只记待办，稍后开启其他能力。':'你可以管理消息、执行、知识与外发。每项变更需本人确认。',b('运行连接自检','check','main','reset'))+
- '<div class="settings"><section>'+folderCard()+modelCard(s)+dataCard()+'<div class="pane"><h3>账号与服务</h3>'+results+
+ '<div class="settings"><section>'+businessCard()+folderCard()+modelCard(s)+dataCard()+'<div class="pane"><h3>账号与服务</h3>'+results+
  status('飞书 · '+esc(s.account)+' · 本人私聊',true,(p.receive?'接收已允许':'接收已关闭')+'。群清单中可读 '+s.readable+' / '+s.groupCount+'。'+(s.bots?'允许处理机器人消息。':'不回复其他机器人。')+'按原授权处理，发送另行判断。')+
  status(s.gatewayDefault?'AI 回复 · 公司网关':s.managedModel?'AI 回复 · 指定通道':'AI 回复 · 本机配置',s.reply,s.reply?'回复进程在线。'+(p.send?'已允许发信。':'自动发信已关闭。'):'检查模型登录及回复服务。')+
  status('任务执行服务',s.worker,s.worker?'执行进程在线。使用'+(s.customRoot?'指定':'默认')+'工作目录，任务相互隔离。':'请在安装包中修复执行服务。')+
@@ -834,6 +859,7 @@ async function run(action){
    const result=popup.result
    return submit('new',null,result.request,new Map([['text',$('#sourceSearch textarea').value]]),true)
  }
+ if(op==='businessCheck')return businessCheck()
  if(op==='connections')return openConnections()
  if(op==='accessTest'||op==='accessSave')return testConnection(op==='accessSave')
  if(op==='lookupSources')return lookupSources($('#modalForm textarea')?.value||'')
@@ -1007,7 +1033,7 @@ setInterval(async()=>{
  return refresh()
 },8000)
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden){if(['case','learning','excerpt','excerptJob','browse','lookupSources','connections'].includes(popup?.op))hide();clearSources();paintSources()}
+ if(document.hidden){if(['case','learning','excerpt','excerptJob','browse','lookupSources','connections','businessCheck'].includes(popup?.op))hide();clearSources();paintSources()}
  else if(!busy)refresh()
 })
 window.addEventListener('pagehide',()=>{if(['case','learning'].includes(popup?.op))hide();clearSources();paintSources()})

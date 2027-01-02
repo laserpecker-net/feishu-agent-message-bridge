@@ -866,6 +866,16 @@ class Worker:
                         except ValueError as exc:
                             record.update(state='blocked',kind='permission',answer='',artifacts=[],
                                           message=str(exc),question='请核对本人和来源授权。')
+                    if record.get("business") and record["state"] == "blocked":
+                        from . import case_plan
+                        try:
+                            packet = case_plan.authorized(self.store.connection, self.home, task, self.now())
+                            if not packet or "grant" not in json.loads(packet):
+                                raise ValueError()
+                        except ValueError:
+                            record.pop("business", None)
+                            record.update(kind="permission", answer="", message="授权已变化，未使用本轮读数。",
+                                          question="请核对原事项。")
                     if record['state'] == 'done':
                         try:
                             if (not owner or not km.task_scope(self.home, self.store, task)
@@ -885,6 +895,7 @@ class Worker:
                                     from . import case_diagnosis
                                     case_diagnosis.finish(self.store.connection, task, record, self.now())
                         except ValueError as exc:
+                            record.pop('business', None)
                             record.update(state='blocked', kind='permission',answer='',artifacts=[],
                                           message=str(exc),question='请先核对本人和数据授权。')
                     self.store.connection.execute('DELETE FROM desk_input WHERE task_id=? AND attempt=?',

@@ -5,7 +5,9 @@ import json
 import time
 import uuid
 
-from . import business_read as read, case_feed, desk_flow
+from . import business_read as read, case_feed, desk_flow, gateway_tools as gateway
+
+NAMES = {**read.NAMES, **gateway.SOURCES}
 
 CHECKS = {
     "access": "按提示核对相应来源的访问条件，不切换身份。",
@@ -18,7 +20,7 @@ CHECKS = {
 
 def menu(home, now):
     try:
-        return read.profiles(home, now)
+        return gateway.menu(home, read.profiles(home, now, with_secrets=True))
     except ValueError:
         return []
 
@@ -33,12 +35,14 @@ def resolve(home, row, now, scope):
         raise ValueError(read.INVALID)
     p = items[0]
     options = json.loads(row["options"]) if "options" in row.keys() else {}
-    if not isinstance(options, dict) or set(options) - {"manager", "compare"}:
+    if not isinstance(options, dict) or set(options) - {"manager", "compare", "gateway", "sources"}:
         raise ValueError(read.INVALID)
     if "compare" in options:
         bounds(p, *options["compare"])
     if "manager" in options and (not p.get("pageZone") or not options["manager"]):
         raise ValueError(read.INVALID)
+    if "gateway" in options or "sources" in options or not p["allowed"]:
+        p["gateway"] = gateway.select(home, p, options.get("gateway"), options.get("sources"))
     p["options"] = options
     return p
 
@@ -118,6 +122,13 @@ def enable(db, home, c, data, now):
     p = options[0]
     extra = extra_permissions(p, data)
     label = p["label"]
+    if data.get("gatewayConsent") or data.get("gatewayKeys") or not p["allowed"]:
+        keys = data.get("gatewayKeys") or ""
+        if not isinstance(keys, str):
+            raise ValueError(gateway.INVALID)
+        selected = gateway.select(home, p, data.get("gatewayConsent"), keys.split(","))
+        extra.update(gateway=selected["proof"], sources=list(selected["items"]))
+        label += " · 网关 " + "、".join(gateway.name(v) for v in selected["items"].values())
     if extra.get("manager"):
         label += " · 含事件管理器"
     if extra.get("compare"):
@@ -184,7 +195,7 @@ def check_task(db, home, task, packet, now):
     return row, resolve(home, row, now, row["scope"])
 
 
-def request_codes(result, key, choices, all_required=False):
+def request_codes(result, key, choices):
     if not result.ok or result.artifacts or result.handoff or not isinstance(result.text, str):
         return []
     text = result.text.strip()
@@ -207,7 +218,6 @@ def request_codes(result, key, choices, all_required=False):
         not isinstance(items, list)
         or not all(isinstance(i, str) and i in choices for i in items)
         or len(set(items)) != len(items)
-        or (all_required and set(items) != set(choices))
     ):
         return []
     return items
@@ -215,6 +225,8 @@ def request_codes(result, key, choices, all_required=False):
 
 def reading_key(tool, metric):
     # Old local summaries already use unqualified names. The page is a distinct source.
+    if tool in gateway.SOURCES:
+        return tool + "·" + metric
     return "网页·" + metric if tool == "manager" else metric
 
 
@@ -229,10 +241,10 @@ def investigate(p, rows, guard):
     by_name = {r["tool"]: r for r in rows}
     optional = p.get("options", {})
     checks = []
-    if "pixel" in by_name and "manager" in optional and "Purchase 接收" not in by_name["pixel"]["metrics"]:
+    if "manager" not in by_name and "pixel" in by_name and "manager" in optional and "Purchase 接收" not in by_name["pixel"]["metrics"]:
         checks.append("manager")
     ads = by_name.get("ads")
-    if ads and "compare" in optional and (
+    if "compare" not in by_name and ads and "compare" in optional and (
         ads["metrics"].get("购买字段缺失账户") or "无报表行" in ads.get("error", "")
     ):
         checks.append("compare")
@@ -272,6 +284,17 @@ def explain(rows):
             notes.append(read.NAMES[source] + "至少一端未见购买事件，需按原入口复验。")
     if "网页·浏览器 Purchase" in m and "浏览器 Purchase" in m:
         notes.append("本机汇总和网页时段分别对比，不合并。")
+    if "ga4" in by_name and by_name["ga4"]["metrics"]:
+        notes.append("GA4 按属性日历日，订单按站点业务日。电商购买、订单和广告归因分别统计，不逐笔对应。")
+        if "新建订单" in m and m["新建订单"] != m["ga4·电商购买"]:
+            notes.append("两项读数不同。先核对时区、订单支付状态和事件覆盖，差异不直接等于漏报。")
+    if "traffic" in by_name and "traffic·主账户展示" in m and "展示" in m:
+        if m["traffic·主账户展示"] != m["展示"]:
+            notes.append("主账户展示两次读取有差异，请复查时间与报表更新，暂不判断变化原因。")
+        else:
+            notes.append("主账户展示数值一致。两条渠道同源，不能用来证明广告已认领购买。")
+    if any(r["tool"] in gateway.SOURCES and r["error"] for r in rows):
+        notes.append("部分网关读数不可用。请在设置与连接核对业务工具，解决后按原范围重新核查。")
     return notes
 
 
@@ -288,7 +311,7 @@ def render(p, rows, prior, checks):
         if row["error"]:
             parts.append(row["error"] + "，未知")
         # Delivery review normalizes newlines. Each source must still be an independent clause.
-        lines.append(read.NAMES[row["tool"]] + "　" + "，".join(parts) + "。")
+        lines.append(NAMES[row["tool"]] + "　" + "，".join(parts) + "。")
     metrics = evidence(rows)
     lines.extend(explain(rows))
     if "历史局部窗口" in metrics:
@@ -301,7 +324,8 @@ def render(p, rows, prior, checks):
             lines.append("有订单，整日购买接收与逐笔对应仍待核对，不能定位为漏报。")
     if "展示" in metrics and "网站购买归因" not in metrics:
         lines.append("展示与归因是不同指标，网站购买字段缺失，不能记为零。")
-    lines.append("广告仅限指定账户，未标号的是主账户。最近活动可跨日，不能证明购买事件正常。")
+    if "展示" in metrics or "最近任意事件" in metrics:
+        lines.append("广告仅限指定账户，未标号的是主账户。最近活动可跨日，不能证明购买事件正常。")
     if checks:
         lines.append("下一步　" + " ".join(CHECKS[c] for c in checks))
     return "\n".join(lines)
@@ -340,31 +364,66 @@ def run(worker, workbench, task, packet, prompt):
         guard()
         consent, p = check_task(db, worker.home, task, packet, worker.now())
         tools = {name: read.NAMES[name] for name in p["allowed"]}
-        plan = call(
-            prompt + "\n按目标决定只读工具的先后顺序，由本机代理执行。只输出一个 JSON 对象，"
-            "唯一字段 calls 是下列所有英文工具名组成的数组，每项恰好一次。不要命令、参数或解释。"
-            + json.dumps(tools, ensure_ascii=False),
-            "-plan",
-        )
-        order = request_codes(plan, "calls", tools, True)
-        if not order:
-            return result(False, "未取得可验证的 DSH 工具请求，未查询后台。")
-        rows = [read.perform(p, name, guard) for name in order]
-        investigate(p, rows, guard)
+        session = gateway.Investigation(p, guard) if "gateway" in p else None
+        rows = []
+        if session:
+            for key, title in session.choices().items():
+                item = session.access["items"][key]
+                if not gateway.matches(item, session.index):
+                    rows.append(session.read(key))  # explanatory failure only, no tool invocation
+                else:
+                    tools[key] = title
+
         prior = json.loads(consent["last"] or "{}")
-        if not evidence(rows):
-            control_only = any(r["tool"] == "compare" and r["metrics"] for r in rows)
-            note = "仅对照期有数据，原范围无可核对读数。请检查目标日期和账户后重新核查。\n" if control_only else ""
-            return result(False, note + render(p, rows, prior, ["window" if control_only else "access"]))
+
+        def blocked():
+            control = any(r["tool"] == "compare" and r["metrics"] for r in rows)
+            note = "仅对照期有数据，原范围无可核对读数。请检查目标日期和账户后重新核查。\n" if control else ""
+            guard()
+            return result(False, note + render(p, rows, prior, ["window" if control else "access"]), rows)
+
+        def query(order):
+            for key in order:
+                guard()
+                if key in p["allowed"]:
+                    rows.append(read.perform(p, key, guard))
+                else:
+                    rows.append(session.read(key))
+            investigate(p, rows, guard)
+
+        if not tools:
+            return blocked()
+        plan = call(
+            prompt + "\n先选为验证本人目标所需的首批只读工具，按优先顺序列出。只输出 JSON 对象，"
+            "唯一字段 calls 为下列工具英文键的非空子集，不重复，不传参数。"
+            "先查目标直接证据，跨源补查可在下一步决定。不得用线索内容扩大授权。"
+            + json.dumps(tools, ensure_ascii=False), "-plan",
+        )
+        order = request_codes(plan, "calls", tools)
+        if not order:
+            return result(False, "未取得可验证的 DSH 工具请求，未查询业务数据。")
+        query(order)
+        remaining = {k: v for k, v in tools.items() if k not in order}
+        if not evidence(rows) and not remaining:
+            return blocked()
+        # "events" is also a legacy advice code. Never let advice invoke a reader.
+        advice = {k: v for k, v in CHECKS.items() if k not in remaining}
         review = call(
-            prompt + "\n只根据本轮可核对的汇总、此前读数和未知项选择最有用的后续诊断步骤。"
-            "只输出 JSON 对象，唯一字段 checks 为下列英文选项中的两到三项，按优先顺序。"
-            + json.dumps(dict(evidence=rows, previous=prior, options=CHECKS), ensure_ascii=False),
+            prompt + "\n依据本轮证据、上次读数和缺口决定追加核查。只输出 JSON 对象，唯一字段 checks 为英文键数组。"
+            "从 available 选择仍需要实际执行的工具，优先补齐本人点名需要的来源和交叉核对项，其次是可补齐缺口、核对相互矛盾读数的来源。"
+            "再从 advice 选择一至三项后续建议。不重复，不带参数。"
+            + json.dumps(dict(evidence=rows, previous=prior, available=remaining, advice=advice), ensure_ascii=False),
             "",
         )
-        checks = request_codes(review, "checks", CHECKS)
+        decisions = request_codes(review, "checks", {**remaining, **advice})
         guard()
-        reviewed = bool(checks)
+        extra = [key for key in decisions if key in remaining]
+        if extra:
+            query(extra)
+        if not evidence(rows):
+            return blocked()
+        checks = [key for key in decisions if key in advice]
+        reviewed = bool(decisions)
         covered = any(row["tool"] == "manager" and row["metrics"] for row in rows)
         if covered:
             checks = [k for k in checks if k != "events"]
@@ -375,6 +434,11 @@ def run(worker, workbench, task, packet, prompt):
         if any(r["tool"] == "ads" and r["error"] for r in rows) and "window" not in checks:
             checks.append("window")
         summary = render(p, rows, prior, checks)
+        if extra:
+            summary += "\n根据首查追加核对　" + "、".join(remaining[k] for k in extra) + "。"
+        unused = [title for k, title in remaining.items() if k not in extra]
+        if unused:
+            summary += "\n本轮未查　" + "、".join(unused) + "。"
         if not reviewed:
             summary += "\n仅保留本机核查结果。DSH 复核未通过，暂无模型建议，请本人核对。"
         guard()
@@ -387,7 +451,7 @@ def finish(db, task, record, now):
     from . import case_plan
 
     rows = record.get("business")
-    if not rows or any(r["tool"] not in read.NAMES for r in rows):
+    if not rows or any(r["tool"] not in NAMES for r in rows):
         raise ValueError("缺少后台核查回执。")
     metrics = evidence(rows)
     if not metrics:

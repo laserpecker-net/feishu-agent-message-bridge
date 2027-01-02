@@ -169,14 +169,23 @@ async function load(){
  const row='text="购物"'
  try{await page.waitForSelector(row,{timeout:11000})}catch{return {reason:'missing'}}
  await page.click(row)
- await page.waitForFunction(()=>[...document.querySelectorAll('[role=region] table')].some(t=>t.innerText.includes('ProcessedCount')),undefined,{timeout:13000})
+ // Other panels and a partial render must not satisfy the readiness check.
+ await page.waitForFunction(()=>{
+  const list=[...document.querySelectorAll('[role=region] table')]
+   .filter(t=>t.closest('[role=listitem]')?.innerText.split('\n')[0]==='购物')
+  if(list.length!==1||list[0].rows.length!==3)return false
+  const [x,...series]=[...list[0].rows]
+  const labels=series.map(r=>r.cells[0]?.textContent.trim())
+  return x.cells.length>1&&series.every(r=>r.cells.length===x.cells.length)&&
+    labels.includes('browserProcessedCount')&&labels.includes('serverProcessedCount')
+ },undefined,{timeout:13000})
  const tables=await page.evaluate(()=>[...document.querySelectorAll('[role=region] table')]
   .filter(t=>t.closest('[role=listitem]')?.innerText.split('\n')[0]==='购物')
   .map(t=>[...t.rows].map(r=>[...r.cells].map(c=>c.textContent.trim()))))
  if(tables.length!==1||tables[0].length!==3||!await ok()||(await shown()).join('')!==goal)return {reason:'format'}
- const [x,b,s]=tables[0]
- if(x.length<2||x.length>51||x.length!==b.length||x.length!==s.length||
-    b[0]!=='browserProcessedCount'||s[0]!=='serverProcessedCount'||
+ const [x,...series]=tables[0]
+ const b=series.find(r=>r[0]==='browserProcessedCount'),s=series.find(r=>r[0]==='serverProcessedCount')
+ if(!b||!s||x.length<2||x.length>51||x.length!==b.length||x.length!==s.length||
     ![x,b,s].every(a=>a.slice(1).every(v=>/^\d{1,12}$/.test(v))))return {reason:'format'}
  return {rows:x.slice(1).map((v,i)=>[+v,+b[i+1],+s[i+1]])}
 }

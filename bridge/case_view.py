@@ -54,6 +54,7 @@ function caseReadForm(prefix){
  <div id="${prefix}Scope" hidden>
  <p id="${prefix}Description"></p>
  <label id="${prefix}ConsentRow"><input type="checkbox" id="${prefix}Consent"> 同意本机随此事项查上述汇总，并将本次和前次汇总及缺口交公司模型分析</label>
+ <div id="${prefix}Gateway" hidden></div>
  <div id="${prefix}ManagerRow" hidden><label><input type="checkbox" id="${prefix}Manager"> 接口缺购买统计时，允许用本机 ego 浏览器当前登录身份查看这个数据源的购物图表</label>
  <small>会新开独立页面，可能显示默认日期和相邻日期。仅提取本业务日分端汇总。请先核对浏览器登录身份。</small></div>
  <div id="${prefix}CompareRow" hidden><label><input type="checkbox" id="${prefix}Compare"> 网站购买缺字段时，额外查同组广告账户的对照期</label>
@@ -74,6 +75,10 @@ function caseBindRead(prefix){
   for(const n of ['Consent','Manager','Compare'])get(n).checked=false
   get('Period').hidden=true
   get('Recheck').value='0'
+  const box=get('Gateway')
+  box.hidden=!info?.gateway
+  box.innerHTML=info?.gateway?'<b>允许按问题补查哪些网关数据？</b><small>仅查询所选日期的汇总。每项每轮至多一次，工具变更将停止该项。GA4 使用属性日历日。</small>'+
+   Object.entries(info.gateway.names).map(([key,title])=>`<label><input type="checkbox" value="${esc(key)}" data-proof="${esc(info.gateway.proofs[key])}"> ${esc(title)}</label>`).join(''):''
   get('ManagerRow').hidden=!info?.pageZone
   get('CompareRow').hidden=!info?.ads
   get('Description').textContent=(info?.tools||'')+(info?.pageZone?'。网页按 '+info.pageZone+' 选日期后换算至本站时区。':'')
@@ -100,6 +105,11 @@ function caseReadArgs(prefix){
  if(!p||!p.value)return {}
  if(!get('Consent').checked)return {error:'请先勾选同意后台只读核查，再提交授权。'}
  const args={readProfile:p.value,readConsent:'yes',recheck:get('Recheck').value==='60'?'60':'0'}
+ const box=get('Gateway'),selected=[...(box?.querySelectorAll('input:checked')||[])]
+ if(selected.length){
+  args.gatewayConsent=selected.map(x=>x.dataset.proof).join(',')
+  args.gatewayKeys=selected.map(x=>x.value).join(',')
+ }else if(caseReadProfiles().find(x=>x.key===p.value)?.gatewayOnly)return {error:'请勾选允许核查的业务汇总。'}
  if(get('Manager')?.checked)args.managerConsent='yes'
  if(get('Compare')?.checked){
   const fromDay=get('From').value,toDay=get('To').value
@@ -178,7 +188,7 @@ async function caseRun(op,key){
   <label id="autoConfirm" hidden><input type="checkbox" id="autoConsent"> 我已阅读并确认上述授权范围，同意开始自主跟进</label>
   <div class="tools">${b('取消','close')}${b('确认并开始跟进','case:start','main')}</div>`)
   const mode=$('#caseMode'),scope=$('#autoScope'),confirm=$('#autoConfirm')
-  const sync=()=>{const on=mode.value==='auto';scope.hidden=!on;confirm.hidden=!on;if(!on)$('#autoConsent').checked=false;const rc=$('#readConsent');if(!on&&rc){rc.checked=false;$('#readManager').checked=false;$('#readCompare').checked=false;$('#readPeriod').hidden=true;$('#readRecheck').value='0'}}
+  const sync=()=>{const on=mode.value==='auto';scope.hidden=!on;confirm.hidden=!on;if(!on)$('#autoConsent').checked=false;const rc=$('#readConsent');if(!on&&rc){rc.checked=false;document.querySelectorAll('#readGateway input').forEach(x=>x.checked=false);$('#readManager').checked=false;$('#readCompare').checked=false;$('#readPeriod').hidden=true;$('#readRecheck').value='0'}}
   mode.addEventListener('change',sync);sync();caseBindRead('read')
   return
  }

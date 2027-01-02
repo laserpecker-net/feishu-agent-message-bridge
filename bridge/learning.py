@@ -82,7 +82,7 @@ EVIDENCE_TOPICS = (PIXEL_SPLIT[0], ADS_PURCHASE[0])
 
 def readings(record):
     """Only the fixed read-only tool rows count as readings. Anything else is prose."""
-    from .business_read import NAMES
+    from .case_diagnosis import NAMES
 
     rows = record.get("business")
     if not isinstance(rows, list):
@@ -138,6 +138,9 @@ _THEME_HINTS = {
 
 def theme_related(topic, text):
     """Confirmed evidence themes keep their own narrow trigger; unrelated ads/pixel stay out."""
+    if topic.endswith(_ROUTES):
+        subject = domain(text)
+        return bool(subject and topic in (subject + suffix for suffix in _ROUTES))
     hints = _THEME_HINTS.get(experience.normalize(topic))
     if not hints:
         return False
@@ -233,8 +236,64 @@ def capture_allowed(*texts):
     return not any(filter_hits(text) for text in texts)
 
 
+# Only a controlled vocabulary and the order of recorded calls can enter a draft.
+_DOMAINS = (
+    ("购买事件", r"pixel|capi|购买|purchase"),
+    ("广告成效", r"广告|投放|归因|roas"),
+    ("访问流量", r"ga4|会话数|访问量|流量"),
+    ("库存核对", r"库存|备货|补货"),
+    ("线索核对", r"leads|留资|线索数"),
+    ("订单履约", r"订单|履约|发货"),
+)
+_PATHS = {"orders": "店铺新建订单", "ads": "广告认领", "manager": "购物图表",
+          "pixel": "事件接口", "events": "站点汇总", "ga4": "分析属性日汇总",
+          "traffic": "广告主账户流量"}
+_ROUTES = ("取证方法", "受阻复查")
+
+
+def domain(text):
+    return next((label for label, pattern in _DOMAINS if re.search(pattern, text, re.I)), "")
+
+
+def investigation_methods(record, prompt):
+    from .gateway_tools import SOURCES
+
+    rows = readings(record)
+    subject = domain(prompt)
+    if not subject or not any(key in SOURCES for key, _, _ in rows):
+        return []
+    result = []
+    sources = list(dict.fromkeys(
+        _PATHS.get(key, SOURCES.get(key, "本人授权的业务汇总")) for key, metrics, _ in rows
+        if key != "compare" and any(type(n) is int and n >= 0 for n in metrics.values())
+    ))
+    if record["state"] == "done" and len(sources) >= 2:
+        result.append((subject + _ROUTES[0], "核对" + subject + "时，上次取得读数的顺序为"
+                       + "、".join(sources) + "。仅参考取证顺序，每次重新核对授权、资产和日期。"
+                       "同源报告不能视为独立验证。按原目标复验，缺失不作零，不能凭相等认定恢复。"))
+    issues = []
+    for key, metrics, error in rows:
+        if not error or key == "compare":
+            continue
+        if "未提供" in error or "权限" in error or "授权" in error or "凭据" in error:
+            hint = "先核对本人授权、目录和版本，不借用其他身份"
+        elif "报表行" in error or "缺少" in error:
+            hint = "区分空报表、缺字段与明确零，分开核对日期和延迟"
+        elif "超时" in error or "限流" in error:
+            hint = "等待服务恢复再按原范围复验，避免连续重试"
+        else:
+            hint = "核对连接和报表口径，无法确认覆盖时保留未知"
+        issues.append(_PATHS.get(key, SOURCES.get(key, "业务汇总")) + "需复查，" + hint)
+    if issues:
+        result.append((subject + _ROUTES[1], "上次遇到以下取证缺口。" +
+                       "。".join(list(dict.fromkeys(issues))[:3]) +
+                       "。再次遇到同类情况才适用。对照期不能代替目标日，未解决时交本人判断。"))
+    return result
+
+
 def work_result(db, task, record, now):
-    if record.get("state") != "done":
+    blocked = record.get("state") == "blocked" and record.get("kind") == "tool_unverified"
+    if not blocked and record.get("state") != "done":
         return
     row = db.execute(
         """SELECT l.scope,c.card_no FROM desk_local l JOIN cards c ON c.task_id=l.task_id
@@ -246,6 +305,11 @@ def work_result(db, task, record, now):
     # Only a topic in the owner's task may qualify. Generated text cannot expand scope.
     prompt = task.get("card") or task["title"]
     if not capture_allowed(prompt, task["title"], record.get("answer")):
+        return
+    proposed = investigation_methods(record, prompt)
+    if proposed:
+        propose(db, row["scope"], "work", proposed, now, card=row["card_no"], attempt=record["attempt"])
+    if blocked:
         return
     requested = dict(methods(prompt))
     answer = (record.get("answer") or "")[:16000]
@@ -297,6 +361,8 @@ def summary(service, owner, methods, tips, catalog, mining):
     counts = Counter(m["km"] for m in methods)
     return dict(
         cached=len(catalog),
+        paths=sum(m["state"] != "retired" and m["topic"].endswith(_ROUTES[0]) for m in methods),
+        gaps=sum(m["state"] != "retired" and m["topic"].endswith(_ROUTES[1]) for m in methods),
         drafts=len(tips) + sum(m["state"] == "draft" for m in methods),
         active=sum(m["state"] == "active" and not m["revisit"] for m in methods),
         revisit=sum(m["state"] == "active" and m["revisit"] for m in methods),

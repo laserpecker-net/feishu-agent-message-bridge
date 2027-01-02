@@ -106,6 +106,9 @@ class Handler(BaseHTTPRequestHandler):
                 result=source_search.search(service,{k:v for k,v in data.items() if k!="action"})
                 if (owner,chat,scope)!=desk_flow.identity(service):
                     raise ValueError("账号已改变，请重开工作台。")
+            elif op == "businessTools":
+                from . import gateway_tools
+                result = gateway_tools.inspect(service, scope)
             elif op == "directory":
                 from . import company
                 result = company.directory(service, data)
