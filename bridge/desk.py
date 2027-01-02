@@ -147,6 +147,11 @@ def review_task(store, db, scope, chat, action, arg, mid, now, home=None):
     progress = store.work_progress(task["id"], now)
     issue = delivery_issue(task, progress)
     last = _review(db, scope, task)
+    if task["state"] == "done" and db.execute(
+        "SELECT 1 FROM task_evidence WHERE task_id=? AND attempt=? AND kind='manual'",
+        (task["id"],attempt),
+    ).fetchone():
+        return "#%d 本轮已由本人办结。未替代自动交付或验收。" % no
     if action == "复盘":
         labels = {
             "open": "待批准",
@@ -271,7 +276,10 @@ def brief(store, db, scope, chat, today, now, page):
     tasks = db.execute(
         """SELECT c.card_no,t.id,r.verdict,r.note FROM tasks t JOIN cards c ON c.task_id=t.id
         LEFT JOIN desk_review r ON r.scope=? AND r.task_id=t.id AND r.attempt=t.attempts
-        WHERE t.chat_id=? AND t.state!='cancelled' AND r.resolved IS NULL AND coalesce(r.verdict,'')!='accepted'
+        WHERE t.chat_id=? AND t.state!='cancelled'
+          AND NOT EXISTS (SELECT 1 FROM task_evidence te WHERE te.task_id=t.id AND te.attempt=t.attempts
+                          AND te.kind='manual' AND t.state='done')
+          AND r.resolved IS NULL AND coalesce(r.verdict,'')!='accepted'
         ORDER BY CASE WHEN r.verdict='changes' THEN 0 WHEN t.state IN ('blocked','open','failed') THEN 1
                       WHEN t.state='running' THEN 2 ELSE 3 END,t.updated_at DESC LIMIT 6 OFFSET ?""",
         (scope, chat, offset),

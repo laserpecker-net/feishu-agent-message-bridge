@@ -200,7 +200,7 @@ def preview(service, ctx, key, now):
 def start(service, ctx, data, now):
     mode = data.get("mode")
     autonomous = mode == "auto"
-    if not autonomous and any(data.get(k) for k in ("readProfile","readConsent","recheck","gatewayConsent","gatewayKeys","managerConsent","compareConsent","fromDay","toDay")):
+    if not autonomous and any(data.get(k) for k in ("readProfile","readConsent","recheck","gatewayConsent","gatewayKeys","gatewayEach","managerConsent","compareConsent","fromDay","toDay")):
         raise ValueError("仅可为自主跟进事项授权后台核查。")
     if autonomous:
         if data.get("autoConsent") != "yes":
@@ -288,12 +288,28 @@ def start(service, ctx, data, now):
             if not personal.allowed(personal.current(service), "execute"):
                 raise ValueError("本机执行已关闭，未授权自主跟进。")
             db.execute("INSERT INTO desk_case_auto(related) VALUES(?)", (cid,))
-            if any(data.get(k) for k in ("readProfile","readConsent","recheck","gatewayConsent","gatewayKeys","managerConsent","compareConsent","fromDay","toDay")):
+            if any(data.get(k) for k in ("readProfile","readConsent","recheck","gatewayConsent","gatewayKeys","gatewayEach","managerConsent","compareConsent","fromDay","toDay")):
                 from . import case_diagnosis
                 case_diagnosis.enable(db, service.home, db.execute(
                     "SELECT * FROM desk_case WHERE id=?", (cid,)).fetchone(), data, now)
-        db.execute("DELETE FROM desk_case_intent WHERE scope=?", (scope,))
+        consume_intent(db, scope, data, now, "start")
     return dict(id=cid, message="已开始跟进，仅在工作台更新。")
+
+
+def consume_intent(db, scope, data, now, op, cid=None):
+    """Retire only the pending request seen by this UI and fulfilled by this action."""
+    from .desk_language import case_guide
+    row = db.execute("SELECT words,expires FROM desk_case_intent WHERE scope=? AND expires>?",
+                     (scope, now)).fetchone()
+    if not row or data.get("intentStamp") != digest(*row):
+        return False
+    guide = case_guide(db, scope, row["words"], now)
+    if op != "dismiss":
+        expected = {"pause":"pause", "close":"finish", "recheckRead":"recheck", "start":""}
+        if expected.get(op) != guide["op"] or (cid and not any(x["id"] == cid for x in guide["choices"])):
+            return False
+    return bool(db.execute("DELETE FROM desk_case_intent WHERE scope=? AND words=? AND expires=?",
+                           (scope, *row)).rowcount)
 
 
 def route(db, scope, chat, message, current):
@@ -311,6 +327,12 @@ def route(db, scope, chat, message, current):
     text = plain(message).casefold()
     matches = [c for c in current.values() if c["keyword"] and c["keyword"].casefold() in text]
     return matches[0] if len(matches) == 1 else None
+
+
+def acknowledgement(message):
+    return event_kind(message) == "text" and bool(re.fullmatch(
+        r"(?:收到[了啦]?|好的?|明白了?|谢谢[你啦]?|感谢|辛苦了|ok|了解了?)(?:[，,。！!~～\s]*(?:谢谢[你啦]?|辛苦了|感谢))?[。！!~～\s]*",
+        plain(message), re.I))
 
 
 def queue(db, cid, kind, mid):
@@ -368,6 +390,9 @@ def ingest(service, ctx, batch, items, now):
                 ),
             ).rowcount
             if added and chosen:
+                if acknowledgement(m):
+                    # Keep the original event visible. Do not invalidate an existing draft or charge a round.
+                    continue
                 queue(db, chosen["id"], event_kind(m), mid)
                 pending = ""
                 if chosen["mode"] == "draft" and chosen["calls"] < MAX_DRAFTS:

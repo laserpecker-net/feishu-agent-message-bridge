@@ -117,6 +117,10 @@ def perform(profile, guard):
 def report(data, profile):
     if data.get("reason") == "loading":
         raise Unavailable(LOADING)
+    if data.get("reason") == "date":
+        raise Unavailable("未能确认事件管理器日期范围，请核对所选日期和网页时区后再核查")
+    if data.get("reason") == "chart":
+        raise Unavailable("购物图表未返回完整的分端小时数据，请核对网页加载情况后再核查")
     if data.get("reason") == "format":
         raise Unavailable(UNKNOWN)
     if data.get("reason") == "identity":
@@ -149,7 +153,7 @@ async function load(){
    [...document.querySelectorAll('[role=button]')].some(x=>/\d{4}年\d{1,2}月\d{1,2}日$/.test(x.innerText.trim()))),
   input.pixel,{timeout:18000})
  if(!await ok()) return {reason:'identity'}
- stage='format'
+ stage='date'
  const dates=await shown()
  if(dates.length!==1)return {reason:'format'}
  await page.click('role:button[name="'+dates[0]+'"]')
@@ -166,6 +170,7 @@ async function load(){
  const goal=days.map(label).join(' – ')
  await page.waitForFunction(g=>[...document.querySelectorAll('[role=button]')].some(x=>x.innerText.trim()===g),goal,{timeout:12000})
  if(!await ok())return {reason:'identity'}
+ stage='chart'
  const row='text="购物"'
  try{await page.waitForSelector(row,{timeout:11000})}catch{return {reason:'missing'}}
  await page.click(row)
@@ -176,7 +181,8 @@ async function load(){
   if(list.length!==1||list[0].rows.length!==3)return false
   const [x,...series]=[...list[0].rows]
   const labels=series.map(r=>r.cells[0]?.textContent.trim())
-  return x.cells.length>1&&series.every(r=>r.cells.length===x.cells.length)&&
+  return x.cells.length>1&&x.cells.length<=51&&[x,...series].every(r=>
+    r.cells.length===x.cells.length&&[...r.cells].slice(1).every(c=>/^\d{1,12}$/.test(c.textContent.trim())))&&
     labels.includes('browserProcessedCount')&&labels.includes('serverProcessedCount')
  },undefined,{timeout:13000})
  const tables=await page.evaluate(()=>[...document.querySelectorAll('[role=region] table')]

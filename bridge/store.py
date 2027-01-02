@@ -719,6 +719,11 @@ class Store:
                     attempt INTEGER NOT NULL, scope TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL,
                     PRIMARY KEY(task_id,attempt)
                 );
+                CREATE TABLE IF NOT EXISTS desk_owner_evidence (
+                    scope TEXT NOT NULL, task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    attempt INTEGER NOT NULL, revision TEXT NOT NULL, evidence TEXT NOT NULL, changed REAL NOT NULL,
+                    PRIMARY KEY(scope,task,attempt,revision)
+                );
                 CREATE TABLE IF NOT EXISTS desk_handled (
                     scope TEXT NOT NULL, task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                     revision TEXT NOT NULL, changed REAL NOT NULL, PRIMARY KEY(scope,task)

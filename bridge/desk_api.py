@@ -134,14 +134,11 @@ def snapshot(service, now=None):
             "SELECT c.card_no FROM desk_local l JOIN cards c ON c.task_id=l.parent WHERE l.task_id=?",
             (t["id"],),
         ).fetchone()
-        refs = [
-            r[0]
-            for r in db.execute(
-                """SELECT m.topic FROM desk_reference r JOIN desk_method m ON m.id=r.method
+        used = list(db.execute(
+                """SELECT m.topic,m.id FROM desk_reference r JOIN desk_method m ON m.id=r.method
              WHERE m.scope=? AND r.stage='执行' AND r.ref=?""",
                 (scope, "%s/%s" % (t["id"], t["attempts"])),
-            )
-        ]
+            )) if same else []
         supplied, problem = knowledge.references(db, owner, chat, t, catalog_by_id) if same else ([], "")
         effect = db.execute("""SELECT state,objective,evidence,changed FROM desk_effect
             WHERE task=? AND attempt=? AND scope=?""", (t["id"],t["attempts"],scope)).fetchone() if same else None
@@ -164,12 +161,29 @@ def snapshot(service, now=None):
         revision = version([t["id"], t["chat_id"], t["origin_mid"], t["attempts"], t["state"],
                             t["updated_at"], label, issue, review and review["created"],
                             effect and effect["changed"]])
+        receipt = None
+        if not same and t["state"] == "done" and issue:
+            receipt = db.execute("""SELECT changed FROM desk_owner_evidence
+                WHERE scope=? AND task=? AND attempt=? AND revision=?""",
+                (scope,t["id"],t["attempts"],revision)).fetchone()
+            if receipt:
+                label, group = "本人已核对交付", 2
+                summary = "本人已另行核对。平台回执仍有缺口，未重发，不能据此认定对方验收。"
+                logs.append((receipt["changed"], "本人记录了核对依据，平台回执未改"))
+            else:
+                route["decision"] = "check"
+        if label == "本人已办结":
+            can_review = False
+            if same:
+                evidence = db.execute("SELECT evidence,changed FROM task_evidence WHERE task_id=? AND attempt=?",
+                                      (t["id"],t["attempts"])).fetchone()
+                logs.append((evidence["changed"], "本人办结依据 · " + evidence["evidence"]))
         mark = handled.get(t["id"])
         is_handled = bool(group < 2 and mark and mark["revision"] == revision)
         if is_handled:
             group = 4
             logs.append((mark["changed"], "本人标记已处理，仅在这台设备上归档"))
-        support = desk_inputs.guide(t,p) if same and not is_handled else None
+        support = desk_inputs.guide(t,p) if same and not is_handled and group < 2 else None
         if same and p["local"] and t["attempts"] > 1:
             for past in db.execute("SELECT attempt,summary,created FROM desk_result WHERE task_id=? AND attempt<? ORDER BY attempt",
                                    (t["id"], t["attempts"])):
@@ -196,7 +210,7 @@ def snapshot(service, now=None):
                 logs=[[desk_flow.stamp(tim), text] for tim, text in reversed(logs)],
                 files=files,
                 parent="T" + str(parent[0]) if same and parent else None,
-                refs=refs if same else [],
+                refs=[r[0] for r in used], methodKeys=["E%d" % r[1] for r in used],
                 returned=bool(review and label == "需修改"),
                 topic=topic,
             )
@@ -405,12 +419,20 @@ def action(service, body):
         if result is not None:
             return result
         target = resolve(service, body, now)
-        if not target.get('decision') or target.get("handled"):
+        if not target.get("decision") or (target.get("handled") and target["decision"] not in ("finish","check")):
             raise ValueError("当前状态无法操作。")
         if not target["context"]:
             view = desk_origin.read(service, [target["key"]]).get(target["key"])
-            if not view or view["binding"] != target["binding"] or view.get("edited"):
-                raise ValueError("原消息已修改或无法核对，本次未处理。")
+            if not view or view["binding"] != target["binding"]:
+                raise ValueError("无法核对原消息，本次未处理。")
+            stamp = body.get("sourceVersion")
+            if stamp is not None and stamp != view["sourceVersion"]:
+                raise ValueError("原消息又有变化，请重新打开后核对。")
+            if view["edited"] and not (
+                target["decision"] in ("finish", "check") and stamp == view["sourceVersion"]
+                and body.get("checkedEdit") == "yes"
+            ):
+                raise ValueError("原消息有编辑。请回飞书核对，仅可记录本人办结或交付核对。")
         now = time.time()
     if body.get("action") == "assist":
         # Replay a committed local receipt even if access has since changed. No
@@ -424,6 +446,14 @@ def action(service, body):
         _confirm_origin(service, target)
     if body.get("action") == "talk" and body.get("key", "").startswith("T"):
         words = body.get("text", "").strip().rstrip("。！!")
+        if re.fullmatch(r"(?:请|帮我)?(?:我已线下办完|已经线下处理完了|记录办结|我已办结|这件事办结|确认我已核对交付|记录交付核对|收起提醒)", words):
+            row = resolve(service, body, now)
+            if words.endswith("收起提醒") and row["group"] < 2:
+                return {"proposal":"handled"}
+            choice = "check" if "交付" in words else "finish"
+            if row["decision"] == choice:
+                return {"proposal":routing.ACTIONS[choice]}
+            return {"message":"当前状态不能直接办结。请核对执行、交付与验收状态。"}
         if words in ("已处理", "我已处理", "我处理好了", "这件事我已经处理完了", "我已处理完了",
                      "标记为已处理", "恢复跟进", "移回收件箱"):
             row = resolve(service, body, now)
@@ -564,7 +594,7 @@ def _apply(service, db, body, owner, chat, scope, mid, now):
             db.execute("""UPDATE desk_follow SET closed=? WHERE scope=? AND closed IS NULL
                           AND id IN (SELECT follow FROM desk_due WHERE task_id=? AND notify=0)""",
                        (now, desk_flow.private_scope(scope), task))
-            return reply("已从收件箱移到「已处理」，可随时恢复跟进。")
+            return reply("已收起本轮提醒，原任务状态不变，可随时恢复跟进。")
         if op == "reopen" and item["handled"]:
             db.execute("DELETE FROM desk_handled WHERE scope=? AND task=?", (scope, task))
             return reply("已恢复跟进。需要定时复查时请重新设置提醒。", key)

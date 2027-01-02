@@ -65,9 +65,9 @@ def entry(r):
     return desk_api.snapshot(r.s)["cases"]["diagnostics"][0]
 
 
-def start(r, sources="ga4", proof=None):
+def start(r, sources="ga4", proof=None, **options):
     info = entry(r)
-    opts = dict(readProfile=info["key"], readConsent="yes", recheck="60")
+    opts = dict(readProfile=info["key"], readConsent="yes", recheck="60", **options)
     with patch("tests.test_business_read.params", return_value=opts):
         if sources is None:
             return begin(r)
@@ -248,3 +248,39 @@ def test_extension_methods_keep_distinct_checks_and_never_copy_titles():
     assert len(methods) == 1
     assert "业务汇总一、业务汇总二" in methods[0][1]
     assert "私人标题" not in methods[0][1]
+
+
+@pytest.mark.parametrize("review", ['{"checks":["dedup"]}', '{"checks":["unknown"]}',
+                                    '{"checks":["ga4"]}', 'not json'])
+def test_every_round_requires_separate_consent_and_ignores_bad_advice(r, fake, review):
+    setup(r.s.home)
+    with pytest.raises(ValueError):
+        start(r, sources=None, gatewayEach="yes")
+    cid = start(r, gatewayEach="yes")
+    for delay in (50, 3700):
+        fake.clear()
+        assert step(r, delay)
+        assert execute(r, review=review)[0] == "done"
+        assert [x["name"] for x in fake if x] == ["ga4_report"]
+        assert "本人指定每轮核对" in r.find(cid)["diagnostic"]["evidence"]
+        r.restart()
+
+
+def test_optional_supplement_never_becomes_mandatory_on_bad_advice(r, fake):
+    setup(r.s.home)
+    start(r)
+    assert step(r)
+    assert execute(r, review="not json")[0] == "done"
+    assert not any(fake)
+
+
+def test_required_gateway_gap_blocks_even_with_primary_metrics(r, fake):
+    setup(r.s.home)
+    cid = start(r, gatewayEach="yes")
+    assert step(r)
+    with patch.object(wire, "rpc", return_value=[dict(GA, description="changed")]) as request:
+        assert execute(r)[0] == "blocked"
+    assert request.call_count == 1
+    assert r.find(cid)["result"] == "执行受阻"
+    assert not r.find(cid)["diagnostic"]["evidence"]
+    assert not r.db.execute("SELECT 1 FROM desk_reference").fetchone()

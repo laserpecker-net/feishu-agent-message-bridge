@@ -34,13 +34,37 @@ def work(db, c):
     ]
 
 
+def stage(db, c, jobs):
+    if not jobs:
+        return ""
+    j = jobs[0]
+    if j["state"] != "done":
+        return {"blocked": "执行受阻", "failed": "执行失败", "running": "执行中",
+                "open": "等待执行", "cancelled": "执行已取消"}.get(j["state"], "")
+    row = db.execute("""SELECT r.verdict,r.resolved,e.state,k.kind FROM cards a JOIN tasks t ON t.id=a.task_id
+        JOIN desk_local l ON l.task_id=t.id AND l.scope=?
+        LEFT JOIN desk_review r ON r.task_id=t.id AND r.scope=l.scope AND r.attempt=t.attempts
+        LEFT JOIN desk_effect e ON e.task=t.id AND e.scope=l.scope AND e.attempt=t.attempts
+        LEFT JOIN task_evidence k ON k.task_id=t.id AND k.attempt=t.attempts
+        WHERE a.card_no=?""", (c["scope"], j["card"])).fetchone()
+    if not row:
+        return ""
+    if row["kind"] == "manual":
+        return "本人已办结"
+    if row["state"] == "pending":
+        return "效果待验证"
+    if row["verdict"]:
+        return "已验收" if row["verdict"] == "accepted" else ("退回已办结" if row["resolved"] else "已退回")
+    return "结果待验收"
+
+
 def snapshot(db, scope, now, *, home=None):
     from . import case_diagnosis as diagnostic
     options = diagnostic.menu(home, now) if home else []
     from . import desk_language
 
     intent = db.execute(
-        "SELECT words FROM desk_case_intent WHERE scope=? AND expires>?", (scope, now)
+        "SELECT words,expires FROM desk_case_intent WHERE scope=? AND expires>?", (scope, now)
     ).fetchone()
     items = []
     for c in db.execute(
@@ -86,9 +110,14 @@ def snapshot(db, scope, now, *, home=None):
                 label = "拟答待核对"
             elif other:
                 label = "待确认归属"
+        result = stage(db, c, jobs)
+        attention = active and bool(c["problem"] or due or total or other or c["draft_state"] in
+                                    ("ready","attachment","failed") or result in
+                                    ("效果待验证","执行受阻","执行失败","已退回","结果待验收") or
+                                    (auto and (auto["reason"] or at_limit)))
         items.append(
             dict(
-                id=c["id"],
+                id=c["id"], attention=attention, result=result,
                 title=c["objective"],
                 mode="auto" if auto else c["mode"],
                 modeName="自主跟进" if auto else feed.MODES[c["mode"]],
@@ -114,7 +143,7 @@ def snapshot(db, scope, now, *, home=None):
             )
         )
     items.sort(
-        key=lambda x: not (x["state"] == "active" and (x["count"] or x["due"] or x["notice"] or x["other"]))
+        key=lambda x: not x["attention"]
     )
     return dict(
         diagnostics=options,
@@ -122,6 +151,8 @@ def snapshot(db, scope, now, *, home=None):
         cancelPattern=desk_language.CASE_CANCEL,
         limit=feed.MAX_DRAFTS,
         intent=intent[0] if intent else "",
+        intentStamp=feed.digest(*intent) if intent else "",
+        guidance=desk_language.case_guide(db, scope, intent[0], now) if intent else None,
         items=items,
     )
 
@@ -378,6 +409,9 @@ def handle(service, data, now=None):
     scope = ctx[2]
     op = data["op"]
     db = service.store.connection
+    if op == "interpret":
+        from . import desk_language
+        return desk_language.case_guide(db, scope, data["text"], now)
     if op == "people":
         return feed.choose(feed.directory(service, ctx), data.get("term", ""))
     if op == "preview":
@@ -385,7 +419,8 @@ def handle(service, data, now=None):
     if op == "start":
         return feed.start(service, ctx, data, now)
     if op == "dismiss":
-        db.execute("DELETE FROM desk_case_intent WHERE scope=?", (scope,))
+        if not feed.consume_intent(db, scope, data, now, op):
+            raise ValueError(feed.STALE)
         return dict(message="已忽略，没有开启跟进。")
     c = fetch(db, ctx, data["id"])
     if str(c["revision"]) != data["revision"]:
@@ -423,6 +458,8 @@ def handle(service, data, now=None):
         if desk_flow.identity(service) != ctx or fetch(db, ctx, c["id"])["revision"] != c["revision"]:
             raise ValueError(feed.STALE)
         cid = c["id"]
+        if op in ("pause", "close", "recheckRead"):
+            feed.consume_intent(db, scope, data, now, op, cid)
         if op in ("diagnose", "revokeRead", "recheckRead"):
             from . import case_diagnosis
             if not auto:

@@ -45,7 +45,8 @@ _CASE_FULL = (
     r"(?![^，。！？]{0,4}(?:得)?(?:怎么样了|怎么样|怎样|如何|进度如何|进展如何|到哪了|到哪一步|"
     r"什么程度|办完了吗|做好了吗|做完了吗|处理完了吗|交付了吗|什么情况))"
 )
-CASE_INTENT = _CASE_WATCH + "|" + _CASE_FULL
+_CASE_ASSIGN = r"^(?:请|麻烦|帮我|给我|你)+(?:全程|持续|一直)?跟进(?:一下)?[^，。！？?]{1,60}(?:进展|进度)[。！! ]*$"
+CASE_INTENT = _CASE_WATCH + "|" + _CASE_FULL + "|" + _CASE_ASSIGN
 # Shared with the workbench JS. Keep it free of Python-only regex syntax.
 CASE_CANCEL = (
     r"不必|不要|不需要|无需|没必要|不打算|没打算|不跟进|暂停|停止|别再|取消|"
@@ -55,12 +56,83 @@ CASE_CANCEL = (
 )
 
 
+_CASE_UNSAFE = (
+    r"""["'“”‘’「」『』《》]|如果|假如|假设|要是|一旦|能否|是否|例如|转述|原话|据说|听说|"""
+    r"(?:同事|对方|有人|用户|他|她).{0,6}(?:说|让我|要求)|"
+    r"发给|发到|发群|转发|发送|回复对方|替我回复|外发|删除|付款|转账|下单|然后|顺便|同时|另外"
+)
+CASE_CANCEL += "|" + _CASE_UNSAFE
+_PROGRESS = r"进度|进展|到哪一步|到哪了|什么情况|怎么样了|进展如何"
+_DIRECTIONS = {
+    "pause": r"暂停|停一下|停一停|挂起|放一放",
+    "finish": r"结束掉?|到此为止|关掉",
+    "recheck": r"重新核查|复验|复核|再(?:帮我)?(?:核对|核实|核查|查|确认)(?:一次|一遍|一下)?",
+    "progress": _PROGRESS,
+}
+
+
+def case_command(text):
+    """A local lookup hint only. A match never authorizes work or selects the newest case."""
+    s = re.sub(r"\s+", "", text.strip()).rstrip("。！!？?.")
+    if not s or len(s) > 180 or re.search(_CASE_UNSAFE, s):
+        return "", ""
+    s = s.replace("不用再跟了，关掉", "关掉").replace("放一放，先不推进", "放一放")
+    if re.search(r"别|不要|不用|不必|不能|无需|取消|先不|暂不|不想|不许|不再|还没|"
+                 r"提醒|新建|告诉我|汇报|报告|生成|整理|制作|分析|导出|计划|执行|[吗呢]$", s):
+        return "", ""
+    matches = [(op, pattern) for op, pattern in _DIRECTIONS.items() if re.search(pattern, s)]
+    if re.search(_CASE_ASSIGN, text.strip()) and not re.search(
+            r"查看|查一下|现在|目前|看看|看下|上次|之前|跟进的进展|跟进的进度", text):
+        return "", ""
+    if len(matches) != 1:
+        return "", ""
+    op, pattern = matches[0]
+    if op != "progress" and (re.search(r"[？?]", text) or re.search(r"怎么|为什么|能不能|可不可以", s)):
+        return "", ""
+    if op == "pause" and s in ("停一下", "停一停", "暂停", "先停一下"):
+        return "", ""
+    if op == "finish" and not re.search("跟进|协助|这件事|那件事", s):
+        return "", ""
+    hint = re.sub(pattern, "", s)
+    hint = re.sub(r"等我回来再说|上次说的|请问|麻烦|帮我|请|查一下|看看|看下|看一下|刚才|之前|上次|"
+                  r"查看|目前|现在|后来|一直|这件事|那件事|[这那][个项份]|全程|持续|跟进|协助|一下|正式|暂时|"
+                  r"如何|情况|到哪|一次|一遍|[，,的把吧了]", "", hint)
+    return op, re.sub(r"^先|先$", "", hint)
+
+
+def case_guide(db, scope, text, now):
+    from .casework import stage, work
+
+    op, hint = case_command(text)
+    choices = []
+    if op:
+        for c in db.execute("""SELECT * FROM desk_case WHERE scope=? AND state='active'
+                               AND expires>? ORDER BY created DESC""", (scope, now)):
+            if hint and experience.normalize(hint) not in re.sub(r"\s+", "", experience.normalize(c["objective"])):
+                continue
+            jobs = work(db, c)
+            label = ("读取受阻" if c["problem"] else "到时间复验" if c["due"] and c["due"] <= now
+                     else stage(db, c, jobs) or "跟进中")
+            choices.append(dict(id=c["id"], revision=str(c["revision"]), stage=label))
+    return dict(op=op, choices=choices)
+
+
+def owner_plan(text, parent):
+    plan = classify(text)
+    if parent or (plan and plan[0] != "进展"):
+        return plan
+    op, _ = case_command(text)
+    if op and len(text) <= 320:
+        return ["已有协助", text, plan]
+    return plan
+
+
 def classify(text):
     text = text.strip()
     if not text or len(text) > 500:
         return
     s = text.rstrip("。.！!？? ").strip()
-    if re.search(CASE_INTENT, s) and not re.search(CASE_CANCEL, s):
+    if re.search(CASE_INTENT, s) and not re.search(CASE_CANCEL, s) and not case_command(text)[0]:
         return ["飞书跟进", s]
     if re.fullmatch(
         r"(?:今天|现在|我|还有|今天我|目前|帮我看看今天|今天还有|目前还有)?(?:有什么|有哪些|哪些|有什么事|哪些事|什么事|什么|有啥|有哪几件事|有啥事)?(?:事情|事|任务)?(?:等我决定|需要我(?:处理|确认|关注|决定|跟进|做)|待办|要处理|要我处理|要我做|要跟进)(?:的事|的事情|的任务|吗|呢)?",
@@ -284,8 +356,32 @@ def execute(
         return desk.respond(store, db, home, owner, chat, (op, arg), mid, now, created)
 
     action = plan[0]
+    if action == "已有协助":
+        if plan[2] and not re.search("跟进|协助", plan[1]) and (
+            candidates(db, scope, chat, plan[2], parent)
+            or db.execute("SELECT 1 FROM desk_dialog WHERE scope=? AND expires>?", (scope, now)).fetchone()
+        ):
+            return execute(store, db, home, owner, chat, plan[2], mid, now, created_ms=created)
+        guide = case_guide(db, scope, plan[1], now)
+        rows = guide["choices"]
+        if not rows:
+            if plan[2]:
+                return execute(store, db, home, owner, chat, plan[2], mid, now, created_ms=created)
+            return "未匹配到正在跟进的飞书协助。请带上原目标中的关键词，或从工作台选择事项。没有派活。"
+        if guide["op"] == "progress":
+            return ("匹配到 %d 件飞书协助。" % len(rows) +
+                    "、".join(x["stage"] for x in rows[:5]) + "。请到工作台查看对应事项和依据。")
+        db.execute("DELETE FROM desk_case_intent WHERE scope=? AND expires<=?", (scope, now))
+        saved = db.execute("INSERT OR IGNORE INTO desk_case_intent VALUES(?,?,?)",
+                           (scope, plan[1], now + 86400)).rowcount
+        return ("匹配到 %d 件飞书协助。" % len(rows) +
+                ("请在工作台核对目标和操作。" if saved else "工作台已有待确认请求，请先核对。") +
+                "尚未改变跟进或授权。")
     if action == "飞书跟进":
-        db.execute("INSERT OR REPLACE INTO desk_case_intent VALUES(?,?,?)", (scope,plan[1][:320],now+86400))
+        db.execute("DELETE FROM desk_case_intent WHERE scope=? AND expires<=?", (scope, now))
+        if not db.execute("INSERT OR IGNORE INTO desk_case_intent VALUES(?,?,?)",
+                          (scope,plan[1][:320],now+86400)).rowcount:
+            return "工作台有待确认的跟进请求，请先确认或忽略。新请求未派活。"
         return "已在本机收件箱准备跟进。请点「跟进飞书」选中同事和原始需求，确认前不会读取对方消息或派活。"
     pending = db.execute(
         "SELECT plan FROM desk_dialog WHERE scope=? AND expires>?", (scope, now)

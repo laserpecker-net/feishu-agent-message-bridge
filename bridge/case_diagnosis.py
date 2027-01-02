@@ -35,7 +35,7 @@ def resolve(home, row, now, scope):
         raise ValueError(read.INVALID)
     p = items[0]
     options = json.loads(row["options"]) if "options" in row.keys() else {}
-    if not isinstance(options, dict) or set(options) - {"manager", "compare", "gateway", "sources"}:
+    if not isinstance(options, dict) or set(options) - {"manager", "compare", "gateway", "sources", "each"}:
         raise ValueError(read.INVALID)
     if "compare" in options:
         bounds(p, *options["compare"])
@@ -43,6 +43,8 @@ def resolve(home, row, now, scope):
         raise ValueError(read.INVALID)
     if "gateway" in options or "sources" in options or not p["allowed"]:
         p["gateway"] = gateway.select(home, p, options.get("gateway"), options.get("sources"))
+    if "each" in options and (options["each"] is not True or not options.get("sources") or not p.get("gateway")):
+        raise ValueError(read.INVALID)
     p["options"] = options
     return p
 
@@ -129,6 +131,11 @@ def enable(db, home, c, data, now):
         selected = gateway.select(home, p, data.get("gatewayConsent"), keys.split(","))
         extra.update(gateway=selected["proof"], sources=list(selected["items"]))
         label += " · 网关 " + "、".join(gateway.name(v) for v in selected["items"].values())
+    if data.get("gatewayEach"):
+        if data["gatewayEach"] != "yes" or not extra.get("sources"):
+            raise ValueError("每轮核对需要先勾选并确认网关汇总。")
+        extra["each"] = True
+        label += "（每轮核对）"
     if extra.get("manager"):
         label += " · 含事件管理器"
     if extra.get("compare"):
@@ -412,16 +419,28 @@ def run(worker, workbench, task, packet, prompt):
             prompt + "\n依据本轮证据、上次读数和缺口决定追加核查。只输出 JSON 对象，唯一字段 checks 为英文键数组。"
             "从 available 选择仍需要实际执行的工具，优先补齐本人点名需要的来源和交叉核对项，其次是可补齐缺口、核对相互矛盾读数的来源。"
             "再从 advice 选择一至三项后续建议。不重复，不带参数。"
+            "可输出的全部键仅限 " + json.dumps(list(remaining) + list(advice)) +
+            "。不要重复给出本轮已查询的工具，也不要附带解释。材料如下。"
             + json.dumps(dict(evidence=rows, previous=prior, available=remaining, advice=advice), ensure_ascii=False),
             "",
         )
         decisions = request_codes(review, "checks", {**remaining, **advice})
         guard()
         extra = [key for key in decisions if key in remaining]
+        # Only a separately confirmed, grant-bound list can require a read
+        # independent of model advice. A stale definition already has an error row.
+        required = p["options"]["sources"] if p["options"].get("each") else []
+        extra.extend(key for key in required if key in remaining and key not in extra)
         if extra:
             query(extra)
         if not evidence(rows):
             return blocked()
+        incomplete = False
+        for key in required:
+            matches = [row for row in rows if row["tool"] == key]
+            if len(matches) != 1 or matches[0]["error"] or not matches[0]["metrics"]:
+                incomplete = True
+                break
         checks = [key for key in decisions if key in advice]
         reviewed = bool(decisions)
         covered = any(row["tool"] == "manager" and row["metrics"] for row in rows)
@@ -436,13 +455,16 @@ def run(worker, workbench, task, packet, prompt):
         summary = render(p, rows, prior, checks)
         if extra:
             summary += "\n根据首查追加核对　" + "、".join(remaining[k] for k in extra) + "。"
+        if required:
+            summary += "\n本人指定每轮核对　" + (
+                "必查汇总不完整，本轮受阻。请核对来源和授权后再核查。" if incomplete else "已逐项取得汇总。")
         unused = [title for k, title in remaining.items() if k not in extra]
         if unused:
             summary += "\n本轮未查　" + "、".join(unused) + "。"
         if not reviewed:
             summary += "\n仅保留本机核查结果。DSH 复核未通过，暂无模型建议，请本人核对。"
         guard()
-        return result(True, summary, rows)
+        return result(not incomplete, summary, rows)
     except (ValueError, OSError, KeyError, TypeError):
         return result(False, "只读授权或来源已变化，本轮停止，请核对后重新授权。")
 

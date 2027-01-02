@@ -57,9 +57,12 @@ def _view(task, msg):
             return None
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None
-    # The current message is evidence of access, not authority to change the approved brief.
+    # The owner may annotate their own work after checking an edited source. Never
+    # grant execution or replace the approved brief with current conversation text.
+    identity = [binding(task), link, msg.get("update_time"), msg.get("updated"), msg["content"]]
+    proof = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return dict(title=(task["title"] or "未命名任务")[:160], group=(task["name"] or "群聊")[:80],
-                link=link, time=time.strftime("%Y-%m-%d %H:%M"), edited=bool(msg.get("updated")),
+                link=link, sourceVersion=proof, time=time.strftime("%Y-%m-%d %H:%M"), edited=bool(msg.get("updated")),
                 brief=(task["card"] or "")[:1200], binding=binding(task))
 
 
@@ -96,6 +99,14 @@ def read(service, keys):
                             current_task = service.store.get_task(row["id"])
                             item["files"] = [str(x.get("path") or "")[:160]
                                              for x in current_task["artifacts"] if isinstance(x,dict)]
+                    note = service.store.connection.execute(
+                        "SELECT evidence,revision FROM desk_owner_evidence WHERE scope=? AND task=? AND attempt=? ORDER BY changed DESC LIMIT 1",
+                        (context[2],row["id"],row["attempts"])).fetchone()
+                    if note:
+                        if note["revision"] == "manual":
+                            item["result"] = note["evidence"]
+                        else:
+                            item["deliveryNote"] = dict(text=note["evidence"], revision=note["revision"])
                     answer[key] = item
         return answer
     except Exception:

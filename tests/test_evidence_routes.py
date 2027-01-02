@@ -185,7 +185,7 @@ def test_evidence_sentences_do_not_turn_independent_counts_into_missing_means_ze
 
 
 @pytest.mark.parametrize("reason,expected", [
-    ("identity", em.NOT_READY), ("loading", em.LOADING), ("format", em.UNKNOWN), ("missing", "购物行"),
+    ("identity", em.NOT_READY), ("loading", em.LOADING), ("date", "日期范围"), ("chart", "分端小时数据"), ("format", em.UNKNOWN), ("missing", "购物行"),
 ])
 def test_manager_failure_cause_is_preserved(reason, expected):
     with pytest.raises(br.Unavailable, match=expected):

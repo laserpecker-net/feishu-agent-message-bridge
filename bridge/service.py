@@ -1833,7 +1833,7 @@ class Service:
                     from . import desk_language
                     from . import discovery
                     words = teach_log.clean_text(fields['text'])
-                    natural = desk_language.classify(words)
+                    natural = desk_language.owner_plan(words, fields.get('parent_id'))
                     if natural:
                         command = ('desk', ('对话', (natural, fields.get('parent_id'))))
                     elif discovery.requested(words):

@@ -110,8 +110,11 @@ function paintSources(){
  paintDialogTitle()
  if(!state||!['inbox','board'].includes(view))return
  const edit=document.activeElement, id=edit?.id==='filter'?'#filter':edit?.matches('#talk input')?'#talk input':null
+ const query=$('#caseQuery input')?.value, focus=edit?.matches('#caseQuery input')
  const talk=$('#talk input')?.value, scroll=$('aside')?.scrollTop, start=edit?.selectionStart,end=edit?.selectionEnd
  render()
+ if(query&&$('#caseQuery input'))$('#caseQuery input').value=query
+ if(focus&&$('#caseQuery input')){$('#caseQuery input').focus();$('#caseQuery input').setSelectionRange(start,end)}
  if(talk&&$('#talk input'))$('#talk input').value=talk
  if(scroll&&$('aside'))$('aside').scrollTop=scroll
  if(id&&$(id)){$(id).focus({preventScroll:true});$(id).setSelectionRange(start,end)}
@@ -145,7 +148,7 @@ async function verifySources(force=false){
  }
 }
 const group=n=>state.entries.filter(x=>x.group===n&&(/^#\d+$/.test(search.trim())?x.key==='T'+search.trim().slice(1):(titleOf(x)+x.summary+sourceOf(x)+(origin(x)?.title||'')+(x.note||'')+x.label).toLowerCase().includes(search.toLowerCase())))
-const badge=t=>`<span class="badge s${t.group}">${esc(t.handled?'已处理':t.label)}</span>`
+const badge=t=>`<span class="badge s${t.group}">${esc(t.handled?'已收起 · '+t.label:t.label)}</span>`
 const ico=t=>`<span class="ico ${['amber','violet','green','archived','green'][t.group]}">${ic(t.group===2||t.handled?'check':t.key.startsWith('F')?'time':'sheet')}</span>`
 function toast(msg){clearTimeout(timer);$('#msg').textContent=msg;$('#msg').className='toast';timer=setTimeout(()=>{$('#msg').textContent='';$('#msg').className=''},5000)}
 async function api(action,fields={}){
@@ -478,7 +481,7 @@ async function refresh(force=false){
  clearSources();paintSources()
  }
  if(tick!==stamp)return
- if(!force&&(popup||busy||document.activeElement.matches('input,textarea')||$('#talk input')?.value)){
+ if(!force&&(popup||busy||document.activeElement.matches('input,textarea')||$('#talk input')?.value||$('#caseQuery input')?.value)){
   verifySources()
   return
  }
@@ -511,9 +514,10 @@ function list(){
  }).join('')||'<div class="empty">暂无匹配记录</div>'
 }
 function taskActions(t){
- if(t.handled||(!t.context&&(!origin(t)||origin(t).edited)))return ''
+ if((t.handled&&!['finish','check'].includes(t.decision))||(!t.context&&(!origin(t)||(origin(t).edited&&!['finish','check'].includes(t.decision)))))return ''
  const buttons={approve:b('批准派发','ask:routeApprove','main')+b('不批准','ask:routeReject'),
-  take:b('我来接手','ask:routeTake','main'),finish:b('记录办结依据','ask:routeFinish','main'),
+  take:b('我来接手','ask:routeTake','main'),finish:b('我已线下办完，记录依据','ask:routeFinish','main'),
+  check:b('已自行核对交付，记录依据','ask:recordDelivery','main'),
   accept:b('我已核对结果','ask:routeAccept','main')}
  return buttons[t.decision]?'<div class="tools">'+buttons[t.decision]+'</div>':''
 }
@@ -530,6 +534,7 @@ function contextFor(t){
  if(t.context)return t.linked?b('回到关联任务','open:'+t.linked,'link','left'):''
  if(!r)return `<div class="limited">${t.binding?(checkedAt?'原消息暂未通过核验，已隐藏来源。':'正在用本人身份核对原消息…'):'当前无法核验来源。可给任务起简称或写私人备注。'} ${t.binding?b('重新核对','verify','link'):''}</div>`
  return `<div class="origin"><div class="tools"><a href="${esc(r.link)}" target="_blank" rel="noopener noreferrer">回飞书看原消息 ↗</a><small>${esc(r.time)} · 本人可读${r.edited?' · 原文有编辑，请核对变更':''}</small></div>
+ ${r.deliveryNote&&r.deliveryNote.revision===t.revision?`<p class="note">本人核对依据 · ${esc(r.deliveryNote.text)}</p>`:''}
  ${r.result?`<p class="note">${esc(r.result)}</p>${(r.files||[]).map((name,i)=>b('查看 '+name,'preview:'+i,'link')).join('')}`:''}
  ${taskActions(t)}${r.brief?`<details><summary>查看任务书 · 以审批与后续修订为准</summary><p>${esc(r.brief)}</p></details>`:''}</div>`
 }
@@ -644,10 +649,10 @@ function detail(t){
  if(t.key[0]==='T'){
  if(t.context)buttons+=taskActions(t)
  if(t.handled)quick=b('恢复跟进','ask:reopen','main','reset')+'<small>移回收件箱。之前的私人提醒不会重启。</small>'
- else if(t.group<2&&t.decision!=='approve')quick=b('已处理','ask:handled',t.canReview?'ghost':'main','check')+'<small>只收起这轮提醒。任务仍保留原状态，未对外发言。</small>'
+ else if(t.group<2&&t.decision!=='approve')quick=b('收起本轮提醒','ask:handled',t.canReview?'ghost':'main','check')+'<small>只收起这轮提醒。任务仍保留原状态，未对外发言。</small>'
  if(t.watch)buttons+=b((t.watch.due?'复查已到期 · ':'查看提醒 · ')+t.watch.time,'open:'+t.watch.key,'ghost','time')
  else if(t.canWatch)buttons+=b('定时提醒我复查','ask:watch','ghost','time')
- if(t.context&&!t.handled&&!t.decision){
+ if(t.context&&!t.handled&&(!t.decision||t.input)&&t.label!=='本人已办结'){
  if(t.canReview)buttons+=b('验收通过','ask:验收','main','check')+b('退回修改','ask:退回')
  if(t.returned)buttons+=b('办结退回','ask:办结退回')
  if(t.group!==3&&(!t.input||t.input.kind==='limit'))buttons+=b('补充要求再做一版','ask:revise','ghost','plus')
@@ -661,10 +666,10 @@ function detail(t){
  buttons=b('更新跟进进展','ask:更新跟进')+b('调整提醒时间','ask:postpone')
  }
  return `<section class="detail">${b('所有任务','back','back','left')}<div><div class="meta">${badge(t)}<span class="flex">${ic('time',14)}${esc(t.time)}</span><span>${esc(sourceOf(t))}</span>${t.attempt?`<span>第 ${t.attempt} 轮</span>`:''}${t.parent?b(t.related?'回到群任务':'查看上版','open:'+t.parent,'link'):''}</div><h2>${esc(titleOf(t))}</h2>${t.alias&&(t.context||origin(t))?`<small>原主题 · ${esc(origin(t)?.title||t.title)}</small>`:''}${contextFor(t)}</div>${inputGuide(t)}
- <div class="note"><h3>${ic('spark',18)}${esc(t.handled?'已处理 · '+t.handledAt:t.label)}</h3>${t.handled||t.input?.kind==='leads'&&!t.discovery?`<details><summary>原任务状态 · ${esc(t.label)}</summary><p>${esc(t.summary)}</p></details>`:`<p>${esc(t.summary)}</p>`}${t.stage?`<p class="dim">${esc(t.stage)}</p>`:''}${t.files.map((f,i)=>`<div class="tools">${b('查看 '+f.name,'preview:'+i,'ghost','sheet')+b('下载','download:'+i,'link')}<small>${esc(f.bytes)} B</small></div>`).join('')}<div class="tools">${buttons}</div>${quick?`<div class="quick">${quick}</div>`:''}</div>
+ <div class="note"><h3>${ic('spark',18)}${esc(t.handled?'已收起提醒 · '+t.handledAt:t.label)}</h3>${t.handled||t.input?.kind==='leads'&&!t.discovery?`<details><summary>原任务状态 · ${esc(t.label)}</summary><p>${esc(t.summary)}</p></details>`:`<p>${esc(t.summary)}</p>`}${t.stage?`<p class="dim">${esc(t.stage)}</p>`:''}${t.files.map((f,i)=>`<div class="tools">${b('查看 '+f.name,'preview:'+i,'ghost','sheet')+b('下载','download:'+i,'link')}<small>${esc(f.bytes)} B</small></div>`).join('')}<div class="tools">${buttons}</div>${quick?`<div class="quick">${quick}</div>`:''}</div>
  ${shortcuts?`<div class="shortcuts">${shortcuts}</div>`:''}
  ${t.children?.length?`<div class="tools">关联的本人任务 ${t.children.map(c=>b((array().find(x=>x.key===c.key)?.title||'任务')+' · '+c.label,'open:'+c.key,'link')).join('')}</div>`:''}
- ${t.refs?.length?`<div class="small">提供给执行端的参考　${esc(t.refs.join('、'))}</div>`:''}
+ ${t.refs?.length?`<div class="small">提供给执行端的参考　${esc(t.refs.join('、'))}</div>${methodFeedback(t)}`:''}
  ${t.handled?'':evidence(t)}
  ${t.note?`<div class="private">私人备注　${esc(t.note)}</div>`:''}
  ${!t.handled&&!t.context?`<div class="composer"><form id="talk" class="compose"><input required maxlength="450" name="text" placeholder="例如，明天下午三点提醒我核对附件" aria-label="接着说"><button class="main" aria-label="提交">${ic('go')}</button></form><div class="small">查进度、定提醒、记备注或起草回复。说「帮我整理复验清单」可新建本人任务。审批和发送请回原会话。</div></div>`:''}
@@ -674,7 +679,12 @@ function detail(t){
 function inbox(){
  const n=groups.map((_,j)=>state.entries.filter(t=>t.group===j).length)
  const buttons=b('跟进飞书','case:new','ghost','tray')+b('记跟进','ask:follow','ghost','time')+b('交代新任务','ask:new','main','plus')
- const top=heading(n[0]?`有 ${n[0]} 件事等你处理`:'目前没有需要你处理的事',`${n[1]} 件跟进中　·　${n[2]} 件已完成　·　${n[3]} 件已取消${n[4]?'　·　'+n[4]+' 件已处理':''}`,buttons)+routeLog()+casePanel()
+ const unresolved=state.entries.filter(t=>t.handled&&['finish','check'].includes(t.decision))
+ const attention=(state.cases?.items||[]).filter(i=>i.attention).length
+ const reminders=unresolved.length?`<details class="pane"><summary>已收起提醒，还有 ${unresolved.length} 件可补记结果或核对交付</summary>
+ <p class="dim">只收起提醒不会办结任务。点开一项，核对后再决定，不会自动重发。</p>
+ ${unresolved.map(t=>`<div class="row">${b(titleOf(t),'open:'+t.key,'link')}<span class="flex"></span>${esc(t.label)}</div>`).join('')}</details>`:''
+ const top=heading(n[0]?`有 ${n[0]} 件事等你处理`:attention?'有 '+attention+' 件飞书协助待核对':unresolved.length?'没有新待办，已收起事项可补记结果':'目前没有需要你处理的事',`${n[1]} 件跟进中　·　${n[2]} 件已完成　·　${n[3]} 件已取消${n[4]?'　·　'+n[4]+' 件已收起提醒':''}`,buttons)+casePanel()+reminders+routeLog()
  if(!state.entries.length)return top+'<div class="pane empty">从「交代新任务」开始，或在飞书本人私聊中交代一件事。</div>'
  if(view==='board'&&!opened)return top+`<div class="board">${groups.map((g,n)=>n===4&&!group(n).length?'':`<section class="lane"><div class="row"><b>${g}</b><span class="badge s${n}">${group(n).length}</span></div>${group(n).map(t=>`<button data-do="open:${t.key}" class="ticket pane"><div class="flex">${ico(t)}<strong>${esc(titleOf(t))}</strong></div><small>${esc(sourceOf(t))}</small><p>${esc(t.handled?'已收起，可恢复跟进':t.summary.slice(0,62))}</p><div class="row">${badge(t)}<small>${esc(t.time)}</small></div></button>`).join('')||'<div class="empty">暂无事项</div>'}</section>`).join('')}</div>`
  if(view==='board')return top+`<div class="pane">${b('返回看板','back','link','left')+detail(current())}</div>`
@@ -739,7 +749,8 @@ const dialogs={
  routeApprove:['确认这轮任务书并派发？','只批准执行。涉及外部系统或权限不明时将等待人工接手，结果由本人核对。'],
  routeReject:['不批准这项任务？','关闭本次审批，不向群里发言。'],
  routeTake:['确认由我接手？','会停止本轮待领提醒。需要你实际处理，不会自动打开 DSH 或替你回复。'],
- routeFinish:['记录我已办结','请记录真实结果和依据，仅本人可查。不向对方发送，不会标记为对方已验收。','办结结果与核对依据'],
+ recordDelivery:['补记本人核对交付','请先在原会话核对摘要、收件人和附件，写明实际核对结果。记录仅本人可查，平台回执仍保留缺口，不重发，不代表对方验收。','核对依据与结果，4 至 600 字'],
+ routeFinish:['记录我已办结','填写本人完成的工作和核对依据，本轮停止执行。只从你写的依据匹配通用经验草稿。仅本次可注明“仅本次”。不结束关联事项、不发送、不代替验收。','办结结果与核对依据'],
  routeAccept:['核对本轮结果？','确认你已检查本机结果和附件。未向原群发送，不代表业务问题已解决。'],
  assist:['新建关联的本人任务','仅下方文字作为新要求交给已配置的模型，允许参考时也会检索本人知识。请勿填写未授权资料。群消息、任务书和备注不自动带入。结果只在工作台交付。','请写明目标和允许使用的事实，例如，帮我整理直接购买入口的复验清单'],
  暂停参考:['暂停此版本的参考？','保留本人查阅。后续个人查证、问答和任务不再用此版本，待发交付将暂停。不会修改 KM 原文、团队共享或独立的工作经验。'],
@@ -750,13 +761,13 @@ const dialogs={
  效果已核实:['记录复验结果','请说明核验的路径、证据和实际结果。','复验记录'],
  继续验证:['保留待验证事项','将此事放回需要我。临时方案不能证明原问题解决。','进展、待核对的问题'],
  draft:['本机草稿','仅供编辑、复制。依据状态起草，请核实内容，回原会话自行选择收件人。关闭即丢弃，不自动发送。','编辑草稿'],
- new:['交代新任务','只在本机工作台交付。交代目标即可，线索核查会先查已授权的来源。仅限本地文件与分析，不会替你发消息。','描述目标、输入和交付格式'],
+ new:['交代新任务','可以说「这件事你全程跟进」，先核对原消息和范围。普通任务只在本机工作台交付。交代目标即可，线索核查会先查已授权的来源。仅限本地文件与分析，不会替你发消息。','描述目标、输入和交付格式'],
  follow:['记一件要跟进的事','未办结时只在工作台提示，不联系第三人。','等待供应商补齐发票'],
  method:['记录工作方法','先生成草稿，你确认后才可使用。','日本站对账｜退款按到账日统计'],
  watch:['提醒我复查','只在工作台提醒本人，关联当前任务。到期前已交付或已取消会停止提醒。','写下要核对的事'],
  alias:['给任务起简称','方便在列表里一眼认出、搜索这件事。仅本人本机可见，原题不变。清空可恢复。','例如，示例站结账复验（限 60 字）'],
  note:['写私人备注','记下做过的事或下次要确认什么。只存本机，不传给模型、群聊或 KM。清空可删除。','例如，已验证购物车，还要复测直接购买（限 600 字）'],
- handled:['确认这件事已处理？','本轮移到「已处理」，同时结束这张卡的私人提醒。原任务仍按原状态运行，不代替验收、发消息或修改群任务。有新一轮或状态变化时会重新归类。'],
+ handled:['只收起本轮提醒？','本轮移到「已处理」，同时结束这张卡的私人提醒。原任务仍按原状态运行，不代替验收、发消息或修改群任务。有新一轮或状态变化时会重新归类。'],
  reopen:['恢复跟进？','按原任务状态移回收件箱。需要定时复查时，请重新设置提醒。'],
  revise:['再做一版','保留原任务，按原要求与补充内容新建关联任务。不会自动复制旧文件，请附上必要数据。','请补充新的要求'],
  验收:['确认验收？','请先核对结果。这会记录你对本轮交付的认可。'],
@@ -777,6 +788,13 @@ const dialogs={
  km:['提交到个人 KM 待确认？','仅提交下方主题和做法，不包含任务全文或附件。不会自动共享给团队。']
 }
 function hide(){popup=null;$('#overlay').innerHTML=''}
+function methodFeedback(t){
+ return (t.methodKeys||[]).map(key=>{
+  const m=state.methods.find(x=>x.key===key)
+  if(!m||m.state!=='active'||m.revisit)return ''
+  return '<div class="tools"><small>'+esc(m.topic)+'</small>'+b('有用','ask:useful:'+key,'link')+b('不适用','ask:negative:'+key,'link')+'</div>'
+ }).join('')
+}
 function ask(op,key,material){
  const p=state.settings.permissions
  if((op==='new'||op==='revise'||op==='assist')&&!p.execute||['km','confirmKM'].includes(op)&&!p.submit){
@@ -784,12 +802,15 @@ function ask(op,key,material){
  }
  const [title,explain,hint]=dialogs[op]
  const item=key?array().find(r=>r.key===key):(['暂停参考','恢复参考'].includes(op)?material:null)
- popup={op,item,material,request:crypto.randomUUID()}
- const label=({handled:'确认已处理',reopen:'恢复跟进',assist:'确认交给模型',new:'确认派活',km:'提交待确认',revise:'派发新版本',method:'保存草稿'})[op]||'确认'
+ const checkedSource=['routeFinish','recordDelivery'].includes(op)&&item&&!item.context?origin(item):null
+ popup={op,item,material,request:crypto.randomUUID(),sourceVersion:checkedSource?.sourceVersion}
+ const label=({handled:'确认收起提醒',routeFinish:'确认本人办结',recordDelivery:'保存本人核对记录',reopen:'恢复跟进',assist:'确认交给模型',new:'确认派活',km:'提交待确认',revise:'派发新版本',method:'保存草稿'})[op]||'确认'
  const initial=op==='alias'||op==='note'?item[op]:op==='watch'?(item.alias||item.title.slice(0,110)):op==='save'?item.topic+'｜'+item.body:op==='纠正经验'?item.body:op==='沉淀'?item.topic:''
  $('#overlay').innerHTML=`<div class="shade"><div class="modal pane" role="dialog" aria-modal="true"><div class="row"><h2>${title}</h2>${b('','close','icon','close','关闭')}</div>
  <p class="dim">${explain}</p>${item?`<p class="note" ${item.binding?'id="card-title"':''}>${esc(material?.title||(op==='postpone'?item.title+' · 原定 '+item.time:item.alias||item.title)||item.topic+'｜'+item.body)}</p>`:''}
- <form id="modalForm">${hint?`<textarea aria-label="${hint}" name="text" ${['alias','note'].includes(op)?'':'required'} maxlength="${({alias:60,note:600,watch:120})[op]||1800}" placeholder="${hint}">${esc(initial)}</textarea>`:''}
+ <form id="modalForm">
+ ${checkedSource?.edited?`<p><a href="${esc(checkedSource.link)}" target="_blank" rel="noopener noreferrer">原消息有编辑，回飞书核对 ↗</a></p><label><input required type="checkbox" name="checkedEdit" value="yes"> 我已核对当前原文，仅补记本人的处理结果，不更新任务书或对外发送。</label>`:''}
+ ${hint?`<textarea aria-label="${hint}" name="text" ${['alias','note'].includes(op)?'':'required'} maxlength="${({alias:60,note:600,watch:120,routeFinish:600,recordDelivery:600})[op]||1800}" placeholder="${hint}">${esc(initial)}</textarea>`:''}
  ${['follow','postpone','watch'].includes(op)?'<label class="flex">检查时间<input type="datetime-local" name="when" required></label>':''}
  ${op==='new'?b('先帮我找资料','lookupSources'):''}
  <div class="tools">${op==='draft'?b('关闭草稿','close'):'<button class="main">'+label+'</button>'+b('取消','close')}</div></form></div></div>`
@@ -799,9 +820,19 @@ function ask(op,key,material){
 async function submit(op,item,request,form,skipLookup=false){
  if(op==='draft')return
  const fields=item?{key:item.key,version:item.version}:{}
+ if(popup?.sourceVersion){
+  fields.sourceVersion=popup.sourceVersion
+  fields.checkedEdit=form.get('checkedEdit')||''
+ }
  let text=form.get('text')||''
  if(!skipLookup&&(op==='talk'||op==='new')&&text.trim()){
   const {intentPattern,cancelPattern}=caseData()
+  if(op==='new'||(op==='talk'&&/跟进|协助/.test(text))){
+   const previous=popup, guide=await caseCall('interpret',{text})
+   if(popup!==previous||document.hidden)return
+   if(guide.op)return guideCases(guide)
+   if(intentPattern&&new RegExp(intentPattern).test(text)&&new RegExp(cancelPattern).test(text))return toast('这句话可能有条件或包含其他操作。请单独说明要跟进的事项，尚未派活。')
+  }
   if(intentPattern&&new RegExp(intentPattern).test(text)&&!new RegExp(cancelPattern).test(text))return startCase(text)
  }
  if(op==='new'&&!skipLookup&&text.trim()){
@@ -1019,6 +1050,7 @@ document.addEventListener('submit',e=>{
  if(e.target.id==='investigate')guard(()=>investigate(popup.item,Object.fromEntries(form)))
  if(e.target.id==='inputForm')guard(()=>previewInput(form))
  if(e.target.id==='lookup'){page=1;search=form.get('text');guard(()=>refresh(true))}
+ if(e.target.id==='caseQuery')return guard(()=>caseRun('interpret'))
  if(e.target.id==='modalForm')guard(()=>submit(popup.op,popup.item,popup.request,form))
  if(e.target.id==='talk')guard(async()=>{
   const input=e.target.querySelector('input')

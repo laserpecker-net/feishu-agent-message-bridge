@@ -6,7 +6,7 @@ import uuid
 from . import approval, boundary, desk_flow, desk_origin, personal
 
 ACTIONS = {"approve": "routeApprove", "reject": "routeReject", "take": "routeTake",
-           "finish": "routeFinish", "accept": "routeAccept"}
+           "finish": "routeFinish", "accept": "routeAccept", "check": "recordDelivery"}
 NOTICE = {"legacy":"升级前任务，未核实私聊提醒", "sent": "审批卡已发至本人私聊", "limited": "私聊提醒已限额，在此审批",
           "pending": "审批提醒待核对", "unconfirmed": "私聊提醒未确认，在此审批"}
 OUTCOMES = {"answer": "按问答处理", "card": "建议审批", "clarify": "准备向本人补问",
@@ -27,7 +27,7 @@ def describe(db, task, progress, now, label, group, summary):
             summary = "已准备本轮结果。核对内容和附件后由本人决定如何反馈，未自动发送本轮结果。"
         else:
             label, group = ("本人已验收" if row["kind"] == "accepted" else "本人已办结"), 2
-            summary = "本人已确认本轮结果。这项记录不能证明已发给对方或对方已验收。"
+            summary = ("本人已记录办结依据。" if row["kind"] == "manual" else "本人已确认本轮结果。") + "这项记录不能证明已发给对方或对方已验收。"
     elif task["state"] == "open" and not task["approval_mid"]:
         if approval.is_expired(task, now):
             label, group, summary = "审批已到期", 3, "待关闭，未派发。"
@@ -44,6 +44,10 @@ def describe(db, task, progress, now, label, group, summary):
         if now - task["human_work"]["accepted_at"] >= 86400:
             stage = "接手已满一天，请复查进展"
             group = 0
+    elif (task["state"] == "blocked" and progress.get("local")
+          and progress["state"] not in ("leased", "pending")):
+        action = "finish"
+        stage = "补充条件继续执行，或记录本人线下办结的依据"
     elif task["state"] in ("running", "blocked") and progress["scope"] == "owner":
         if progress["state"] == "pending":
             action, label, group = "take", "等人工接手", 0
@@ -111,7 +115,7 @@ def decide(service, item, op, user_text, mid, now):
     store = service.store
     task = store.task_by_card_no(int(item["key"][1:]))
     choice = item["decision"]
-    if (item["handled"] or not choice or
+    if ((item["handled"] and choice not in ("finish", "check")) or not choice or
             op != ACTIONS[choice] and not (choice == "approve" and op == "routeReject")):
         raise ValueError("当前轮已变化，请刷新后再操作。")
     if not personal.allowed(personal.current(service), "receive"):
@@ -136,15 +140,33 @@ def decide(service, item, op, user_text, mid, now):
         progress = store.work_progress(tid, now)
         store.take_owner(tid, attempt, progress["event_id"], "desk-owner", now)
         return "已由本人接手，请在实际办完后记录结果。"
-    if choice == "finish":
-        if not task.get("human_work") or not 4 <= len(user_text) <= 600:
+    if choice in ("finish", "check"):
+        if not 4 <= len(user_text) <= 600 or len("".join(user_text.split())) < 4:
             raise ValueError("请用 4 到 600 字记录实际结果和核对依据。")
+        from . import learning
+        scope = desk_flow.identity(service)[2]
+        if choice == "check":
+            if task["state"] != "done" or not item["missing"] or item["context"]:
+                raise ValueError("请核对本轮交付状态。")
+            store.connection.execute("INSERT INTO desk_owner_evidence VALUES(?,?,?,?,?,?)",
+                                     (scope,tid,attempt,item["revision"],user_text,now))
+            return "已记录本人的核对依据。平台回执仍不完整，未重发、未代对方验收。"
+        if not task.get("human_work"):
+            progress = store.work_progress(tid, now)
+            if (not item["context"] or not progress["local"] or task["state"] != "blocked"
+                    or progress["state"] in ("pending", "leased")):
+                raise ValueError("只能办结本人已接手或已停止执行的本机受阻任务。")
         _, changed, _ = store.finish_task(task, "done", now)
         if not changed:
             raise ValueError("该轮已结束。")
         store.connection.execute("INSERT INTO task_evidence VALUES(?,?,'manual',?,?)",
-                                 (tid,attempt,user_text,now))
-        return "已记为本人办结，未向其他人发送。"
+                                 (tid,attempt,user_text if item["context"] else "本人已记录办结依据",now))
+        if not item["context"]:
+            store.connection.execute("INSERT INTO desk_owner_evidence VALUES(?,?,?,?,?,?)",
+                                     (scope,tid,attempt,"manual",user_text,now))
+        # Never mine an original group request. Only the owner's supplied resolution may select a template.
+        added = learning.resolution(store.connection, scope, user_text, now, int(item["key"][1:]), attempt)
+        return "已记为本人办结，未向其他人发送。" + ("已提炼待确认经验。" if added else "")
     for index in range(len(task.get("artifacts") or [])):
         desk_flow.artifact(service.home, task, index, store.connection)
     if store.connection.execute("""UPDATE task_evidence SET kind='accepted',changed=?
@@ -174,7 +196,7 @@ def panel(service, data):
         if item.get("handled") or not item.get("decision") or not (item.get("binding") or item.get("context")):
             continue
         choice = item["decision"]
-        if choice not in ("approve","take","finish"):
+        if choice not in ("approve","take","finish") or (choice == "finish" and not item["acceptedAt"]):
             continue
         key = item["key"]
         since = item["acceptedAt"] or item["queued"] or item["createdAt"]

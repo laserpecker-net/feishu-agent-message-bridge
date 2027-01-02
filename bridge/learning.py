@@ -195,6 +195,8 @@ ORIGINS = {
     "work": "本机执行结果",
     "accept": "本人验收",
     "effect": "本人效果复验",
+    "manual": "本人办结依据",
+    "gap": "本机任务受阻",
     "return": "本人退回",
     "desk": "工作台",
 }
@@ -248,7 +250,7 @@ _DOMAINS = (
 _PATHS = {"orders": "店铺新建订单", "ads": "广告认领", "manager": "购物图表",
           "pixel": "事件接口", "events": "站点汇总", "ga4": "分析属性日汇总",
           "traffic": "广告主账户流量"}
-_ROUTES = ("取证方法", "受阻复查")
+_ROUTES = ("取证方法", "受阻复查", "执行复查")
 
 
 def domain(text):
@@ -291,12 +293,19 @@ def investigation_methods(record, prompt):
     return result
 
 
+def resolution(db, scope, text, now, card, attempt):
+    if not capture_allowed(text):
+        return 0
+    return propose(db, scope, "manual", methods(text), now, card=card, attempt=attempt)
+
+
 def work_result(db, task, record, now):
-    blocked = record.get("state") == "blocked" and record.get("kind") == "tool_unverified"
+    blocked = record.get("state") == "blocked" and record.get("kind") in (
+        "tool_unverified", "input", "stalled", "incomplete")
     if not blocked and record.get("state") != "done":
         return
     row = db.execute(
-        """SELECT l.scope,c.card_no FROM desk_local l JOIN cards c ON c.task_id=l.task_id
+        """SELECT l.scope,l.parent,l.request,c.card_no FROM desk_local l JOIN cards c ON c.task_id=l.task_id
                         WHERE l.task_id=?""",
         (task["id"],),
     ).fetchone()
@@ -305,6 +314,19 @@ def work_result(db, task, record, now):
     # Only a topic in the owner's task may qualify. Generated text cannot expand scope.
     prompt = task.get("card") or task["title"]
     if not capture_allowed(prompt, task["title"], record.get("answer")):
+        return
+    if blocked and record["kind"] != "tool_unverified":
+        # Linked group investigations have their own acceptance-based learning.
+        # A revoked follow-up can also surface as "input", never treat it as a business gap.
+        if row["parent"] or row["request"].startswith("case-"):
+            return
+        subject = domain(prompt)
+        if subject:
+            step = {"input": "先核对已授权资料和缺少的业务口径，仍不明确时只问影响核查的问题",
+                    "stalled": "先检查上次进度和已有产物，确认没有在途操作后再决定是否重试",
+                    "incomplete": "先对照交付要求逐项检查缺少的证据和文件，补齐前保持未完成"}[record["kind"]]
+            propose(db, row["scope"], "gap", [(subject + "执行复查", subject + "再次遇到同类受阻时，" + step + "。")],
+                    now, card=row["card_no"], attempt=record["attempt"])
         return
     proposed = investigation_methods(record, prompt)
     if proposed:

@@ -13,13 +13,17 @@ CSS = r'''
 @media(max-width:700px){.cases{padding:12px}.caseRow{gap:6px}.caseBox .tools{flex-wrap:wrap}}
 '''
 JS = r'''
-const caseCall=(op,args={})=>api('case',{op,...args})
+function caseCall(op,args={}){
+ const stamp=caseData().intentStamp
+ const intent=stamp&&['start','dismiss','pause','close','recheckRead'].includes(op)?{intentStamp:stamp}:{}
+ return api('case',{op,...intent,...args})
+}
 const caseData=()=>state.cases||{items:[],intent:''}
 function casePanel(){
  const {intent,items}=caseData()
  if(!intent&&!items.length)return ''
  const row=i=>{
-  const parts=[i.modeName]
+  const parts=[i.modeName,i.result]
   if(i.mode==='auto'&&i.rounds)parts.push('第 '+i.rounds+' 轮')
   if(i.notice)parts.push(i.notice)
   if(i.nextAction)parts.push('下一步 '+i.nextAction)
@@ -31,7 +35,8 @@ function casePanel(){
  }
  const recent=items.filter(i=>i.state==='active'),past=items.filter(i=>i.state!=='active')
  return `<section class="pane cases"><b>飞书协助</b>　<small>只在本机跟进，不自动给同事发消息</small>
- ${intent?`<p>${esc(intent)}</p>${b('选择同事与原消息','case:new','main')}${b('忽略','case:dismiss','link')}`:''}
+ ${intent?`<p>${esc(intent)}</p>${caseData().guidance?.op?b('核对已有跟进','case:guide','main'):b('选择同事与原消息','case:new','main')}${b('忽略','case:dismiss','link')}`:''}
+ ${recent.length?'<form id="caseQuery" class="caseRow"><input class="flex" name="text" maxlength="180" required aria-label="指挥已有跟进" placeholder="问进展，或说「购买异常再核查一次」">'+b('查找跟进','case:interpret','ghost')+'</form>':''}
  ${recent.map(row).join('')}${past.length?`<details><summary>已暂停、到期或办结 · ${past.length}</summary>${past.map(row).join('')}</details>`:''}</section>`
 }
 function caseSheet(title,html){
@@ -77,8 +82,9 @@ function caseBindRead(prefix){
   get('Recheck').value='0'
   const box=get('Gateway')
   box.hidden=!info?.gateway
-  box.innerHTML=info?.gateway?'<b>允许按问题补查哪些网关数据？</b><small>仅查询所选日期的汇总。每项每轮至多一次，工具变更将停止该项。GA4 使用属性日历日。</small>'+
-   Object.entries(info.gateway.names).map(([key,title])=>`<label><input type="checkbox" value="${esc(key)}" data-proof="${esc(info.gateway.proofs[key])}"> ${esc(title)}</label>`).join(''):''
+  box.innerHTML=info?.gateway?'<b>允许核对哪些网关汇总？</b><small>仅查询所选日期的汇总。每项每轮至多一次，工具变更将停止该项。GA4 使用属性日历日。</small>'+
+   Object.entries(info.gateway.names).map(([key,title])=>`<label><input type="checkbox" value="${esc(key)}" data-proof="${esc(info.gateway.proofs[key])}"> ${esc(title)}</label>`).join('')+
+   '<label>勾选的汇总<select data-frequency><option value="needed">按问题补查</option><option value="each">每轮都核对（包括复验）</option></select></label>':''
   get('ManagerRow').hidden=!info?.pageZone
   get('CompareRow').hidden=!info?.ads
   get('Description').textContent=(info?.tools||'')+(info?.pageZone?'。网页按 '+info.pageZone+' 选日期后换算至本站时区。':'')
@@ -106,9 +112,12 @@ function caseReadArgs(prefix){
  if(!get('Consent').checked)return {error:'请先勾选同意后台只读核查，再提交授权。'}
  const args={readProfile:p.value,readConsent:'yes',recheck:get('Recheck').value==='60'?'60':'0'}
  const box=get('Gateway'),selected=[...(box?.querySelectorAll('input:checked')||[])]
+ const each=box?.querySelector?.('[data-frequency]')?.value==='each'
+ if(each&&!selected.length)return {error:'请选择每轮都要核对的网关汇总。'}
  if(selected.length){
   args.gatewayConsent=selected.map(x=>x.dataset.proof).join(',')
   args.gatewayKeys=selected.map(x=>x.value).join(',')
+  if(each)args.gatewayEach='yes'
  }else if(caseReadProfiles().find(x=>x.key===p.value)?.gatewayOnly)return {error:'请勾选允许核查的业务汇总。'}
  if(get('Manager')?.checked)args.managerConsent='yes'
  if(get('Compare')?.checked){
@@ -142,7 +151,7 @@ function caseGoalOf(text){
  return s||String(text||'').trim()
 }
 function startCase(original=''){
- const raw=original||caseData().intent
+ const raw=original||(caseData().guidance?.op?'':caseData().intent)
  const words=caseGoalOf(raw)
  const target=caseNameOf(raw)
  popup={op:'case',words}
@@ -151,7 +160,41 @@ function startCase(original=''){
  <label>同事姓名或飞书会话链接<input id="caseName" value="${esc(target)}" placeholder="留空可选内部私聊"></label>
  ${b('查找同事','case:people','main')} <small>只读取内部会话目录，选中后才看该私聊近 3 天消息。</small><div id="people"></div>`)
 }
+function guideCases(g){
+ const names={pause:'暂停跟进',finish:'结束跟进',progress:'查看进展',recheck:'重新核查'}
+ popup={op:'case',guide:g}
+ const rows=g.choices.map(x=>{
+  const i=caseData().items.find(i=>i.id===x.id&&i.revision===x.revision)
+  if(!i)return '<p>事项已更新，请刷新后重新选择。</p>'
+  const canRead=i.diagnostic?.active&&i.diagnostic.available&&!i.atLimit&&!i.jobs.some(j=>['open','running'].includes(j.state))
+  const allowed=g.op!=='progress'&&(g.op!=='recheck'||canRead)
+  const next=g.op==='recheck'&&!canRead?'请先在详情核对后台授权、在途任务及剩余次数。':''
+  return `<div class="caseDraft"><b>${esc(i.title)}</b><p>${esc(x.stage)} · ${esc(i.modeName)}　${esc(i.nextAction||'')}</p><small>${esc(next)}</small>
+  <div class="caseRow">${b('查看详情','case:show:'+i.id)}${allowed?b(names[g.op]+'…','case:choose:'+i.id,'main'):''}</div></div>`
+ }).join('')
+ return caseSheet(names[g.op],(rows?'<p>请确认对应的事项。还没有执行操作。</p>'+rows:'<p>没有匹配的有效跟进。请用原目标的关键词再试，或在收件箱选择「跟进飞书」。未派活。</p>')+b('关闭','close'))
+}
 async function caseRun(op,key){
+ if(op==='interpret'){
+  const form=$('#caseQuery'),text=form.elements.text.value.trim()
+  if(!text)return toast('请写下原目标的关键词和需要的操作。')
+  const g=await caseCall('interpret',{text})
+  if(document.hidden||!form.isConnected||form.elements.text.value.trim()!==text)return
+  if(!g.op)return toast('请说清要查看进度、再核查、暂停或结束哪项跟进。未派活。')
+  return guideCases(g)
+ }
+ if(op==='guide')return guideCases(caseData().guidance)
+ if(op==='choose'){
+  const g=popup.guide
+  const i=caseData().items.find(i=>i.id===key&&g.choices.some(x=>x.id===key&&x.revision===i.revision))
+  if(!i)throw Error('事项已更新，请重新选择。')
+  popup={op:'case',i,stamp:{id:i.id,revision:i.revision}}
+  if(g.op==='pause'){
+   popup.next='pause'
+   return caseSheet('暂停这个跟进？','<b>'+esc(i.title)+'</b><p>暂停后停止跟进并撤销后台授权。恢复时不补读暂停期消息。</p>'+b('取消','close')+b('确认暂停','case:apply','main'))
+  }
+  return caseRun(g.op==='finish'?'close':'recheckRead')
+ }
  if(op==='new')return startCase()
  if(op==='dismiss'){await caseCall('dismiss');return refresh(true)}
  if(op==='job'){hide();selected='T'+key;view='inbox';opened=true;search='';return refresh(true)}
@@ -233,7 +276,7 @@ async function caseRun(op,key){
    ${review}${i.draftState==='failed'?'<p>拟答结果未核实，请核对授权和原消息，重试可能再次计费。</p>'+(d.calls<caseData().limit?b('确认重新拟答','case:retry'):''):''}
    ${i.mode==='draft'?'<p><small>已申请拟答 '+d.calls+' / '+caseData().limit+' 次，达到上限后仅提醒。附件需要本人查看。</small></p>':''}
    ${i.count||i.due||i.unreadAttachment?b('本轮已看过','case:seen'):''}
-   <div class="caseRow">${dispatch}${b('安排复验','case:schedule')}${b('暂停','case:pause')}${b('结束跟进','case:close')}</div>`:
+   <div class="caseRow">${dispatch}${b('提醒我复验','case:schedule')}${b('暂停','case:pause')}${b('结束跟进','case:close')}</div>`:
    i.state!=='closed'?b(auto?'确认自主跟进继续 7 天（不补读暂停期）':'确认从现在重新跟进 7 天（不重置次数）','case:resume'):''}
    ${b('解除关联','case:remove','link')}`)
  }
@@ -283,7 +326,7 @@ async function caseRun(op,key){
  }
  if(op==='recheckRead'){
   prev.next=op
-  return caseSheet('按原授权重新核查？',`<p>${esc(prev.i.diagnostic.label)}。仅重新读取原范围，将使用一轮跟进额度，最多调用两次模型。不会发消息。</p><div class="tools">${b('取消','close')}${b('确认核查','case:apply','main')}</div>`)
+  return caseSheet('按原授权重新核查？',`<b>${esc(prev.i.title)}</b><p>${esc(prev.i.diagnostic.label)}。仅重新读取原范围，将使用一轮跟进额度，最多调用两次模型。不会发消息。</p><div class="tools">${b('取消','close')}${b('确认核查','case:apply','main')}</div>`)
  }
  const next={work:['本轮交给 DSH 做什么？','只提交你写下的任务书，使用本机工作区和当前授权。请确认没有敏感数据。不会把对方原文直接交给工具，也不自动发消息。','确认派活'],
  schedule:['什么时候复验？','只在工作台提醒你核实原始目标，例如明天下午三点。','确认提醒'],
@@ -291,7 +334,7 @@ async function caseRun(op,key){
  remove:['解除与飞书的关联？','停止跟进，清除关联和草稿。已有任务及工作经验保留。','确认解除']}[op]
  if(next){
   prev.next=op
-  return caseSheet(next[0],`<p>${next[1]}</p>${op==='remove'?'':`<textarea id="caseText" rows="4" maxlength="${op==='close'?400:1300}">${op==='work'?esc(prev.i.title):''}</textarea>`}${op==='work'?'<small>原目标也会一并提交　'+esc(prev.i.title)+'</small>':''}
+  return caseSheet(next[0],`<b>${esc(prev.i.title)}</b><p>${next[1]}</p>${op==='remove'?'':`<textarea id="caseText" rows="4" maxlength="${op==='close'?400:1300}">${op==='work'?esc(prev.i.title):''}</textarea>`}${op==='work'?'<small>原目标也会一并提交　'+esc(prev.i.title)+'</small>':''}
    <div class="tools">${b('取消','close')}${b(next[2],'case:apply','main')}</div>`)
  }
  const d=await caseCall(op==='apply'?prev.next:op,{...prev.stamp,confirm:'yes',ref:key||'',text:$('#caseText')?.value||''})
